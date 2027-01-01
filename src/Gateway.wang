@@ -126,10 +126,15 @@ pub class Gateway {
         return self.plan.Source(index);
     }
 
-    fn chain(id: int32, pool: int32) -> string {
+    // Statistics use the concrete node, while connection details retain
+    // the pool name. Never infer the node by parsing a display string.
+    fn via(id: int32) -> string {
         const node = self.config.nodes.Get(id);
-        var label = node.kind+" / "+node.name;
-        if (pool >= 0) { label += " · "+self.config.graph.groups.Get(pool).name; }
+        return node.kind+" / "+node.name;
+    }
+
+    fn chain(label: string, pool: int32) -> string {
+        if (pool >= 0) { return label+" · "+self.config.graph.groups.Get(pool).name; }
         return label;
     }
 
@@ -177,6 +182,7 @@ pub class Gateway {
                 const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
                 self.monitor.Trace(index,"udp");
                 const route = self.plan.Action(index);
+                var via = route;
                 var chain = route;
                 if (route == "DIRECT") {
                     flow.BeginDirect(n,frame,self.dns);
@@ -188,17 +194,19 @@ pub class Gateway {
                     const node = self.config.nodes.Get(id);
                     if (node.kind != "socks5" || !node.udp) { continue; }
                     flow.BeginProxy(n,id,node.server,node.port,self.dns,self.config.listen);
-                    chain = self.chain(id,pool);
+                    via = self.via(id);
+                    chain = self.chain(via,pool);
                 } else { continue; }
                 if (!flow.Pending()) { continue; }
                 var host = frame.host;
                 if (host.Contains(":")) { host = "["+host+"]"; }
-                flow.Describe(host+":"+ToString(frame.port),chain,self.Rule(index),n-frame.offset);
+                flow.Describe(frame.host,host+":"+ToString(frame.port),via,chain,self.Rule(index),n-frame.offset);
             }
             const status = flow.Advance(self.dns);
             if (status == 0) { break; }
             if (status < 0) { continue; }
             up += flow.size;
+            self.monitor.TransferTo(row,flow.host,flow.via,flow.size,0);
             const item = self.monitor.live.Get(row);
             if (item.target == "UDP") {
                 item.target = flow.target;
@@ -211,11 +219,8 @@ pub class Gateway {
             }
         }
         // Always drain established replies even if an outbound packet waits.
-        const down = flow.Replies();
-        if (up+down > 0) {
-            self.monitor.Transfer(row,up,down);
-            self.transferred += up+down;
-        }
+        const down = flow.Replies(self.monitor,row);
+        self.transferred += up+down;
     }
 
     fn connect(client: int64, request: Protocol.Request) {
@@ -240,6 +245,7 @@ pub class Gateway {
         var server = request.host;
         var serverPort = request.port;
         var identity = "";
+        var via = route;
         var chain = route;
         if (route == "PROXY") {
             var id = self.Exit(index);
@@ -255,7 +261,8 @@ pub class Gateway {
             server = node.server;
             serverPort = node.port;
             identity = node.tlsName;
-            chain = self.chain(id,pool);
+            via = self.via(id);
+            chain = self.chain(via,pool);
         } else if (route != "DIRECT") {
             Protocol.Reply(client,request.kind,2);
             Net.Close(client);
@@ -263,7 +270,7 @@ pub class Gateway {
         }
         // Only the server name is eligible for local DNS on a proxied route.
         self.opening.Push(Opening.Begin(client,request,kind,server,serverPort,identity,
-        self.config.listen,self.dns,target,chain,self.Rule(index)));
+        self.config.listen,self.dns,target,via,chain,self.Rule(index)));
     }
 
     fn established() {
@@ -282,6 +289,7 @@ pub class Gateway {
         tunnel.buffered = job.kind == "https";
         self.streams.Push(tunnel);
         tunnel.record = self.monitor.Open(job.target,request.kind,job.chain,job.rule,Time.NowMs());
+        self.monitor.Attribute(self.monitor.Index(tunnel.record),request.host,job.via);
     }
 
     fn cancelOpening(reply: bool) {

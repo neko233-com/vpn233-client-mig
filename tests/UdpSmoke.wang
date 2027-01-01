@@ -3,6 +3,7 @@
 import Binary;
 import "../src/Worker.wang" as Worker;
 import "../src/Monitor.wang" as Monitor;
+import "../src/TrafficLedger.wang" as Ledger;
 
 fn port(socket: int64) -> int32 {
     const addr = Net.LocalAddr(socket);
@@ -123,12 +124,30 @@ fn snapshot(updates: Channel<string>, view: Monitor.Tracker) -> bool {
     return true;
 }
 
-fn observe(updates: Channel<string>, view: Monitor.Tracker, live: int32, count: int64) {
+fn observeBytes(updates: Channel<string>, view: Monitor.Tracker, live: int32, up: int64, down: int64) {
     for i in 0..12 {
         Assert(snapshot(updates,view));
-        if (view.live.Len() == live && view.up == count*6 && view.down == count*4) { return; }
+        AssertEq(view.usage.up,view.up);
+        AssertEq(view.usage.down,view.down);
+        if (view.live.Len() == live && view.up == up && view.down == down) { return; }
     }
     Panic("UDP monitor: incorrect live session or payload counters");
+}
+
+fn observe(updates: Channel<string>, view: Monitor.Tracker, live: int32, count: int64) {
+    observeBytes(updates,view,live,count*6,count*4);
+}
+
+fn usage(table: Ledger.Table, key: string, up: int64, down: int64) {
+    for i in 0..table.rows.Len() {
+        const row = table.rows.Get(i);
+        if (row.key == key) {
+            AssertEq(row.up,up);
+            AssertEq(row.down,down);
+            return;
+        }
+    }
+    Panic("Missing traffic attribution");
 }
 
 fn config(text: string, member: string) -> string {
@@ -188,6 +207,13 @@ fn directAndChained() {
     exchange(client,relay,origin,stranger,true);
     observe(updates,view,1,2);
     observe(backUpdates,backView,1,1);
+    // The relay replied with the actual numeric peer, not the request name.
+    AssertEq(view.usage.hosts.rows.Len(),2);
+    AssertEq(view.usage.routes.rows.Len(),2);
+    usage(view.usage.hosts,"127.0.0.1",6,8);
+    usage(view.usage.hosts,"localhost",6,0);
+    usage(view.usage.routes,"DIRECT",6,4);
+    usage(view.usage.routes,"socks5 / enabled",6,4);
 
     Io.Println("UDP: live policy change, no fallback, control teardown");
     const name = packet(port(origin),true,"1234");
@@ -246,6 +272,12 @@ fn directAndChained() {
     AssertEq(view.live.Get(0).down,4);
     commands.Send(Worker.CloseAll);
     observe(updates,view,0,5);
+    // Two direct UDP exchanges, two SOCKS5 UDP exchanges and one direct
+    // TCP tunnel. Rejected datagrams, framing and foreign peers add nothing.
+    usage(view.usage.hosts,"127.0.0.1",18,20);
+    usage(view.usage.hosts,"localhost",12,0);
+    usage(view.usage.routes,"DIRECT",18,12);
+    usage(view.usage.routes,"socks5 / enabled",12,8);
     Net.Close(stream);
     Net.Close(remote);
     Net.Close(listener);
@@ -333,11 +365,32 @@ fn roundRobin() {
     AssertEq(view.live.Get(1).route,"socks5 / beta · Pool");
     Assert(!ready(blocked,100));
 
+    // Send to the pool, then DIRECT on the same association, before either
+    // responds. Different response lengths expose last-egress attribution.
+    const data = "000102030405";
+    transmit(clientB,relayB,packet(port(second),true,data));
+    const viaBeta = receive(second,Crypto.HexDecodeBytes(data));
+    transmit(clientB,relayB,packet(port(second),false,data));
+    const direct = receive(second,Crypto.HexDecodeBytes(data));
+    Assert(Crypto.HexEncode(viaBeta) != Crypto.HexEncode(direct));
+    transmit(second,viaBeta,Crypto.HexDecodeBytes("102030405060"));
+    receive(clientB,packet(port(second),false,"102030405060"));
+    transmit(second,direct,Crypto.HexDecodeBytes("aabb"));
+    receive(clientB,packet(port(second),false,"aabb"));
+    observe(updates,view,2,6);
+    AssertEq(view.usage.routes.rows.Len(),3);
+    usage(view.usage.routes,"socks5 / alpha",18,12);
+    usage(view.usage.routes,"socks5 / beta",12,10);
+    usage(view.usage.routes,"DIRECT",6,2);
+    usage(view.usage.hosts,"localhost",30,0);
+    usage(view.usage.hosts,"127.0.0.1",6,24);
+    Io.Println("Traffic: UDP overlapping replies, host attribution and concrete pool exits passed");
+
     Net.Close(controlA);
     Net.Close(controlB);
-    observe(updates,view,0,4);
+    observe(updates,view,0,6);
     observe(aUpdates,aView,0,3);
-    observe(bUpdates,bView,0,1);
+    observeBytes(bUpdates,bView,0,12,10);
     commands.Send(Worker.Stop);
     aCommands.Send(Worker.Stop);
     bCommands.Send(Worker.Stop);

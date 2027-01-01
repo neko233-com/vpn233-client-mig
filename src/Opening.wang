@@ -17,6 +17,7 @@ pub class Attempt {
     remote: int64;
     endpoint: Relay.Endpoint;
     target: string;
+    via: string;
     chain: string;
     rule: string;
     kind: string;
@@ -82,12 +83,12 @@ pub class Attempt {
 }
 
 pub fn Begin(client: int64,request: Protocol.Request,kind: string,server: string,port: int64,
-identity: string,listen: int64,resolver: Dns.Resolver,target: string,chain: string,rule: string) -> Attempt {
+identity: string,listen: int64,resolver: Dns.Resolver,target: string,via: string,chain: string,rule: string) -> Attempt {
     const head = Bytes.New(request.head.Len());
     if (head.Len() > 0) { Binary.copy(head,0,request.head,0,head.Len()); }
     const copy = new Protocol.Request { host:request.host, port:request.port, kind:request.kind, head:head, length:request.length };
     return new Attempt {
-        client:client, remote:0, endpoint:Relay.Socket(-1), target:target, chain:chain, rule:rule, kind:kind, request:copy,
+        client:client, remote:0, endpoint:Relay.Socket(-1), target:target, via:via, chain:chain, rule:rule, kind:kind, request:copy,
         serverPort:port,listen:listen,identity:identity,phase:RESOLVING,deadline:Time.NowUs()+15000000,
         lookup:resolver.Begin(server),dial:Upstream.Empty()
     };

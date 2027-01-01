@@ -170,6 +170,19 @@ fn main() {
     AssertEq(view.closed.Len(),5);
     AssertEq(view.up,7);
     AssertEq(view.down,7);
+    const routes = view.usage.routes.Sorted(0);
+    AssertEq(routes.Len(),2);
+    AssertEq(routes.Get(0).key,"http / beta");
+    AssertEq(routes.Get(0).up,4);
+    AssertEq(routes.Get(0).down,4);
+    AssertEq(routes.Get(1).key,"http / alpha");
+    AssertEq(routes.Get(1).Total(),6);
+    const hosts = view.usage.hosts.Sorted(0);
+    AssertEq(hosts.Len(),2);
+    AssertEq(hosts.Get(0).key,"127.0.0.1");
+    AssertEq(hosts.Get(0).Total(),8);
+    AssertEq(hosts.Get(1).key,"localhost");
+    AssertEq(hosts.Get(1).Total(),6);
     var retained = false;
     for i in 0..view.closed.Len() {
         const row = view.closed.Get(i);

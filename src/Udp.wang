@@ -6,6 +6,7 @@ import "Dns.wang" as Dns;
 import "Protocol.wang" as Protocol;
 import "Upstream.wang" as Upstream;
 import "Rotation.wang" as Rotation;
+import "Monitor.wang" as Monitor;
 
 pub const LIMIT = 16;
 pub const MAX_PACKET = 65507;
@@ -26,6 +27,7 @@ class Target {
 
 class Relay {
     node: int32;
+    via: string;
     control: int64;
     socket: int64;
     peer: bytes;
@@ -47,6 +49,8 @@ pub class Association {
     inbound: int64;
     record: int64;
     // The gateway accounts for the current datagram only on successful send.
+    host: string;
+    via: string;
     target: string;
     chain: string;
     rule: string;
@@ -76,6 +80,8 @@ pub class Association {
     // endpoints, but leaves the local client-facing BND.ADDR unchanged.
     pub fn Reset() {
         self.finish(false);
+        self.host = "";
+        self.via = "";
         self.target = "";
         self.chain = "";
         self.rule = "";
@@ -163,7 +169,9 @@ pub class Association {
 
     // The owner snapshots routing metadata once, before the first attempt.
     // It only accounts these bytes after a complete send.
-    pub fn Describe(target: string,chain: string,rule: string,size: int64) {
+    pub fn Describe(host: string,target: string,via: string,chain: string,rule: string,size: int64) {
+        self.host = host;
+        self.via = via;
         self.target = target;
         self.chain = chain;
         self.rule = rule;
@@ -254,13 +262,13 @@ pub class Association {
         if (control <= 0) { return self.finish(false); }
         const socket = bind("0.0.0.0:0");
         if (socket <= 0) { Net.Close(control); return self.finish(false); }
-        const relay = new Relay {node:self.node,control:control,socket:socket,peer:peer};
+        const relay = new Relay {node:self.node,via:self.via,control:control,socket:socket,peer:peer};
         self.relays.Push(relay);
         return self.finish(self.forward(relay));
     }
 
     // Report only successfully written payload bytes, never protocol headers.
-    pub fn Replies() -> int64 {
+    pub fn Replies(monitor: Monitor.Tracker,row: int32) -> int64 {
         if (!self.Alive()) { return 0; }
         // The ingress datagram may still be waiting on DNS or a handshake.
         const packet = self.reply;
@@ -280,6 +288,9 @@ pub class Association {
                 const frame = Wire.Parse(packet,n);
                 if (frame.offset == 0) { continue; }
                 if (Net.TryUdpSendTo(self.socket,packet,0,n,self.client) == n) {
+                    // A different egress may own the pending upload. Attribute
+                    // each reply to its own relay and reported remote source.
+                    monitor.TransferTo(row,frame.host,relay.via,0,n-frame.offset);
                     down += n-frame.offset;
                     self.deadline = Time.NowUs()+IDLE_US;
                 }
@@ -292,6 +303,7 @@ pub class Association {
             if (n+10 > MAX_PACKET || !self.allowed(self.sender,Time.NowUs())) { continue; }
             if (!Wire.Header(packet,self.sender)) { continue; }
             if (Net.TryUdpSendTo(self.socket,packet,0,n+10,self.client) == n+10) {
+                monitor.TransferTo(row,Protocol.ipv4(self.sender),"DIRECT",0,n);
                 down += n;
                 self.deadline = Time.NowUs()+IDLE_US;
             }
@@ -303,7 +315,7 @@ pub class Association {
 // Gateway owns the TCP descriptor. Only transfer it on a successful reply.
 pub fn Open(control: int64,host: string,port: int64) -> Association {
     const result = new Association {
-        control:0,inbound:0,record:0,target:"",chain:"",rule:"",size:0,
+        control:0,inbound:0,record:0,host:"",via:"",target:"",chain:"",rule:"",size:0,
         packet:Bytes.New(MAX_PACKET),reply:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
         phase:IDLE,length:0,offset:0,port:0,node:-1,listen:0,lookup:Dns.Empty(),dial:Upstream.Empty(),
         direct:0,targets:List.New(),relays:List.New(),choices:Map.New(),deadline:0,retry:0
@@ -370,7 +382,12 @@ fn PendingDatagramIsolatedFromEstablishedReplies() {
     data[0] = 81;
     AssertEq(Net.TryUdpSendTo(sender,data,0,1,from),1);
     waitUdp(flow.direct);
-    AssertEq(flow.Replies(),1);
+    const monitor = Monitor.New();
+    monitor.Open("UDP","SOCKS5 UDP","-","-",Time.NowMs());
+    AssertEq(flow.Replies(monitor,0),1);
+    AssertEq(monitor.down,1);
+    AssertEq(monitor.usage.hosts.rows.Get(0).key,"127.0.0.1");
+    AssertEq(monitor.usage.routes.rows.Get(0).key,"DIRECT");
     waitUdp(receiver);
     AssertEq(Net.TryUdpRecvFrom(receiver,data,0,32,from),11);
     AssertEq(data[10],81);

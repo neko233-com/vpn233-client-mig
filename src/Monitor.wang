@@ -1,5 +1,7 @@
 // In-memory, ordered worker -> UI transport. Use one tracker per side per run.
 // Socket handles, payloads and credentials never cross this boundary.
+import "TrafficLedger.wang" as Ledger;
+
 const MAX_CLOSED = 300;
 const MAX_LOGS = 800;
 
@@ -31,6 +33,8 @@ pub class Record {
     down: int64;
     upRate: int64;
     downRate: int64;
+    host: string;
+    via: string;
 }
 
 // Escape just the separators and the escape marker. Escape '%' first and
@@ -62,10 +66,68 @@ fn number(field: string) -> int64 {
     return n;
 }
 
+fn label(key: string) -> bool {
+    return key.Len() <= 256 && !key.Contains("\t") && !key.Contains("\r") &&
+    !key.Contains("\n") && !key.Contains("\u{0000}") && !key.Contains("://");
+}
+
+fn hostname(host: string) -> string {
+    if (!label(host)) { return ""; }
+    if (host.EndsWith(".")) { return host.Substr(0,host.Len()-1).ToLower(); }
+    return host.ToLower();
+}
+
+fn fallbackHost(target: string) -> string {
+    const end = target.IndexOf("]:");
+    if (target.StartsWith("[") && end > 1) { return hostname(target.Substr(1,end-1)); }
+    const parts = target.Split(":");
+    if (parts.Len() == 2) { return hostname(parts[0]); }
+    return hostname(target);
+}
+
+fn egress(via: string) -> string {
+    if (!label(via)) { return ""; }
+    return via;
+}
+
+fn usageRow(entry: Ledger.Entry) -> string {
+    return "{entry.up}\t{entry.down}\t"+entry.key;
+}
+
+// Verify both dimensions before changing the visible snapshot.
+fn readUsage(lines: [string], start: int32, count: int32, table: Ledger.Table, up: int64, down: int64, gap: bool) -> bool {
+    var leftUp = up;
+    var leftDown = down;
+    for i in start..(start+count) {
+        const fields = lines[i].Split("\t");
+        if (fields.Len() != 3 || !label(fields[2])) { return false; }
+        const u = number(fields[0]);
+        const d = number(fields[1]);
+        if (u < 0 || d < 0 || u > leftUp || d > leftDown || (u == 0 && d == 0)) { return false; }
+        leftUp -= u;
+        leftDown -= d;
+        table.Add(fields[2],u,d);
+    }
+    if (table.rows.Len() != count) { return false; }
+    if (leftUp == 0 && leftDown == 0) { return true; }
+    if (!gap) { return false; }
+    // A missing snapshot cannot be attributed to the newest connection.
+    table.Add("",leftUp,leftDown);
+    return true;
+}
+
+fn mergeUsage(dst: Ledger.Table, src: Ledger.Table) {
+    for i in 0..src.rows.Len() {
+        const entry = src.rows.Get(i);
+        dst.Add(entry.key,entry.up,entry.down);
+    }
+}
+
 pub class Tracker {
     live: List<Record>;
     closed: List<Record>;
     logs: List<string>;
+    usage: Ledger.Book;
     level: string;
     up: int64;
     down: int64;
@@ -112,7 +174,8 @@ pub class Tracker {
         self.nextId += 1;
         self.live.Push(new Record {
             id:id, target:target, kind:kind, route:route, rule:rule,
-            started:nowMs, ended:0, up:0, down:0, upRate:0, downRate:0
+            started:nowMs, ended:0, up:0, down:0, upRate:0, downRate:0,
+            host:fallbackHost(target),via:egress(route)
         });
         self.Log("Open #{id} {target} {kind} via {route}");
         return id;
@@ -133,10 +196,26 @@ pub class Tracker {
         return -1;
     }
 
+    // TCP resolves its labels once; UDP may change them per datagram.
+    pub fn Attribute(index: int32,host: string,via: string) {
+        if (index < 0 || index >= self.live.Len()) { return; }
+        const item = self.live.Get(index);
+        item.host = hostname(host);
+        item.via = egress(via);
+    }
+
+    pub fn TransferTo(index: int32,host: string,via: string,up: int64,down: int64) {
+        self.Attribute(index,host,via);
+        self.Transfer(index,up,down);
+    }
+
     // Use actual writes, not bytes waiting in the two relay buffers.
     pub fn Transfer(index: int32, upDelta: int64, downDelta: int64) {
         if (index < 0 || index >= self.live.Len() || upDelta < 0 || downDelta < 0) { return; }
+        const left = 9223372036854775807-self.up-self.down;
+        if (upDelta > left || downDelta > left-upDelta) { return; }
         const item = self.live.Get(index);
+        self.usage.Add(item.host,item.via,upDelta,downDelta);
         item.up += upDelta;
         item.down += downDelta;
         self.up += upDelta;
@@ -160,23 +239,27 @@ pub class Tracker {
         self.now = nowMs;
         self.sequence += 1;
         const lines: List<string> = List.New();
-        lines.Push("{self.sequence}\t{self.now}\t{self.up}\t{self.down}\t{self.live.Len()}\t{self.closed.Len()}\t{self.logs.Len()}");
+        lines.Push("{self.sequence}\t{self.now}\t{self.up}\t{self.down}\t{self.live.Len()}\t{self.closed.Len()}\t{self.logs.Len()}"+
+        "\t{self.usage.hosts.rows.Len()}\t{self.usage.routes.rows.Len()}");
         for i in 0..self.live.Len() { lines.Push(row(self.live.Get(i))); }
         for i in 0..self.closed.Len() { lines.Push(row(self.closed.Get(i))); }
         for i in 0..self.logs.Len() { lines.Push(encode(self.logs.Get(i))); }
+        for i in 0..self.usage.hosts.rows.Len() { lines.Push(usageRow(self.usage.hosts.rows.Get(i))); }
+        for i in 0..self.usage.routes.rows.Len() { lines.Push(usageRow(self.usage.routes.rows.Get(i))); }
         const result = lines.Join("\n");
+        self.usage.Clear();
         self.closed.Clear();
         self.logs.Clear();
         return result;
     }
 
-    // Replace the active snapshot; only history and logs are incremental.
+    // Replace the active snapshot; history, rankings and logs are incremental.
     // Stage records locally so an incomplete packet cannot mutate the view.
     pub fn Apply(packet: string) {
         const lines = packet.Split("\n");
         if (lines.Len() == 0) { return; }
         const header = lines[0].Split("\t");
-        if (header.Len() != 7) { return; }
+        if (header.Len() != 9) { return; }
         const serial = number(header[0]);
         if (serial <= self.sequence) { return; }
         const stamp = number(header[1]);
@@ -185,9 +268,13 @@ pub class Tracker {
         const active = number(header[4]);
         const ended = number(header[5]);
         const messages = number(header[6]);
+        const hosts = number(header[7]);
+        const routes = number(header[8]);
         if (stamp < 0 || sent < 0 || received < 0 || active < 0 || active > 127 || active > lines.Len()) { return; }
         if (ended < 0 || ended > MAX_CLOSED || messages < 0 || messages > MAX_LOGS) { return; }
-        if (lines.Len() != 1 + active + ended + messages) { return; }
+        if (sent < self.up || received < self.down || sent > 9223372036854775807-received) { return; }
+        if (hosts < 0 || hosts > Ledger.Limit+1 || routes < 0 || routes > Ledger.Limit+1) { return; }
+        if (lines.Len() != 1 + active + ended + messages + hosts + routes) { return; }
         const current: List<Record> = List.New();
         const history: List<Record> = List.New();
         const count = (active + ended) as int32;
@@ -199,7 +286,7 @@ pub class Tracker {
             const item = new Record {
                 id:number(fields[0]), started:number(fields[1]), ended:number(fields[2]),
                 up:number(fields[3]), down:number(fields[4]), upRate:0, downRate:0, target:decode(fields[5]),
-                kind:decode(fields[6]), route:decode(fields[7]), rule:decode(fields[8])
+                kind:decode(fields[6]), route:decode(fields[7]), rule:decode(fields[8]),host:"",via:""
             };
             if (item.id <= 0 || item.started < 0 || item.ended < 0 || item.up < 0 || item.down < 0) { return; }
             if (i < active) {
@@ -216,6 +303,19 @@ pub class Tracker {
             }
             else { history.Push(item); }
         }
+        const ranks = count+1+(messages as int32);
+        if (hosts > 0 || routes > 0 || sent != self.up || received != self.down) {
+            const delta = Ledger.New();
+            const gap = serial-self.sequence > 1;
+            const u = sent-self.up;
+            const d = received-self.down;
+            if (!readUsage(lines,ranks,hosts as int32,delta.hosts,u,d,gap) ||
+            !readUsage(lines,ranks+(hosts as int32),routes as int32,delta.routes,u,d,gap)) { return; }
+            mergeUsage(self.usage.hosts,delta.hosts);
+            mergeUsage(self.usage.routes,delta.routes);
+            self.usage.up += u;
+            self.usage.down += d;
+        }
         self.live = current;
         self.now = stamp;
         self.up = sent;
@@ -225,7 +325,7 @@ pub class Tracker {
             self.makeHistoryRoom();
             self.closed.Push(history.Get(i));
         }
-        for i in (count + 1)..lines.Len() { self.Log(decode(lines[i])); }
+        for i in (count + 1)..ranks { self.Log(decode(lines[i])); }
     }
 }
 
@@ -236,7 +336,7 @@ fn perSecond(delta: int64, elapsed: int64) -> int64 {
 
 pub fn New() -> Tracker {
     return new Tracker {
-        live:List.New(), closed:List.New(), logs:List.New(), level:"info",
+        live:List.New(), closed:List.New(), logs:List.New(), level:"info",usage:Ledger.New(),
         up:0, down:0, now:0, nextId:1, sequence:0
     };
 }
@@ -406,11 +506,71 @@ fn MonitorInvalidFrames() {
     source.Open("first", "socks", "DIRECT", "", 1);
     view.Apply(source.Take(2));
     view.Apply("");
-    view.Apply("2\t5\t6\t7\t1\t0\t0\ninvalid");
-    view.Apply("2\t5\t6\t7\t1\t0\t0\n0\t1\t2\t3\t4\tx\ty\tz\tw");
-    view.Apply("2\t5\t6\t7\t0\t0\t9223372036854775808");
+    view.Apply("2\t5\t0\t0\t1\t0\t0\t0\t0\ninvalid");
+    view.Apply("2\t5\t0\t0\t1\t0\t0\t0\t0\n0\t1\t2\t3\t4\tx\ty\tz\tw");
+    view.Apply("2\t5\t6\t7\t0\t0\t9223372036854775808\t0\t0");
     AssertEq(view.now, 2);
     AssertEq(view.up, 0);
     AssertEq(view.live.Len(), 1);
     AssertEq(view.live.Get(0).target, "first");
+}
+
+@Test
+fn RankingSnapshotIsTransactional() {
+    const source = New();
+    const view = New();
+    source.Open("NODE.test.:80","http","DIRECT","MATCH",100);
+    source.Transfer(0,120,480);
+    const first = source.Take(120);
+    Assert(first.Contains("120\t480\tnode.test\n120\t480\tDIRECT"));
+    for damaged in [first.Replace("480\tDIRECT","479\tDIRECT"),first.Replace("120\t480\tnode.test","121\t480\tnode.test"),
+    first.Replace("480\tDIRECT","480\thttps://test.invalid"),first+"\ninvalid"] {
+        view.Apply(damaged);
+        AssertEq(view.live.Len()+view.logs.Len()+view.usage.hosts.rows.Len()+view.usage.routes.rows.Len(),0);
+        AssertEq(view.now,0);
+    }
+    view.Apply(first);
+    view.Apply(first);
+    AssertEq(view.usage.routes.rows.Get(0).Total(),600);
+    view.usage.Clear();
+    view.Apply(first);
+    AssertEq(view.usage.hosts.rows.Len(),0);
+    source.Transfer(0,31,52);
+    const lost = source.Take(130);
+    source.Transfer(0,1,2);
+    view.Apply(source.Take(150));
+    view.Apply(lost);
+    AssertEq(view.usage.up,32);
+    AssertEq(view.usage.down,54);
+    const hosts = view.usage.hosts.Sorted(0);
+    AssertEq(hosts.Get(0).key,"");
+    AssertEq(hosts.Get(0).Total(),83);
+    AssertEq(hosts.Get(1).key,"node.test");
+    AssertEq(hosts.Get(1).Total(),3);
+    AssertEq(view.up+view.down,686);
+}
+
+@Test
+fn RankingsOutliveHistory() {
+    const source = New();
+    const view = New();
+    source.SetLevel("silent");
+    for i in 0..305 {
+        source.Open("same.test:"+ToString(i+1),"http","DIRECT","MATCH",100);
+        source.Transfer(0,2,5);
+        source.Close(0,200);
+    }
+    view.Apply(source.Take(300));
+    AssertEq(view.closed.Len(),300);
+    view.closed.Clear();
+    source.Open("[::1]:80","http","DIRECT","MATCH",350);
+    source.Transfer(0,2,9);
+    view.Apply(source.Take(400));
+    AssertEq(view.usage.hosts.rows.Len(),2);
+    AssertEq(view.usage.hosts.rows.Get(0).Total(),2135);
+    AssertEq(view.usage.hosts.rows.Get(1).key,"::1");
+    AssertEq(view.usage.routes.rows.Get(0).Total(),2146);
+    AssertEq(view.usage.up,612);
+    AssertEq(view.usage.down,1534);
+    AssertEq(view.closed.Len()+view.logs.Len(),0);
 }
