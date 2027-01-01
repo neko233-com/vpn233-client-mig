@@ -1,5 +1,22 @@
 // In-memory measurements scoped to the exact profile, endpoint resolution
 // settings and listener. Changing just the selected node keeps valid samples.
+import "Geo.wang" as Geo;
+
+class SortKey {
+    index: int32;
+    delay: int64;
+    folded: string;
+    region: string;
+}
+
+fn before(a: SortKey, b: SortKey, mode: int32) -> bool {
+    if (mode == 1) { return Faster(a.delay,b.delay); }
+    if (mode == 3 && a.region != b.region) {
+        return a.region != "" && (b.region == "" || a.region < b.region);
+    }
+    return a.folded < b.folded;
+}
+
 pub class Board {
     requests: Channel<string>;
     results: Channel<string>;
@@ -8,8 +25,11 @@ pub class Board {
     completed: int32;
     successful: int32;
     total: int32;
+    planned: int32;
     notice: string;
     private values: Map<string, int64>;
+    private scope: Set<string>;
+    private regions: Map<string,string>;
     private source: string;
     private resolver: string;
     private listen: int64;
@@ -23,9 +43,11 @@ pub class Board {
         self.resolver = resolver;
         self.listen = listen;
         self.total = 0;
+        self.planned = 0;
+        self.regions.Clear();
         self.values.Clear();
         for name in names.Split("\n") {
-            if (name == "") { continue; }
+            if (name == "" || self.values.Has(name)) { continue; }
             self.values.Set(name, 0);
             self.total += 1;
         }
@@ -41,21 +63,41 @@ pub class Board {
             self.notice = "已取消测试";
         }
         self.busy = false;
+        self.scope = Set.New();
         self.generation += 1;
     }
 
     pub fn Start(frame: string) -> bool {
-        if (self.busy || self.total == 0 || frame == "" || self.requests.Len() >= 2 || !self.requests.TrySend(frame)) {
-            return false;
+        return self.begin(frame,self.values.Keys());
+    }
+
+    pub fn StartOnly(frame: string,names: string) -> bool {
+        if (names == "" || names.Len() > 262144) { return false; }
+        return self.begin(frame,names.Split("\n"));
+    }
+
+    // Validate and enqueue before resetting even one successful reading.
+    // The request owns its exact membership until cancellation or completion.
+    fn begin(frame: string,names: [string]) -> bool {
+        if (self.busy || names.Len() == 0 || names.Len() > self.total || frame == "" || self.requests.Len() >= 2) { return false; }
+        const scope: Set<string> = Set.New();
+        for name in names {
+            if (!self.values.Has(name) || !scope.Add(name)) { return false; }
         }
+        if (!self.requests.TrySend(frame)) { return false; }
+        self.scope = scope;
+        self.planned = names.Len() as int32;
         self.generation += 1;
         self.completed = 0;
         self.successful = 0;
         self.notice = "";
         self.busy = true;
-        const keys = self.values.Keys();
-        for i in 0..keys.Len() { self.values.Set(keys[i], 0); }
+        for name in names { self.values.Set(name,0); }
         return true;
+    }
+
+    pub fn Pending(name: string) -> bool {
+        return self.busy && self.scope.Has(name) && self.Delay(name) == 0;
     }
 
     pub fn Has(name: string) -> bool { return self.values.Has(name); }
@@ -73,10 +115,18 @@ pub class Board {
         if (fields.Len() < 2 || fields[0] != ToString(self.generation)) { return false; }
         if (fields.Len() == 2 && fields[1] == "done") {
             self.busy = false;
-            self.notice = ToString(self.successful) + " / " + ToString(self.total) + " 个节点已建立隧道";
+            self.scope = Set.New();
+            self.notice = ToString(self.successful) + " / " + ToString(self.planned) + " 个节点已建立隧道";
             return true;
         }
-        if (fields.Len() != 3 || !self.values.Has(fields[1]) || self.Delay(fields[1]) != 0) { return false; }
+        if (fields.Len() != 3 || !self.Pending(fields[1])) { return false; }
+        if (fields[2] != "-1" && fields[2] != "-2") {
+            const digits = fields[2].AsBytes();
+            if (digits.Len() == 0 || digits.Len() > 8) { return false; }
+            for i in 0..digits.Len() {
+                if (digits[i] < 48 || digits[i] > 57) { return false; }
+            }
+        }
         const ms = ParseI64(fields[2]);
         if (ms == 0 || ms < -2) { return false; }
         self.values.Set(fields[1], ms);
@@ -93,14 +143,46 @@ pub class Board {
         return changed;
     }
 
-    // Stable merge across the entire filtered list, never per page.
     pub fn Ordered(names: [string], matched: List<int32>) -> List<int32> {
-        var order: List<int32> = List.New();
+        return self.Sorted(names,matched,1);
+    }
+
+    // Build the offline index only on demand and cache each inferred region
+    // for this profile. Filtering and re-ranking do not repeat localization.
+    fn locate(names: [string], matched: List<int32>) {
+        for i in 0..matched.Len() {
+            if (self.regions.Has(names[matched.Get(i)])) { continue; }
+            const geo = Geo.New();
+            for j in i..matched.Len() {
+                const name = names[matched.Get(j)];
+                if (!self.regions.Has(name)) { self.regions.Set(name,geo.Locate(name).code); }
+            }
+            return;
+        }
+    }
+
+    // Stable merge across the entire filtered list, never per page.
+    pub fn Sorted(names: [string], matched: List<int32>, mode: int32) -> List<int32> {
+        const result: List<int32> = List.New();
         const n = matched.Len() as int32;
-        for i in 0..n { order.Push(matched.Get(i)); }
+        if (mode < 1 || mode > 3 || n < 2) {
+            for i in 0..n { result.Push(matched.Get(i)); }
+            return result;
+        }
+        if (mode == 3) { self.locate(names,matched); }
+        var order: List<SortKey> = List.New();
+        for i in 0..n {
+            const index = matched.Get(i);
+            const name = names[index];
+            const key = new SortKey {index:index,delay:0,folded:"",region:""};
+            if (mode == 1) { key.delay = self.Delay(name); }
+            else { key.folded = name.ToLower(); }
+            if (mode == 3) { key.region = self.regions.Get(name); }
+            order.Push(key);
+        }
         var size: int32 = 1;
         while (size < n) {
-            const next: List<int32> = List.New();
+            const next: List<SortKey> = List.New();
             var start: int32 = 0;
             while (start < n) {
                 var a = start;
@@ -109,7 +191,7 @@ pub class Board {
                 if (end > n) { end = n; }
                 const mid = b;
                 while (a < mid && a < n || b < end) {
-                    if (b < end && (a >= mid || Faster(self.Delay(names[order.Get(b)]), self.Delay(names[order.Get(a)])))) {
+                    if (b < end && (a >= mid || before(order.Get(b),order.Get(a),mode))) {
                         next.Push(order.Get(b));
                         b += 1;
                     } else {
@@ -122,11 +204,12 @@ pub class Board {
             order = next;
             size *= 2;
         }
-        return order;
+        for i in 0..n { result.Push(order.Get(i).index); }
+        return result;
     }
 
     pub fn Summary() -> string {
-        if (self.busy) { return "正在测试 " + ToString(self.completed) + " / " + ToString(self.total) + "  -  www.gstatic.com:443"; }
+        if (self.busy) { return "正在测试 " + ToString(self.completed) + " / " + ToString(self.planned) + "  -  www.gstatic.com:443"; }
         if (self.notice != "") { return self.notice; }
         return "隧道测试 www.gstatic.com:443（不含 TLS）";
     }
@@ -135,7 +218,8 @@ pub class Board {
 pub fn New() -> Board {
     return new Board {
         requests:Channel.Create(4), results:Channel.Create(128),
-        busy:false, generation:0, completed:0, successful:0, total:0, notice:"",
+        busy:false, generation:0, completed:0, successful:0, total:0, planned:0, notice:"",
+        scope:Set.New(), regions:Map.New(),
         values:Map.New(), source:"", resolver:"", listen:0, path:""
     };
 }
@@ -179,4 +263,105 @@ fn GenerationAndOrdering() {
     board.Cancel();
     Assert(!board.Receive(ToString(board.generation-1)+"\tOne\t12"));
     AssertEq(board.Delay("One"),0);
+}
+
+@Test
+fn ScopedTimingKeepsOtherSamples() {
+    const b = New();
+    b.Bind("profile","sample.yaml","",7770,"A\n沪 B\nC");
+    Assert(b.Start("all"));
+    AssertEq(b.requests.ReceiveOr(""),"all");
+    const first = ToString(b.generation)+"\t";
+    Assert(b.Receive(first+"A\t15"));
+    Assert(b.Receive(first+"沪 B\t30"));
+    Assert(b.Receive(first+"done"));
+    AssertEq(b.planned,3);
+    for scope in ["","a","A\n","A\nA","沪 B\n\nA","A\nDIRECT","A\nother"," REJECT","A\r\nC"] {
+        Assert(!b.StartOnly("invalid",scope));
+    }
+    Assert(!b.StartOnly("","A"));
+    AssertEq(b.requests.Len(),0);
+    AssertEq(b.Delay("沪 B"),30);
+    Assert(b.StartOnly("pair","沪 B\nC"));
+    Assert(!b.Start("overlap"));
+    AssertEq(b.requests.ReceiveOr(""),"pair");
+    AssertEq(b.total,3);
+    AssertEq(b.planned,2);
+    Assert(b.Summary().Contains("0 / 2"));
+    AssertEq(b.Delay("沪 B"),0);
+    AssertEq(b.Delay("A"),15);
+    Assert(!b.Pending("A") && b.Pending("沪 B") && b.Pending("C"));
+    const second = ToString(b.generation)+"\t";
+    Assert(!b.Receive(first+"C\t10") && !b.Receive(second+"A\t8"));
+    for result in ["","0","-3","4s","2.4","98765432109876543210"] {
+        Assert(!b.Receive(second+"C\t"+result));
+    }
+    Assert(b.Receive(second+"C\t-1"));
+    Assert(!b.Pending("C") && !b.Receive(second+"C\t1"));
+    Assert(b.Summary().Contains("1 / 2"));
+    b.results.Send(second+"沪 B\t11");
+    b.results.Send(second+"done");
+    Assert(b.Drain());
+    Assert(!b.busy && !b.Pending("沪 B"));
+    Assert(b.Summary().Contains("1 / 2"));
+    AssertEq(b.completed,2);
+    AssertEq(b.Delay("A"),15);
+    AssertEq(b.Delay("沪 B"),11);
+    AssertEq(b.Delay("C"),-1);
+}
+
+@Test
+fn ScopedCancelAndRebind() {
+    const b = New();
+    const names = "A\nB\nC";
+    b.Bind("profile","one.yaml","",7770,names);
+    Assert(b.StartOnly("one","A"));
+    const first = ToString(b.generation)+"\t";
+    Assert(!b.Receive(first+"B\t2"));
+    b.Cancel();
+    Assert(!b.Pending("A"));
+    AssertEq(b.requests.Len(),2);
+    Assert(!b.StartOnly("full","B"));
+    AssertEq(b.requests.ReceiveOr(""),"one");
+    AssertEq(b.requests.ReceiveOr(""),"cancel");
+    Assert(b.StartOnly("next","A"));
+    const second = ToString(b.generation)+"\t";
+    b.results.Send(first+"A\t1");
+    b.results.Send(first+"done");
+    Assert(!b.Drain() && b.Pending("A"));
+    Assert(b.Receive(second+"A\t100"));
+    Assert(!b.Bind("profile","one.yaml","",7770,names));
+    Assert(b.busy);
+    Assert(b.Bind("profile","one.yaml","127.0.0.1",7770,names));
+    Assert(!b.busy && !b.Receive(second+"done"));
+    AssertEq(b.planned,0);
+    AssertEq(b.Delay("A"),0);
+}
+
+@Test
+fn OrderingModesAreStableAndFilterFirst() {
+    const b = New();
+    const names = ["Tokyo Z","moon","香港","Tokyo a","MOON","filtered"];
+    const hits: List<int32> = List.New();
+    for i in 0..5 { hits.Push(i); }
+    const byName = b.Sorted(names,hits,2);
+    const expectedNames = [1,4,3,0,2];
+    const expectedRegions = [2,3,0,1,4];
+    const byRegion = b.Sorted(names,hits,3);
+    const original = b.Sorted(names,hits,0);
+    for i in 0..5 {
+        AssertEq(byName.Get(i),expectedNames[i]);
+        AssertEq(byRegion.Get(i),expectedRegions[i]);
+        AssertEq(original.Get(i),i);
+        AssertEq(hits.Get(i),i);
+    }
+    AssertEq(byRegion.Len(),5);
+    AssertEq(b.regions.Len(),5);
+    const narrow: List<int32> = List.New();
+    narrow.Push(1);
+    narrow.Push(0);
+    AssertEq(b.Sorted(names,narrow,3).Get(0),0);
+    AssertEq(b.regions.Len(),5);
+    b.Bind("another","new.yaml","",0,"Tokyo Z\nmoon");
+    AssertEq(b.regions.Len(),0);
 }
