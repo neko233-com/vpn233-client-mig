@@ -27,13 +27,31 @@ pub const Shadow: int32 = 19;
 const SoftBorder: int32 = 20;
 
 pub fn New(width: int32, height: int32) -> Canvas.Canvas {
+    return Themed(width,height,false);
+}
+
+// Both appearances share the same layout, indices and raster coverage.
+// Install the final palette before deriving the 16 antialiasing ramps,
+// including inverted text on primary buttons and selected badges.
+pub fn Themed(width: int32, height: int32, dark: bool) -> Canvas.Canvas {
     const c = Base.New(width,height);
-    c.colors = [
-    0xf9f9fa,0xffffff,0x0b0b0c,0x5b6472,0xe3e5e8,0xf3f4f6,0x3958b9,0x15803d,0xb91c1c,
-    0xbf5600,0x00796f,0xfcf0e6,0xe8f4f5,0xe5eaf5,0xe1f1ea,0xfbf0e5,0xede9fa,
-    0x6c58b5,0xfbeaec,0xdde1e7,0xe8ebef,0x6f7886,0x959ba5,0xc5cad3,
-    0x516887,0xe3e7ec,0xb45309,0xfff5e6,0xf7f8fa,0xeff6ff,0xd5dfed,0xeaf6f2
-    ];
+    if (dark) {
+        // Charts use 9/10 for the strokes and 11/12 for the fills.
+        // The globe also uses 12 for its ocean and Muted for land.
+        c.colors = [
+        0x000000,0x0b0b0c,0xececee,0x9aa1ac,0x2a2b2e,0x17181a,0x60a5fa,0x4ade80,0xf87171,
+        0xa78bfa,0x60a5fa,0x211a35,0x132338,0x16263a,0x102a1b,0x322516,0x241d34,
+        0xb6a1ef,0x31191c,0x050506,0x222326,0x818995,0x626b78,0x44474e,
+        0x8da7c8,0x23272e,0xfbbf24,0x302716,0x101113,0x131d2a,0x2a3b52,0x112622
+        ];
+    } else {
+        c.colors = [
+        0xf9f9fa,0xffffff,0x0b0b0c,0x5b6472,0xe3e5e8,0xf3f4f6,0x3958b9,0x15803d,0xb91c1c,
+        0xbf5600,0x00796f,0xfcf0e6,0xe8f4f5,0xe5eaf5,0xe1f1ea,0xfbf0e5,0xede9fa,
+        0x6c58b5,0xfbeaec,0xdde1e7,0xe8ebef,0x6f7886,0x959ba5,0xc5cad3,
+        0x516887,0xe3e7ec,0xb45309,0xfff5e6,0xf7f8fa,0xeff6ff,0xd5dfed,0xeaf6f2
+        ];
+    }
     Font.Init(c);
     return c;
 }
@@ -114,7 +132,7 @@ pub class Box {
                 var pixel = edge;
                 if (alpha <= 0) { pixel = Surface; }
                 else if (edge == Border) {
-                    // A border is only ~10% darker than the white card.
+                    // Approximate the low-contrast edge in either palette.
                     if (alpha < 5) { pixel = Background; }
                     else if (alpha < 9) { pixel = Highlight; }
                     else if (alpha < 13) { pixel = SoftBorder; }
@@ -279,6 +297,49 @@ pub class Dialog {
 pub fn Confirmation(panel: Box) -> Dialog {
     const d = Base.Confirmation(Base.Bounds(panel.x,panel.y,panel.w,panel.h));
     return new Dialog {panel:wrap(d.panel),cancel:wrap(d.cancel),confirm:wrap(d.confirm)};
+}
+
+@Test
+fn LightAndDarkShareGeometryNotColors() {
+    const day = New(122,52);
+    const night = Themed(122,52,true);
+    const dayAgain = Themed(122,52,false);
+    AssertEq(day.colors.Len(),256);
+    AssertEq(night.colors.Len(),256);
+    for i in 0..256 {
+        AssertEq(day.colors[i],dayAgain.colors[i]);
+        Assert(night.colors[i] >= 0 && night.colors[i] <= 0xffffff);
+    }
+    AssertEq(day.colors[Surface],0xffffff);
+    AssertEq(day.colors[Ink],0x0b0b0c);
+    AssertEq(night.colors[Background],0);
+    AssertEq(night.colors[Surface],0x0b0b0c);
+    AssertEq(night.colors[Ink],0xececee);
+    AssertEq(night.colors[Muted],0x9aa1ac);
+    AssertEq(night.colors[Border],0x2a2b2e);
+    AssertEq(night.colors[Success],0x4ade80);
+    AssertEq(night.colors[Danger],0xf87171);
+    AssertEq(night.colors[Accent],0x60a5fa);
+    AssertEq(night.colors[Download],night.colors[Accent]);
+    AssertEq(night.colors[Upload],0xa78bfa);
+    Assert(night.colors[11] != night.colors[12]);
+    Assert(night.colors[12] != night.colors[Muted]);
+    const b = Bounds(4,4,60,30);
+    b.Button(day,"节点",true);
+    b.Button(night,"节点",true);
+    const badge = Bounds(69,9,48,20);
+    badge.Badge(day,"当前");
+    badge.Badge(night,"当前");
+    Icon(day,7,35,"layers",Accent);
+    Icon(night,7,35,"layers",Accent);
+    for i in 0..day.pixels.Len() { AssertEq(day.pixels[i],night.pixels[i]); }
+    // The same glyph ramp runs from dark letters to a bright button
+    // at night, the exact opposite of its light-mode RGB progression.
+    const faint = Font.Shade(Surface,Ink,2);
+    const strong = Font.Shade(Surface,Ink,13);
+    Assert(night.colors[faint] > night.colors[strong]);
+    Assert(day.colors[faint] < day.colors[strong]);
+    Assert(night.colors[Font.Shade(Surface,Accent,2)] > night.colors[Font.Shade(Surface,Accent,13)]);
 }
 
 @Test
