@@ -46,10 +46,7 @@ fn main() {
     }
     // With no file, only offer local loopback, and never start automatically.
     if (args.Len() == 0) {
-        const local = new Input.Options {
-            text: "mixed-port: 17780\nrules:\n  - IP-CIDR,127.0.0.0/8,DIRECT\n  - MATCH,REJECT\n",
-            selected: "", resolver: "", error: ""
-        };
+        const local = Input.Local("mixed-port: 17780\nrules:\n  - IP-CIDR,127.0.0.0/8,DIRECT\n  - MATCH,REJECT\n");
         window(local);
         return;
     }
@@ -58,6 +55,10 @@ fn main() {
 
 fn window(opt: Input.Options) {
     if (opt.error != "") { Input.Fail(opt.error); return; }
+    if (opt.descriptor != "" || opt.ca.Len() > 0) {
+        Input.Fail("desktop expects a validated local YAML profile; use the separate HTTPS fetch command first");
+        return;
+    }
     const preview = Gateway.Prepare(opt.text, opt.selected, opt.resolver);
     if (preview.error != "") { Input.Fail(preview.error); return; }
     const cfg = preview.config;

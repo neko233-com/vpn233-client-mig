@@ -1,0 +1,39 @@
+// Explicit offline import path for the Windows secure profile. This tool
+// never launches an app, overwrites a profile, or writes a subscription URL.
+import FileSystem;
+import OperatingSystem;
+import Utf8;
+import "Https.wang" as Https;
+import "Subscription.wang" as Subscription;
+import "Dns.wang" as Dns;
+
+fn fetch(args: List<string>) -> string {
+    if (args.Len() != 4) { return "expected DESCRIPTOR ROOT.der SERVER_IPV4 NEW.yaml"; }
+    const path = args.Get(3);
+    if (!path.EndsWith(".yaml") || path.Contains("..") || path.Contains(":")) { return "expected a new relative .yaml output"; }
+    const descriptor = FileSystem.read_byte_buf_limited(args.Get(0), 8210);
+    const root = FileSystem.read_byte_buf_limited(args.Get(1), 16384);
+    if (!descriptor.ok || !Utf8.valid(descriptor.data) || !root.ok) { return "cannot read descriptor or DER root"; }
+    const source = Subscription.Parse(descriptor.data.AsString());
+    if (source.error != "") { return source.error; }
+    const ip = args.Get(2);
+    if (ip.Contains(":") || !Dns.ValidServer(ip)) { return "expected the server IPv4 address"; }
+    const trust = Net.TlsClientConfig(root.data);
+    if (trust <= 0) { return "invalid trust root"; }
+    const download = Https.At(source, ip, trust);
+    Net.TlsCloseConfig(trust);
+    if (download.error != "") { return download.error; }
+    const result = FileSystem.write_byte_buf_new_atomic_result(path, Bytes.FromString(download.text));
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return "cannot create new profile"; }
+    return "";
+}
+
+fn main() {
+    const error = fetch(OperatingSystem.args());
+    if (error != "") {
+        Io.Println("vpn233-fetch: " + error);
+        OperatingSystem.exit(2);
+        return;
+    }
+    Io.Println("HTTPS download complete. Validate the new file with vpn233 check before use.");
+}

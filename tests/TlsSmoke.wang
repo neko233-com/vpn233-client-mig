@@ -1,0 +1,47 @@
+import OperatingSystem;
+// For the isolated native test only. Complete a real proxy handshake and
+// verify binary application bytes across several distinct TLS records.
+fn open() -> int64 {
+    const args = OperatingSystem.args();
+    AssertEq(args.Len(), 1);
+    for step in 0..100 {
+        const fd = Net.TryTcpOpen("127.0.0.1:" + args.Get(0), 200);
+        if (fd > 0) { Net.SetTimeout(fd, 2500); return fd; }
+        Time.SleepMs(30);
+    }
+    return -1;
+}
+
+fn readAll(fd: int64, size: int32) -> bytes {
+    const buf = Bytes.New(size);
+    var at: int32 = 0;
+    while (at < size) {
+        const n = Net.TryTcpRecvInto(fd, buf, at, size-at);
+        Assert(n > 0);
+        at += n;
+    }
+    return buf;
+}
+
+fn main() {
+    const fd = open();
+    Assert(fd > 0);
+    Net.TcpSend(fd, "CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n");
+    const ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    AssertEq(readAll(fd, ok.Len()).AsString(), ok);
+    const size = 65537;
+    const payload = Bytes.New(size);
+    for i in 0..size { payload[i] = (i*19 + 91) % 256; }
+    var at: int32 = 0;
+    while (at < size) {
+        const n = Net.TryTcpSendWindow(fd, payload, at, size-at);
+        Assert(n > 0);
+        at += n;
+    }
+    AssertEq(Net.TryTcpShutdownWrite(fd), 1);
+    const echo = readAll(fd, size);
+    for i in 0..size { AssertEq(payload[i], echo[i]); }
+    AssertEq(Net.TryTcpRecvInto(fd, echo, 0, 1), 0);
+    Net.Close(fd);
+    Io.Println("TLS CONNECT: 65537 bytes and close-notify passed");
+}

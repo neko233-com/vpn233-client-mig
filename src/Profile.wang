@@ -7,6 +7,7 @@ pub class Config {
     listen: int64;
     kind: string;
     server: string;
+    tlsName: string;
     port: int64;
     name: string;
     rules: string;
@@ -21,24 +22,42 @@ pub class Config {
             const node = Json.Get(nodes, "[" + ToString(i) + "]");
             i += 1;
             const prefix = "proxy #" + ToString(i) + ": ";
-            if (Json.Type(node) != "object" || Json.Len(node) != 4) {
-                return prefix + "expected only name, type, server, port";
+            if (Json.Type(node) != "object" || Json.Len(node) < 4 || Json.Len(node) > 6) {
+                return prefix + "expected name, type, server, port and optional TLS fields";
             }
             const name = field(node, "name");
-            const kind = field(node, "type");
+            var kind = field(node, "type");
+            const keys = Json.Keys(node);
+            for j in 0..keys.Len() {
+                const key = keys[j];
+                if (key != "name" && key != "type" && key != "server" && key != "port" && key != "tls" && key != "sni") {
+                    return prefix + "unsupported proxy field";
+                }
+            }
+            if (Json.Has(node, "tls")) {
+                const tls = Json.Get(node, "tls");
+                if (kind != "http" || Json.Type(tls) != "bool") { return prefix + "invalid TLS option"; }
+                if (Json.AsBool(tls)) { kind = "https"; }
+            }
             const server = field(node, "server");
             const port = portNumber(field(node, "port"));
             if (!singleLine(name) || name.Len() > 128 || name.Contains(",") || policy(name.ToUpper()) || name.ToLower() == "no-resolve") {
                 return prefix + "invalid or reserved name";
             }
             if (!seen.Add(name)) { return prefix + "duplicate name"; }
-            if (kind != "http" && kind != "socks5") { return prefix + "expected http or socks5"; }
+            if (kind != "http" && kind != "socks5" && kind != "https") { return prefix + "expected http, https or socks5"; }
+            var identity = server;
+            if (Json.Has(node, "sni")) {
+                identity = field(node, "sni");
+                if (kind != "https" || !validHost(identity) || identity.Contains(":")) { return prefix + "invalid TLS identity"; }
+            }
             if (!validHost(server)) { return prefix + "invalid server"; }
             if (port == 0) { return prefix + "invalid port"; }
             names.Push(name);
             if ((selected == "" && i == 1) || selected == name) {
                 self.kind = kind;
                 self.server = server;
+                self.tlsName = identity;
                 self.port = port;
                 self.name = name;
             }
@@ -87,7 +106,7 @@ pub class Config {
 
 fn emptyConfig(reason: string) -> Config {
     return new Config {
-        error: reason, listen: 0, kind: "", server: "", port: 0, name: "", rules: "", names: ""
+        error: reason, listen: 0, kind: "", server: "", tlsName: "", port: 0, name: "", rules: "", names: ""
     };
 }
 
@@ -250,4 +269,19 @@ fn malformedNodes() {
     AssertEq(cfg.server, "");
     AssertEq(cfg.names, "");
     AssertEq(cfg.rules, "");
+}
+
+@Test
+fn SecureNodes() {
+    const text = "proxies:\n  - name: secure\n    type: https\n    server: 127.0.0.1\n    port: 4443\n    sni: localhost\nrules:\n  - MATCH,PROXY\n";
+    const secure = Parse(text, "");
+    AssertEq(secure.error, "");
+    AssertEq(secure.tlsName, "localhost");
+    AssertEq(secure.kind, "https");
+    AssertEq(Parse(text.Replace("https", "http\n    tls: true"), "").kind, "https");
+    Assert(Parse(text.Replace("https", "http"), "").error != "");
+    Assert(Parse(text.Replace("https", "https\n    tls: false"), "").error != "");
+    Assert(Parse(text.Replace("sni: localhost", "skip-cert-verify: true"), "").error != "");
+    Assert(Parse(text.Replace("sni: localhost", "ca: file"), "").error != "");
+    Assert(Parse(text.Replace("localhost", "name/path"), "").error != "");
 }

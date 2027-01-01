@@ -1,15 +1,61 @@
-// Bidirectional TCP relay. The caller owns both sockets and the poll table.
-// Keep a single bounded window in each direction, never accumulating more
-// input while a short write is outstanding.
+// The gateway owns and closes both sockets. The transport owns only
+// protocol-specific state (for example a verified TLS record session).
 import Binary;
+import "Upstream.wang" as Upstream;
 
 const WINDOW = 32768;
 const IDLE_US = 120000000;
 
+pub interface Endpoint {
+    fn Handle() -> int64;
+    fn Interest(read: int32, write: int32) -> int32;
+    fn Pump() -> bool;
+    fn Read(data: bytes, ready: int32) -> int32;
+    fn Write(data: bytes, offset: int32, size: int32, ready: int32) -> int32;
+    fn Shutdown() -> bool;
+    fn Flushed() -> bool;
+    fn Release();
+}
+
+pub interface Connector {
+    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Endpoint;
+}
+
+class TcpConnector implements Connector {
+    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Endpoint {
+        return Socket(Upstream.Dial(kind, ip, serverPort, host, targetPort));
+    }
+}
+
+pub fn PlainConnector() -> Connector { return new TcpConnector {}; }
+
+class Plain implements Endpoint {
+    fd: int64;
+    fn Handle() -> int64 { return self.fd; }
+    fn Interest(read: int32, write: int32) -> int32 { return read + write; }
+    fn Pump() -> bool { return true; }
+    fn Read(data: bytes, ready: int32) -> int32 {
+        if (ready % 2 == 0 && ready < 4) { return -1; }
+        const n = Net.TryTcpRecvInto(self.fd, data, 0, data.Len());
+        if (n == -1 && ready >= 4) { return -2; }
+        return n;
+    }
+    fn Write(data: bytes, offset: int32, size: int32, ready: int32) -> int32 {
+        const n = Net.TryTcpSendWindow(self.fd, data, offset, size);
+        if (n == -1 && ready >= 4) { return -2; }
+        return n;
+    }
+    fn Shutdown() -> bool { return Net.TryTcpShutdownWrite(self.fd) == 1; }
+    fn Flushed() -> bool { return true; }
+    fn Release() {}
+}
+
+pub fn Socket(fd: int64) -> Endpoint { return new Plain {fd:fd}; }
+
 class Flow {
     data: bytes;
-    first: int64;
-    limit: int64;
+    first: int32;
+    limit: int32;
     eof: bool;
 
     fn reading() -> int32 {
@@ -22,29 +68,24 @@ class Flow {
         return 0;
     }
 
-    // A read may return a final chunk even with HUP. Only recv == 0 is
-    // orderly EOF, and FIN is sent after the last buffered byte is accepted.
-    fn step(src: int64, dst: int64, input: int32, output: int32) -> int64 {
+    fn step(src: Endpoint, dst: Endpoint, input: int32, output: int32) -> int64 {
         if (self.eof) { return 0; }
         if (self.first == self.limit) {
-            if (input % 2 == 0 && input < 4) { return 0; }
-            const got = Net.TryTcpRecvInto(src, self.data, 0, WINDOW);
-            if (got == -1 && input < 4) { return 0; }
+            const got = src.Read(self.data, input);
+            if (got == -1) { return 0; }
             if (got < 0) { return -1; }
             if (got == 0) {
-                if (Net.TryTcpShutdownWrite(dst) != 1) { return -1; }
+                if (!dst.Shutdown()) { return -1; }
                 self.eof = true;
                 return 0;
             }
             self.first = 0;
-            self.limit = got as int64;
-        } else if (output < 2) {
-            return 0;
+            self.limit = got;
         }
-        const sent = Net.TryTcpSendWindow(dst, self.data, self.first, self.limit - self.first);
-        if (sent == -1 && output < 4) { return 0; }
+        const sent = dst.Write(self.data, self.first, self.limit - self.first, output);
+        if (sent == -1) { return 0; }
         if (sent <= 0) { return -1; }
-        self.first += sent as int64;
+        self.first += sent;
         return sent as int64;
     }
 }
@@ -56,6 +97,9 @@ fn flow() -> Flow {
 pub class Tunnel {
     client: int64;
     remote: int64;
+    local: Endpoint;
+    server: Endpoint;
+    buffered: bool;
     total: int64;
     uploaded: int64;
     upload: Flow;
@@ -68,7 +112,7 @@ pub class Tunnel {
         Binary.write_le(table, offset, 8, self.client);
         Binary.write_le(table, offset + 8, 4, (self.upload.reading() + self.download.writing()) as int64);
         Binary.write_le(table, offset + 16, 8, self.remote);
-        Binary.write_le(table, offset + 24, 4, (self.download.reading() + self.upload.writing()) as int64);
+        Binary.write_le(table, offset + 24, 4, self.server.Interest(self.download.reading(), self.upload.writing()) as int64);
     }
 
     // Call once per poll, including poll timeouts. A per-tick limit of one
@@ -78,15 +122,17 @@ pub class Tunnel {
         const left = table[offset + 12] as int32;
         const right = table[offset + 28] as int32;
         if (left >= 16 || right >= 16) { return false; }
-        if (left != 0 || right != 0) {
-            const up = self.upload.step(self.client, self.remote, left, right);
+        if (left != 0 || right != 0 || self.buffered) {
+            if (!self.server.Pump()) { return false; }
+            const up = self.upload.step(self.local, self.server, left, right);
             if (up < 0) { return false; }
             self.uploaded += up;
             self.total += up;
-            const down = self.download.step(self.remote, self.client, right, left);
+            const down = self.download.step(self.server, self.local, right, left);
             if (down < 0) { return false; }
             self.total += down;
-            if (self.upload.eof && self.download.eof) { return false; }
+            if (self.buffered && !self.server.Pump()) { return false; }
+            if (self.upload.eof && self.download.eof && self.server.Flushed()) { return false; }
             if (up + down > 0) { self.deadline = Time.NowUs() + IDLE_US; }
         }
         return Time.NowUs() < self.deadline;
@@ -99,6 +145,7 @@ pub fn Start(client: int64, remote: int64) -> Tunnel {
     Net.TcpSetNonblocking(remote, true);
     return new Tunnel {
         client: client, remote: remote, total: 0, uploaded: 0,
+        local:Socket(client), server:Socket(remote), buffered:false,
         upload: flow(), download: flow(), deadline: Time.NowUs() + IDLE_US
     };
 }

@@ -2,24 +2,8 @@ import OperatingSystem;
 import "Gateway.wang" as Gateway;
 import "Input.wang" as Input;
 
-fn main() {
-    const args = OperatingSystem.args();
-    if (args.Len() == 0 || args.Get(0) == "--help") {
-        Io.Println("VPN233 Wang 0.10.0-dev | loopback TCP proxy");
-        Io.Println("vpn233 check|nodes|serve PROFILE [--node NAME] [--dns IPV4]");
-        Io.Println("vpn233 route HOST PROFILE [--node NAME] [--dns IPV4]");
-        return;
-    }
+pub fn Run(args: List<string>, service: Gateway.Gateway) {
     const cmd = args.Get(0);
-    var first: int32 = 1;
-    if (cmd == "route") { first = 2; }
-    else if (cmd != "check" && cmd != "nodes" && cmd != "serve") {
-        Input.Fail("unknown command; use --help");
-        return;
-    }
-    const opt = Input.Load(args, first);
-    if (opt.error != "") { Input.Fail(opt.error); return; }
-    const service = Gateway.Prepare(opt.text, opt.selected, opt.resolver);
     if (service.error != "") { Input.Fail(service.error); return; }
     if (cmd == "route") { Io.Println(service.plan.Route(args.Get(1))); return; }
     if (cmd == "nodes") { Io.Println(service.config.names); return; }
@@ -30,4 +14,34 @@ fn main() {
     while (service.Step(500)) {}
     service.Close();
     Input.Fail(service.error);
+}
+
+pub fn Command(args: List<string>) -> int32 {
+    if (args.Len() == 0 || args.Get(0) == "--help") {
+        Io.Println("VPN233 Wang 0.10.0-dev | loopback TCP proxy");
+        Io.Println("vpn233 check|nodes|serve PROFILE [--node NAME] [--dns IPV4]");
+        Io.Println("vpn233 route HOST PROFILE [--node NAME] [--dns IPV4]");
+        return 0;
+    }
+    const cmd = args.Get(0);
+    var first: int32 = 1;
+    if (cmd == "route") { first = 2; }
+    else if (cmd != "check" && cmd != "nodes" && cmd != "serve") {
+        Input.Fail("unknown command; use --help");
+        return 0;
+    }
+    return first;
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    const first = Command(args);
+    if (first == 0) { return; }
+    const opt = Input.Load(args, first);
+    if (opt.error != "") { Input.Fail(opt.error); return; }
+    if (opt.descriptor != "" || opt.ca.Len() > 0) {
+        Input.Fail("this build has no TLS provider");
+        return;
+    }
+    Run(args, Gateway.Prepare(opt.text, opt.selected, opt.resolver));
 }

@@ -53,3 +53,18 @@ fn badOptions() {
     args.Push("other");
     AssertEq(Input.Load(args, 0).error, "unexpected or repeated option");
 }
+
+@Test
+fn RestrictedBuildRejectsTlsWithoutDialing() {
+    const profile = "proxies:\n  - name: secure\n    type: https\n    server: localhost\n    port: 443\nrules:\n  - MATCH,PROXY\n";
+    const ordinary = Gateway.Prepare(profile, "", "");
+    Assert(!ordinary.Start());
+    AssertEq(ordinary.listener, 0);
+    Assert(ordinary.error.Contains("TLS"));
+    const args: List<string> = List.New();
+    args.Push("descriptor.source");
+    args.Push("--subscription");
+    Assert(Input.Load(args, 0).error.Contains("--ca"));
+    args.Push("--subscription");
+    Assert(Input.Load(args, 0).error != "");
+}

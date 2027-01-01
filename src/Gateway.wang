@@ -14,7 +14,10 @@ fn loops(ip: string, port: int64, listen: int64) -> bool {
     return ip == "127.0.0.1" && port == listen;
 }
 
+// Keep TLS imports out of builds targeting the Windows CPU-window runtime.
+// A connector that cannot satisfy the requested protocol must fail closed.
 pub class Gateway {
+    connector: Relay.Connector;
     config: Profile.Config;
     plan: Rules.Plan;
     resolver: string;
@@ -41,17 +44,17 @@ pub class Gateway {
         return true;
     }
 
-    fn dial(route: string, host: string, port: int64) -> int64 {
+    fn dial(route: string, host: string, port: int64) -> Relay.Endpoint {
         if (route == "DIRECT") {
             const ip = Dns.Resolve(host, self.resolver);
-            if (ip == "" || loops(ip, port, self.config.listen)) { return -1; }
-            return Upstream.Dial("direct", "", 0, ip, port);
+            if (ip == "" || loops(ip, port, self.config.listen)) { return Relay.Socket(-1); }
+            return Relay.Socket(Upstream.Dial("direct", "", 0, ip, port));
         }
-        if (route != "PROXY" || self.config.kind == "") { return -1; }
+        if (route != "PROXY" || self.config.kind == "") { return Relay.Socket(-1); }
         // Only the upstream server, never the proxied destination, needs local DNS.
         const server = Dns.Resolve(self.config.server, self.resolver);
-        if (server == "" || loops(server, self.config.port, self.config.listen)) { return -1; }
-        return Upstream.Dial(self.config.kind, server, self.config.port, host, port);
+        if (server == "" || loops(server, self.config.port, self.config.listen)) { return Relay.Socket(-1); }
+        return self.connector.Connect(server, self.config.kind, self.config.port, self.config.tlsName, host, port);
     }
 
     fn acceptClient() {
@@ -76,7 +79,8 @@ pub class Gateway {
             Net.Close(client);
             return;
         }
-        const remote = self.dial(route, request.host, request.port);
+        const endpoint = self.dial(route, request.host, request.port);
+        const remote = endpoint.Handle();
         if (remote <= 0) {
             self.monitor.Log("Dial failed " + target + " via " + route);
             Protocol.Reply(client, request.kind, 5);
@@ -84,7 +88,10 @@ pub class Gateway {
             return;
         }
         Protocol.Reply(client, request.kind, 0);
-        self.streams.Push(Relay.Start(client, remote));
+        const tunnel = Relay.Start(client, remote);
+        tunnel.server = endpoint;
+        tunnel.buffered = route == "PROXY" && self.config.kind == "https";
+        self.streams.Push(tunnel);
         var chain = route;
         if (route == "PROXY") { chain = self.config.kind + " / " + self.config.name; }
         self.monitor.Open(target, request.kind, chain, self.plan.Source(index), Time.NowMs());
@@ -93,6 +100,7 @@ pub class Gateway {
     fn dropStream(index: int32) {
         const tunnel = self.streams.RemoveAt(index);
         self.monitor.Close(index, Time.NowMs());
+        tunnel.server.Release();
         Net.Close(tunnel.client);
         Net.Close(tunnel.remote);
     }
@@ -100,8 +108,12 @@ pub class Gateway {
     pub fn Step(waitMs: int32) -> bool {
         if (self.listener <= 0) { return false; }
         const count = self.streams.Len() as int32;
+        var timeout = waitMs;
         var i: int32 = 0;
         while (i < count) {
+            // Authenticated plaintext may still be queued after a TLS
+            // record drained the underlying socket's readability edge.
+            if (self.streams.Get(i).buffered && timeout > 10) { timeout = 10; }
             self.streams.Get(i).Watch(self.poll, 16 + i * 32);
             i += 1;
         }
@@ -112,7 +124,7 @@ pub class Gateway {
             Binary.write_le(self.poll, base + j * 16 + 8, 4, 1);
             j += 1;
         }
-        const ready = Net.TcpPoll(self.poll, 0, 1 + count * 2 + j, waitMs);
+        const ready = Net.TcpPoll(self.poll, 0, 1 + count * 2 + j, timeout);
         if (ready < 0 || self.poll[12] >= 4) {
             self.error = "listener poll failed";
             return false;
@@ -169,11 +181,16 @@ pub class Gateway {
 }
 
 pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
+    return PrepareFor(text, selected, resolver, false);
+}
+
+pub fn PrepareFor(text: string, selected: string, resolver: string, secure: bool) -> Gateway {
     const cfg = Profile.Parse(text, selected);
     const plan = Rules.Compile(cfg.rules);
     var error = cfg.error;
     if (error == "" && !plan.ok) { error = "invalid routing rule"; }
     if (error == "" && resolver != "" && !Dns.ValidServer(resolver)) { error = "expected an IPv4 DNS server"; }
+    if (error == "" && cfg.kind == "https" && !secure) { error = "HTTPS node requires a TLS-capable build and --ca ROOT.der"; }
     if (error == "" && cfg.kind != "") {
         const ip = Dns.Resolve(cfg.server, "");
         if (ip == "" && (resolver == "" || cfg.server.Contains(":"))) {
@@ -182,7 +199,7 @@ pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
         if (loops(ip, cfg.port, cfg.listen)) { error = "upstream points to this listener"; }
     }
     return new Gateway {
-        config: cfg, plan: plan, resolver: resolver, listener: 0, error: error,
+        connector: Relay.PlainConnector(), config: cfg, plan: plan, resolver: resolver, listener: 0, error: error,
         streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
 }

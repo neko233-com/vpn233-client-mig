@@ -1,0 +1,50 @@
+import OperatingSystem;
+import "Main.wang" as Cli;
+import "Input.wang" as Input;
+import "Https.wang" as Https;
+import "Gateway.wang" as Gateway;
+import "Subscription.wang" as Subscription;
+
+fn main() {
+    const args = OperatingSystem.args();
+    const first = Cli.Command(args);
+    if (first == 0) {
+        Io.Println("HTTPS: use a local descriptor as PROFILE and add --subscription --ca ROOT.der");
+        return;
+    }
+    const opt = Input.Load(args, first);
+    if (opt.error != "") { Input.Fail(opt.error); return; }
+    if (opt.interval > 0 && args.Get(0) == "serve") {
+        Input.Fail("automatic refresh is not available for this listener yet");
+        return;
+    }
+    var trust: int64 = 0;
+    if (opt.ca.Len() > 0) {
+        trust = Net.TlsClientConfig(opt.ca);
+        if (trust <= 0) { Input.Fail("invalid DER trust root"); return; }
+    }
+    if (opt.descriptor != "") {
+        const download = Https.Get(opt.descriptor, opt.resolver, trust);
+        if (download.error != "") {
+            Net.TlsCloseConfig(trust);
+            Input.Fail(download.error);
+            return;
+        }
+        opt.Replace(download.text, download.usage);
+    }
+    const service = Gateway.PrepareFor(opt.text, opt.selected, opt.resolver, trust > 0);
+    if (service.error != "") {
+        if (trust > 0) { Net.TlsCloseConfig(trust); }
+        Input.Fail(service.error);
+        return;
+    }
+    if (trust > 0) { service.connector = Https.Connector(trust); }
+    if (args.Get(0) == "check" && opt.descriptor != "") {
+        const usage = Subscription.Usage(opt.usage);
+        if (usage.valid) {
+            Io.Println("upload={usage.upload} download={usage.download} total={usage.total} expire={usage.expire}");
+        }
+    }
+    Cli.Run(args, service);
+    if (trust > 0) { Net.TlsCloseConfig(trust); }
+}

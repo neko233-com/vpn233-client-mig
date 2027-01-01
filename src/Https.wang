@@ -1,0 +1,125 @@
+import Tls;
+import "Relay.wang" as Relay;
+import "Upstream.wang" as Upstream;
+import Http1;
+import Utf8;
+import "Dns.wang" as Dns;
+import "Subscription.wang" as Subscription;
+
+pub class Download {
+    error: string;
+    text: string;
+    usage: string;
+}
+
+fn failure(message: string) -> Download {
+    return new Download {error:message, text:"", usage:""};
+}
+
+fn receive(stream: Tls.Stream, request: bytes, deadline: int64) -> Download {
+    if (!stream.WriteAll(request, deadline)) { return failure("HTTPS request failed"); }
+    const response = Http1.New(262144, false);
+    const buf = Bytes.New(16384);
+    while (!response.done && response.error == "") {
+        const n = stream.ReadSome(buf, 0, buf.Len(), deadline);
+        if (n < 0) { return failure("HTTPS transport interrupted"); }
+        if (n == 0) { response.Finish(); break; }
+        response.Feed(buf, n);
+    }
+    if (!response.done || response.error != "" || response.status != 200) {
+        return failure("invalid HTTPS response");
+    }
+    if (response.body.Len() == 0 || !Utf8.valid(response.body)) { return failure("invalid subscription text"); }
+    return new Download {error:"", text:response.body.AsString(), usage:response.usage};
+}
+
+pub fn Get(descriptor: string, resolver: string, trust: int64) -> Download {
+    const source = Subscription.Parse(descriptor);
+    if (source.error != "") { return failure("invalid HTTPS descriptor"); }
+    if (trust <= 0) { return failure("a DER root is required"); }
+    return At(source, Dns.Resolve(source.host, resolver), trust);
+}
+
+pub fn At(source: Subscription.Source, ip: string, trust: int64) -> Download {
+    if (source.error != "" || trust <= 0) { return failure("invalid subscription parameters"); }
+    const deadline = Tls.NowMs() + 12000;
+    if (ip == "") { return failure("subscription hostname could not be resolved"); }
+    const fd = Net.TryTcpOpen(ip + ":" + ToString(source.port), 4000);
+    if (fd <= 0) { return failure("subscription server unreachable"); }
+    // DNS selects the endpoint, never the expected certificate identity.
+    const stream = Tls.Open(fd, source.host, trust, deadline);
+    var result = failure("HTTPS handshake or certificate verification failed");
+    if (stream.ok) {
+        result = receive(stream, source.Request(), deadline);
+        stream.ShutdownWrite();
+    }
+    stream.Close();
+    Net.Close(fd);
+    return result;
+}
+
+// Stop at the header boundary even if TLS coalesces early tunnel data.
+pub fn ConnectRequest(stream: Tls.Stream, host: string, port: int64, deadline: int64) -> bool {
+    if (!stream.ok || host == "" || port < 1 || port > 65535) { return false; }
+    const name = Bytes.FromString(host);
+    for i in 0..name.Len() {
+        if (name[i] < 33 || name[i] > 126) { return false; }
+    }
+    var target = host + ":" + ToString(port);
+    if (host.Contains(":")) { target = "[" + host + "]:" + ToString(port); }
+    const request = Bytes.FromString("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    if (!stream.WriteAll(request, deadline)) { return false; }
+    const response = Http1.New(0, true);
+    const one = Bytes.New(1);
+    while (!response.done && response.error == "") {
+        if (stream.ReadSome(one, 0, 1, deadline) != 1) { return false; }
+        response.Feed(one, 1);
+    }
+    return response.done && response.error == "" && response.status >= 200 && response.status < 300;
+}
+
+// The socket descriptor is used for readiness only. No application data is
+// ever passed directly to that descriptor once authentication has started.
+class Protected implements Relay.Endpoint {
+    stream: Tls.Stream;
+
+    fn Handle() -> int64 { return self.stream.fd; }
+    fn Interest(read: int32, write: int32) -> int32 {
+        const interest = self.stream.Interest();
+        if (read == 0 && interest % 2 == 1) { return interest - 1; }
+        return interest;
+    }
+    fn Pump() -> bool { return self.stream.Pump(); }
+    fn Read(data: bytes, ready: int32) -> int32 {
+        return self.stream.TryRead(data, 0, data.Len());
+    }
+    fn Write(data: bytes, offset: int32, size: int32, ready: int32) -> int32 {
+        return self.stream.TryWrite(data, offset, size);
+    }
+    fn Shutdown() -> bool { return self.stream.ShutdownWrite(); }
+    fn Flushed() -> bool { return self.stream.Flushed(); }
+    fn Release() { self.stream.Close(); }
+}
+
+class Verified implements Relay.Connector {
+    trust: int64;
+
+    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Relay.Endpoint {
+        if (kind != "https") { return Relay.Socket(Upstream.Dial(kind, ip, serverPort, host, targetPort)); }
+        if (self.trust <= 0) { return Relay.Socket(-1); }
+        const fd = Net.TryTcpOpen(ip + ":" + ToString(serverPort), 5000);
+        if (fd <= 0) { return Relay.Socket(-1); }
+        const deadline = Tls.NowMs() + 8000;
+        const stream = Tls.Open(fd, name, self.trust, deadline);
+        if (stream.ok && ConnectRequest(stream, host, targetPort, deadline)) {
+            return new Protected {stream:stream};
+        }
+        stream.Close();
+        Net.Close(fd);
+        return Relay.Socket(-1);
+    }
+}
+
+pub fn Connector(trust: int64) -> Relay.Connector {
+    return new Verified {trust:trust};
+}

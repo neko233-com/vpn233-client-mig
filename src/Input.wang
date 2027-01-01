@@ -1,45 +1,88 @@
 import FileSystem;
 import Utf8;
 import OperatingSystem;
+import "Subscription.wang" as Subscription;
+import "Dns.wang" as Dns;
 
 pub fn Fail(reason: string) {
     OperatingSystem.stdio_write("stderr", "vpn233: " + reason + "\n");
     OperatingSystem.exit(2);
 }
 
-// Parse once from bounded UTF-8 bytes. Never reread a different file on Start.
+// Only local operator input may name a file or supply a trust anchor.
 pub class Options {
     text: string;
     selected: string;
     resolver: string;
     error: string;
+    descriptor: string;
+    ca: bytes;
+    interval: int64;
+    usage: string;
+
+    pub fn Replace(text: string, usage: string) {
+        self.text = text;
+        self.usage = usage;
+    }
+}
+
+pub fn Local(text: string) -> Options {
+    return new Options {
+        text:text, selected:"", resolver:"", error:"", descriptor:"", ca:b"", interval:0, usage:""
+    };
 }
 
 pub fn Load(args: List<string>, first: int32) -> Options {
-    const result = new Options { text: "", selected: "", resolver: "", error: "" };
-    if (args.Len() <= first) { result.error = "expected a local YAML file"; return result; }
+    const result = Local("");
+    var remote = false;
+    var root = "";
+    if (args.Len() <= first) { result.error = "expected a local file"; return result; }
     var index = first + 1;
     while (index < args.Len()) {
         const key = args.Get(index);
-        if (index + 1 >= args.Len() || args.Get(index + 1) == "") {
+        if (key == "--subscription" && !remote) { remote = true; index += 1; continue; }
+        if (index + 1 >= args.Len() || args.Get(index+1) == "") {
             result.error = "missing option value";
             return result;
         }
         if (key == "--node" && result.selected == "") {
-            result.selected = args.Get(index + 1);
+            result.selected = args.Get(index+1);
+        } else if (key == "--ca" && root == "") {
+            root = args.Get(index+1);
         } else if (key == "--dns" && result.resolver == "") {
-            result.resolver = args.Get(index + 1);
+            result.resolver = args.Get(index+1);
         } else {
             result.error = "unexpected or repeated option";
             return result;
         }
         index += 2;
     }
-    const read = FileSystem.read_byte_buf_limited(args.Get(first), 262144);
-    if (!read.ok || !Utf8.valid(read.data)) {
-        result.error = "cannot read local UTF-8 profile (limit: 256 KiB)";
+    if (result.resolver != "" && !Dns.ValidServer(result.resolver)) {
+        result.error = "expected an IPv4 DNS resolver";
         return result;
     }
-    result.text = Bytes.SnapshotUtf8Window(read.data, 0, read.data.Len());
+    if (root != "") {
+        const ca = FileSystem.read_byte_buf_limited(root, 16384);
+        if (!ca.ok || ca.data.Len() == 0) { result.error = "cannot read DER root"; return result; }
+        result.ca = ca.data;
+    }
+    if (remote && root == "") { result.error = "--subscription requires --ca ROOT.der"; return result; }
+    if (args.Get(first).Contains("://")) { result.error = "pass a local descriptor file, not a URL"; return result; }
+    var limit: int64 = 262144;
+    if (remote) { limit = 8210; }
+    const read = FileSystem.read_byte_buf_limited(args.Get(first), limit);
+    if (!read.ok || !Utf8.valid(read.data)) {
+        result.error = "cannot read bounded UTF-8 input";
+        return result;
+    }
+    const content = Bytes.SnapshotUtf8Window(read.data, 0, read.data.Len());
+    if (remote) {
+        const source = Subscription.Parse(content);
+        if (source.error != "") { result.error = source.error; return result; }
+        result.interval = source.intervalMs;
+        result.descriptor = content;
+    } else {
+        result.text = content;
+    }
     return result;
 }
