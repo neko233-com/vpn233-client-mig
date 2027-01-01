@@ -1,6 +1,7 @@
 // Real loopback gateway and two private recursive-resolver fixtures. Never
 // contact the machine's configured DNS, a public host, or a real subscription.
 import Binary;
+import "LoopbackPair.wang" as Pair;
 import "../src/Worker.wang" as Worker;
 
 fn listen() -> int64 {
@@ -133,17 +134,8 @@ class Resolver {
 // Reserve one ephemeral port on both transports. A TCP retry must use the
 // exact UDP responder's address, not port 53 or the next configured endpoint.
 fn resolver() -> Resolver {
-    for i in 0..16 {
-        const tcp = listen();
-        const udp = Result.UnwrapOr(Net.TryUdpBind(Net.LocalAddr(tcp)),0 as int64);
-        if (udp > 0) {
-            Net.UdpSetNonblocking(udp,true);
-            return new Resolver {sender:Bytes.New(8),udp:udp,tcp:tcp};
-        }
-        Net.Close(tcp);
-    }
-    Panic("cannot reserve DNS loopback port");
-    return new Resolver {sender:Bytes.New(8),udp:0,tcp:0};
+    const pair = Pair.Bind();
+    return new Resolver {sender:Bytes.New(8),udp:pair.udp,tcp:pair.tcp};
 }
 
 fn headers(fd: int64) -> string {

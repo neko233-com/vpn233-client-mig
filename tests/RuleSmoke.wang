@@ -2,6 +2,7 @@
 // Advance the real gateway here so we know each TCP client's ephemeral port
 // before installing the rules and can inspect the original matched text.
 import Binary;
+import "LoopbackPair.wang" as Pair;
 import "../src/Gateway.wang" as Gateway;
 
 fn port(socket: int64) -> int32 {
@@ -10,27 +11,6 @@ fn port(socket: int64) -> int32 {
     const p = addr.Split(":")[1].ToInt();
     Assert(p > 0 && p <= 65535);
     return p;
-}
-
-class Origin {
-    tcp: int64;
-    udp: int64;
-}
-
-// Use exactly the same destination address and port for both transports.
-fn origin() -> Origin {
-    for i in 0..16 {
-        const tcp = Net.TcpListen("127.0.0.1:0");
-        const udp = Result.UnwrapOr(Net.TryUdpBind(Net.LocalAddr(tcp)),0 as int64);
-        if (udp > 0) {
-            Net.TcpSetNonblocking(tcp,true);
-            Net.UdpSetNonblocking(udp,true);
-            return new Origin { tcp:tcp, udp:udp };
-        }
-        Net.Close(tcp);
-    }
-    Panic("Could not reserve a shared ephemeral TCP/UDP origin");
-    return new Origin { tcp:0, udp:0 };
 }
 
 fn open(proxy: string) -> int64 {
@@ -132,8 +112,8 @@ fn main() {
     const mixed = port(service.listener);
     service.config.listen = mixed;
     const proxy = Net.LocalAddr(service.listener);
-    const shared = origin();
-    const other = origin();
+    const shared = Pair.Bind();
+    const other = Pair.Bind();
     const a = port(shared.tcp);
     const b = port(other.tcp);
     const socks = open(proxy);

@@ -1,0 +1,31 @@
+// Shared test fixture. TCP and UDP ephemeral allocations need not use the
+// same free range. Hold the UDP reservation while binding the TCP listener
+// and keep rejected candidates reserved so the OS cannot return one twice.
+pub class Pair {
+    tcp: int64;
+    udp: int64;
+}
+
+pub fn Bind() -> Pair {
+    const reservations: List<int64> = List.New();
+    const pair = new Pair {tcp:0,udp:0};
+    for i in 0..32 {
+        const udp = Result.UnwrapOr(Net.TryUdpBind("127.0.0.1:0"),0 as int64);
+        if (udp <= 0) { break; }
+        const address = Net.LocalAddr(udp);
+        const tcp = Result.UnwrapOr(Net.TryTcpListen(address),0 as int64);
+        if (tcp > 0) {
+            Assert(address.StartsWith("127.0.0.1:") && address != "127.0.0.1:0");
+            AssertEq(Net.LocalAddr(tcp),address);
+            Net.TcpSetNonblocking(tcp,true);
+            Net.UdpSetNonblocking(udp,true);
+            pair.udp = udp;
+            pair.tcp = tcp;
+            break;
+        }
+        reservations.Push(udp);
+    }
+    while (reservations.Len() > 0) { Net.Close(reservations.Pop()); }
+    if (pair.tcp <= 0 || pair.udp <= 0) { Panic("Cannot reserve a shared UDP/TCP loopback endpoint"); }
+    return pair;
+}
