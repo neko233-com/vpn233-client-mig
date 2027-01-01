@@ -20,6 +20,8 @@ cmds = [
     "wang check src/SecureMain.wang",
     "wang check src/Fetch.wang",
     "wang check src/Window.wang",
+    "wang check tests/WorkspaceSmoke.wang",
+    "wang check tests/SwitchSmoke.wang",
     "wang test . --strict --quiet",
 ]
 
@@ -57,7 +59,7 @@ cmds = ["wang build-bin editions/Retro --target windows -o build/retro"]
 
 [tasks.windows-smoke]
 deps = ["restore"]
-desc = "Commit six real window frames in each edition (Windows x64 only)"
+desc = "Commit nine real window frames in each edition (Windows x64 only)"
 cmds = [
     "wang build-bin tests/WindowSmoke.wang -o build/window-smoke",
     "pwsh -NoProfile -Command ./build/window-smoke/vpn233.exe",

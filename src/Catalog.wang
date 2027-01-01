@@ -1,0 +1,323 @@
+// Per-sandbox workspace. Only choices and relative references belong here;
+// never serialize profile text, subscription addresses or connection state.
+import FileSystem;
+import JsonWire;
+import Utf8;
+import "Dns.wang" as Dns;
+
+const FILE = "vpn233.local.json";
+const MAX_ENTRIES = 64;
+const MAX_BYTES = 131072;
+
+fn singleLine(text: string) -> bool {
+    if (text != text.Trim() || text.Contains("://")) { return false; }
+    const data = Bytes.FromString(text);
+    var pos: int32 = 0;
+    while (pos < data.Len()) {
+        const r = Utf8.read(data, pos);
+        if (r.size <= 0 || r.point < 32 || (r.point >= 127 && r.point < 160)
+        || r.point == 8232 || r.point == 8233) { return false; }
+        pos += r.size;
+    }
+    return true;
+}
+
+fn device(part: string) -> bool {
+    const stem = part.Split(".")[0].Trim().ToUpper();
+    if (stem == "CON" || stem == "NUL" || stem == "PRN" || stem == "AUX" ||
+    stem == "CLOCK$" || stem == "CONIN$" || stem == "CONOUT$") { return true; }
+    if (stem.Len() != 4 || !(stem.StartsWith("COM") || stem.StartsWith("LPT"))) { return false; }
+    return "0123456789¹²³".Contains(stem.Substr(3, 1));
+}
+
+pub fn ValidPath(path: string) -> bool {
+    if (path.Len() < 5 || path.Len() > 256 || !singleLine(path)) { return false; }
+    const normalized = path.Replace("\\", "/");
+    const lower = normalized.ToLower();
+    if (!lower.EndsWith(".yaml") && !lower.EndsWith(".yml")) { return false; }
+    const parts = normalized.Split("/");
+    for i in 0..parts.Len() {
+        const part = parts[i];
+        if (i == parts.Len()-1 && (part.ToLower() == ".yaml" || part.ToLower() == ".yml")) { return false; }
+        if (part == "" || part.EndsWith(".") || part.EndsWith(" ") || device(part)) { return false; }
+        if (part.Contains(":") || part.Contains("?") || part.Contains("*") || part.Contains("|") ||
+        part.Contains("<") || part.Contains(">") || part.Contains("\"")) { return false; }
+    }
+    return true;
+}
+
+fn validNode(node: string) -> bool {
+    return node.Len() <= 128 && !node.Contains(",") && singleLine(node);
+}
+
+pub class Catalog {
+    error: string;
+    paths: List<string>;
+    nodes: List<string>;
+    active: int32;
+    resolver: string;
+    port: int64;
+    mode: string;
+    page: int32;
+    private baseline: string;
+
+    pub fn Index(path: string) -> int32 {
+        const key = path.Replace("\\", "/").ToLower();
+        for i in 0..self.paths.Len() {
+            if (self.paths.Get(i).ToLower() == key) { return i; }
+        }
+        return -1;
+    }
+
+    pub fn Select(path: string, node: string) -> bool {
+        if (!ValidPath(path) || !validNode(node) || self.paths.Len() != self.nodes.Len()) { return false; }
+        const index = self.Index(path);
+        const normalized = path.Replace("\\", "/");
+        if (index < 0) {
+            if (self.paths.Len() >= MAX_ENTRIES) { return false; }
+            self.active = self.paths.Len() as int32;
+            self.paths.Push(normalized);
+            self.nodes.Push(node);
+        } else {
+            self.active = index;
+            self.paths.Set(index, normalized);
+            self.nodes.Set(index, node);
+        }
+        return true;
+    }
+
+    pub fn Remove(index: int32) -> bool {
+        if (index < 0 || index >= self.paths.Len() || self.paths.Len() != self.nodes.Len()) { return false; }
+        self.paths.RemoveAt(index);
+        self.nodes.RemoveAt(index);
+        if (self.active == index) { self.active = -1; }
+        else if (self.active > index) { self.active -= 1; }
+        return true;
+    }
+
+    fn valid() -> bool {
+        if (self.error != "" || self.paths.Len() != self.nodes.Len() || self.paths.Len() > MAX_ENTRIES) { return false; }
+        if (self.active < -1 || self.active >= self.paths.Len() || self.page < 0 || self.page > 8) { return false; }
+        if (self.port < 0 || self.port > 65535 || (self.resolver != "" && !Dns.ValidServer(self.resolver))) { return false; }
+        if (self.mode != "rule" && self.mode != "global" && self.mode != "direct") { return false; }
+        const seen: Set<string> = Set.New();
+        for i in 0..self.paths.Len() {
+            const path = self.paths.Get(i);
+            if (!ValidPath(path) || !validNode(self.nodes.Get(i)) || !seen.Add(path.Replace("\\", "/").ToLower())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn Encode() -> string {
+        if (!self.valid()) { return ""; }
+        const paths = Json.Array();
+        const nodes = Json.Array();
+        for i in 0..self.paths.Len() {
+            Json.Push(paths, Json.FromString(self.paths.Get(i).Replace("\\", "/")));
+            Json.Push(nodes, Json.FromString(self.nodes.Get(i)));
+        }
+        const doc = Json.Object();
+        Json.Put(doc, "version", Json.FromI64(1));
+        Json.Put(doc, "paths", paths);
+        Json.Put(doc, "nodes", nodes);
+        Json.Put(doc, "active", Json.FromI64(self.active));
+        Json.Put(doc, "resolver", Json.FromString(self.resolver));
+        Json.Put(doc, "port", Json.FromI64(self.port));
+        Json.Put(doc, "mode", Json.FromString(self.mode));
+        Json.Put(doc, "page", Json.FromI64(self.page));
+        const text = Json.Stringify(doc);
+        if (Bytes.FromString(text).Len() > MAX_BYTES) { return ""; }
+        return text;
+    }
+
+    // For edits staged before an acknowledgement, preserve the file
+    // generation captured at load time, not the pending changes.
+    pub fn Copy() -> Catalog {
+        const result = Decode(self.Encode());
+        result.baseline = self.baseline;
+        return result;
+    }
+
+    pub fn Generation() -> string { return self.baseline; }
+
+    // The disk worker retains the last successfully written generation.
+    pub fn SaveIf(expected: string) -> bool {
+        self.baseline = expected;
+        return self.Save();
+    }
+
+    pub fn Save() -> bool {
+        const text = self.Encode();
+        if (text == "") { return false; }
+        if (self.baseline == "") {
+            if (!Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic(FILE, text), "ok"))) { return false; }
+        } else {
+            const stored = FileSystem.read_byte_buf_limited(FILE, MAX_BYTES);
+            if (!stored.ok || !Utf8.valid(stored.data) || stored.data.AsString() != self.baseline) { return false; }
+            if (!Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(FILE, text), "ok"))) { return false; }
+        }
+        self.baseline = text;
+        return true;
+    }
+}
+
+pub fn New() -> Catalog {
+    return new Catalog {
+        error:"", paths:List.New(), nodes:List.New(), active:-1, resolver:"",
+        port:0, mode:"rule", page:0, baseline:""
+    };
+}
+
+fn damaged() -> Catalog {
+    const c = New();
+    c.error = "Cannot load workspace; original file preserved";
+    return c;
+}
+
+fn integer(doc: json, key: string) -> int64 {
+    const entry = Json.Get(doc, key);
+    if (Json.Type(entry) != "int") { return -2; }
+    return Json.AsI64(entry);
+}
+
+pub fn Decode(text: string) -> Catalog {
+    if (text == "" || text.Len() > MAX_BYTES) { return damaged(); }
+    const raw = Bytes.FromString(text);
+    const scan = JsonWire.scan_unique_keys_window(raw, 0, raw.Len(), MAX_BYTES, 2, 300, 8);
+    if (!scan.ok) { return damaged(); }
+    // Json.Parse traps on malformed data. Reject all out-of-domain
+    // numeric lexemes, including float/exponent and oversized integers.
+    for i in 0..scan.tokens.Len() {
+        const token = scan.tokens.Get(i);
+        if (token.kind == "number") {
+            const n = JsonWire.read_i64_window(raw, token.start, token.end - token.start);
+            if (!n.ok || n.value < -1 || n.value > 65535) { return damaged(); }
+        }
+    }
+    const doc = Json.Parse(text);
+    if (Json.Type(doc) != "object" || Json.Len(doc) != 8 || integer(doc, "version") != 1) { return damaged(); }
+    const paths = Json.Get(doc, "paths");
+    const nodes = Json.Get(doc, "nodes");
+    const resolver = Json.Get(doc, "resolver");
+    const mode = Json.Get(doc, "mode");
+    if (Json.Type(paths) != "array" || Json.Type(nodes) != "array" || Json.Len(paths) != Json.Len(nodes)
+    || Json.Len(paths) > MAX_ENTRIES || Json.Type(resolver) != "string" || Json.Type(mode) != "string") { return damaged(); }
+    const c = New();
+    c.resolver = Json.AsString(resolver);
+    c.mode = Json.AsString(mode);
+    c.port = integer(doc, "port");
+    c.page = integer(doc, "page") as int32;
+    c.active = integer(doc, "active") as int32;
+    for i in 0..Json.Len(paths) {
+        const key = "[" + ToString(i) + "]";
+        const path = Json.Get(paths, key);
+        const node = Json.Get(nodes, key);
+        if (Json.Type(path) != "string" || Json.Type(node) != "string") { return damaged(); }
+        c.paths.Push(Json.AsString(path).Replace("\\", "/"));
+        c.nodes.Push(Json.AsString(node));
+    }
+    if (!c.valid()) { return damaged(); }
+    c.baseline = text;
+    return c;
+}
+
+pub fn Load() -> Catalog {
+    const stored = FileSystem.read_byte_buf_limited(FILE, MAX_BYTES);
+    if (!stored.ok && stored.kind == "NotFound") { return New(); }
+    if (!stored.ok || !Utf8.valid(stored.data)) { return damaged(); }
+    return Decode(stored.data.AsString());
+}
+
+@Test
+fn CatalogPaths() {
+    Assert(ValidPath("项目/线路.YAML"));
+    Assert(ValidPath("profiles\\group name\\new.yml"));
+    Assert(ValidPath("a..b.yaml"));
+    const invalid = [
+    "", "a.txt", ".yaml", "/root.yaml", "\\root.yaml", "C:relative.yml", "C:\\data\\a.yaml", "../escape.yml",
+    "x/../name.yaml", "\\\\host\\share\\x.yaml", "a\\..\\b.yml", "a/./b.yml", "a//b.yml", "dir /p.yml", "dir./p.yml",
+    "CON.yaml", "CONIN$.yml", "CONOUT$/a.yml", "com2.YAML", "lpt².YAML", "NUL .yaml", "p/AUX.foo.yml",
+    "clock$.yaml", "p/PRN.yaml", "p:stream.yaml", "x/a\u{0000}.yaml", "test\t.yaml", "https://private.test/a.yml",
+    "new?.yaml", "bad*name.yaml", "a\nname.yaml", "a<1>.yml", ".\\profiles\\one.yml"
+    ];
+    for i in 0..invalid.Len() { Assert(!ValidPath(invalid[i])); }
+}
+
+@Test
+fn CatalogSelectionAndCopy() {
+    const c = New();
+    AssertEq(c.active, -1);
+    AssertEq(c.mode, "rule");
+    AssertEq(c.port, 0);
+    Assert(!c.Select("new.yaml", "https://private.test/path"));
+    Assert(!c.Select("new.yaml", "name\nanother"));
+    AssertEq(c.active, -1);
+    Assert(c.Select("a\\first.yaml", "original"));
+    Assert(c.Select("b/second.yml", ""));
+    Assert(c.Select("A/FIRST.yaml", "changed"));
+    AssertEq(c.Index("a\\first.yaml"), 0);
+    AssertEq(c.nodes.Get(0), "changed");
+    AssertEq(c.paths.Len(), 2);
+    const next = c.Copy();
+    Assert(next.Remove(0));
+    AssertEq(next.active, -1);
+    AssertEq(c.active, 0);
+    Assert(!next.Remove(-1));
+    Assert(!next.Remove(1));
+    Assert(c.Select("b/second.yml", "n"));
+    Assert(c.Remove(0));
+    AssertEq(c.active, 0);
+    AssertEq(c.paths.Get(0), "b/second.yml");
+    AssertEq(c.nodes.Get(0), "n");
+}
+
+@Test
+fn CatalogBounds() {
+    const c = New();
+    for i in 0..MAX_ENTRIES { Assert(c.Select(ToString(i) + ".yml", "")); }
+    Assert(!c.Select("overflow.yaml", ""));
+    Assert(c.Select("0.yml", "first"));
+    AssertEq(Decode(c.Encode()).paths.Len(), MAX_ENTRIES);
+    c.resolver = "dns.example";
+    AssertEq(c.Encode(), "");
+    c.resolver = "127.0.0.1";
+    c.mode = "unsupported";
+    AssertEq(c.Encode(), "");
+    c.mode = "direct";
+    c.page = 9;
+    AssertEq(c.Encode(), "");
+    c.page = 0;
+    c.port = 65536;
+    AssertEq(c.Encode(), "");
+    c.port = 7770;
+    c.active = MAX_ENTRIES;
+    AssertEq(c.Encode(), "");
+}
+
+@Test
+fn CatalogWire() {
+    const c = New();
+    Assert(c.Select("test.yaml", "上海 - \"1\""));
+    c.port = 2000;
+    const wire = c.Encode();
+    const restored = Decode(wire);
+    AssertEq(restored.error, "");
+    AssertEq(restored.nodes.Get(0), "上海 - \"1\"");
+    const bad = [
+    "", "null", r#"{}"#, "[]", r#"{"#, wire + "trailing", wire.Replace("test.yaml", "con.yml"),
+    wire.Replace("test.yaml", "../x.yml"), wire.Replace("2000", "1e4000"), wire.Replace("2000", "1.0"),
+    wire.Replace("2000", "9999999999999999999999999"), wire.Replace("2000", "null"), wire.Replace("2000", "-1"),
+    wire.Replace("2000", "true"), wire.Replace("2000", "\"2000\""), wire.Replace("2000", "12,\"port\":42"),
+    wire.Replace("test.yaml", "x\\u0000.yaml"), wire.Replace("test.yaml", "x\\ud800.yaml"),
+    wire.Replace("test.yaml", "x\\u001f.yml"), wire.Replace("rule", "badmode")
+    ];
+    for i in 0..bad.Len() {
+        const invalid = Decode(bad[i]);
+        Assert(invalid.error != "");
+        AssertEq(invalid.active, -1);
+        AssertEq(invalid.paths.Len(), 0);
+        AssertEq(invalid.Encode(), "");
+    }
+}

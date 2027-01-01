@@ -15,7 +15,8 @@
       "name": "desktop",
       "owns": [
         "src/Desktop.wang",
-        "src/SessionViews.wang"
+        "src/SessionViews.wang",
+        "src/WorkspaceView.wang"
       ],
       "mode": "write"
     },
@@ -100,7 +101,9 @@
       "id": "L18",
       "name": "input",
       "owns": [
-        "src/Input.wang"
+        "src/Input.wang",
+        "src/Workspace.wang",
+        "src/Catalog.wang"
       ],
       "mode": "write"
     },

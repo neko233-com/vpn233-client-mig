@@ -21,6 +21,7 @@ pub class Gateway {
     config: Profile.Config;
     plan: Rules.Plan;
     resolver: string;
+    mode: string;
     listener: int64;
     error: string;
     streams: List<Relay.Tunnel>;
@@ -42,6 +43,30 @@ pub class Gateway {
         Binary.write_le(self.poll, 0, 8, self.listener);
         Binary.write_le(self.poll, 8, 4, 1);
         return true;
+    }
+
+    // The network owner calls this between polls. No live state, including
+    // the listener, is touched until parsing and a potential new bind succeed.
+    pub fn Reconfigure(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
+        const candidate = PrepareDesktop(text, selected, resolver, port, mode);
+        if (candidate.error != "") { return candidate.error; }
+        if (self.listener > 0 && candidate.config.listen != self.config.listen) {
+            if (!candidate.Start()) { return "replacement port unavailable"; }
+            const previous = self.listener;
+            self.listener = candidate.listener;
+            candidate.listener = 0;
+            self.poll = candidate.poll;
+            Net.Close(previous);
+        }
+        // Established tunnels keep their original endpoints, monitor IDs,
+        // route descriptions and counters. New handshakes use the new plan.
+        self.config = candidate.config;
+        self.plan = candidate.plan;
+        self.resolver = candidate.resolver;
+        self.mode = candidate.mode;
+        self.error = "";
+        self.monitor.Log("Applied " + mode + " mode on 127.0.0.1:" + ToString(self.config.listen));
+        return "";
     }
 
     fn dial(route: string, host: string, port: int64) -> Relay.Endpoint {
@@ -185,10 +210,22 @@ pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
 }
 
 pub fn PrepareFor(text: string, selected: string, resolver: string, secure: bool) -> Gateway {
+    return prepare(text, selected, resolver, secure, 0, "rule");
+}
+
+pub fn PrepareDesktop(text: string, selected: string, resolver: string, port: int64, mode: string) -> Gateway {
+    return prepare(text, selected, resolver, false, port, mode);
+}
+
+fn prepare(text: string, selected: string, resolver: string, secure: bool, port: int64, mode: string) -> Gateway {
     const cfg = Profile.Parse(text, selected);
-    const plan = Rules.Compile(cfg.rules);
+    var plan = Rules.Compile(cfg.rules);
     var error = cfg.error;
     if (error == "" && !plan.ok) { error = "invalid routing rule"; }
+    if (port < 0 || port > 65535) { error = "invalid port override"; }
+    else if (port > 0) { cfg.listen = port; }
+    if (mode != "rule" && mode != "global" && mode != "direct") { error = "invalid routing mode"; }
+    if (error == "" && mode == "global" && cfg.kind == "") { error = "global mode requires a proxy"; }
     if (error == "" && resolver != "" && !Dns.ValidServer(resolver)) { error = "expected an IPv4 DNS server"; }
     if (error == "" && cfg.kind == "https" && !secure) { error = "HTTPS node requires a TLS-capable build and --ca ROOT.der"; }
     if (error == "" && cfg.kind != "") {
@@ -198,8 +235,53 @@ pub fn PrepareFor(text: string, selected: string, resolver: string, secure: bool
         }
         if (loops(ip, cfg.port, cfg.listen)) { error = "upstream points to this listener"; }
     }
+    // Always validate original rules before applying a mode override.
+    if (error == "" && mode == "direct") { plan = Rules.Compile("MATCH,DIRECT"); }
+    if (error == "" && mode == "global") { plan = Rules.Compile("MATCH,PROXY"); }
     return new Gateway {
-        connector: Relay.PlainConnector(), config: cfg, plan: plan, resolver: resolver, listener: 0, error: error,
+        connector: Relay.PlainConnector(), config: cfg, plan: plan, resolver: resolver, mode: mode, listener: 0, error: error,
         streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
+}
+
+@Test
+fn DesktopModeValidation() {
+    const rules = "mixed-port: 17801\nrules:\n  - MATCH,REJECT\n";
+    const base = PrepareDesktop(rules, "", "", 0, "rule");
+    AssertEq(base.error, "");
+    AssertEq(base.config.listen, 17801);
+    AssertEq(base.plan.Route("local.test"), "REJECT");
+    Assert(PrepareDesktop(rules, "", "", 0, "global").error != "");
+    Assert(PrepareDesktop(rules, "", "", 0, "other").error != "");
+    Assert(PrepareDesktop(rules, "", "", -1, "direct").error != "");
+    Assert(PrepareDesktop(rules, "", "", 65536, "direct").error != "");
+    Assert(PrepareDesktop(rules, "", "nonsense", 0, "direct").error != "");
+    Assert(PrepareDesktop(rules + "  - BAD,invalid,DIRECT\n", "", "", 0, "direct").error != "");
+    const direct = PrepareDesktop(rules, "", "", 17802, "direct");
+    AssertEq(direct.config.listen, 17802);
+    AssertEq(direct.plan.Route("local.test"), "DIRECT");
+    AssertEq(direct.config.rules, "MATCH,REJECT");
+    AssertEq(direct.plan.Route("bad:host"), "REJECT");
+}
+
+@Test
+fn DesktopNodeAndPort() {
+    const text = "mixed-port: 18080\nproxies:\n  - name: test\n    type: http\n    server: localhost\n    port: 18080\nrules:\n  - MATCH,REJECT\n";
+    Assert(PrepareDesktop(text, "test", "", 0, "global").error != "");
+    const g = PrepareDesktop(text, "test", "", 18081, "global");
+    AssertEq(g.error, "");
+    AssertEq(g.plan.Route("local.test"), "PROXY");
+    AssertEq(g.mode, "global");
+    Assert(g.Reconfigure(text, "missing", "", 18081, "direct") != "");
+    Assert(g.Reconfigure(text, "test", "", 0, "direct") != "");
+    Assert(g.Reconfigure(text.Replace("http", "https"), "test", "", 18081, "direct") != "");
+    Assert(g.Reconfigure(text.Replace("MATCH", "BAD"), "test", "", 18081, "global") != "");
+    AssertEq(g.config.listen, 18081);
+    AssertEq(g.plan.Route("local.test"), "PROXY");
+    AssertEq(g.error, "");
+    AssertEq(g.Reconfigure(text, "test", "127.0.0.1:5354", 18082, "rule"), "");
+    AssertEq(g.config.listen, 18082);
+    AssertEq(g.plan.Route("local.test"), "REJECT");
+    AssertEq(g.resolver, "127.0.0.1:5354");
+    AssertEq(g.listener, 0);
 }

@@ -3,12 +3,11 @@ import "../src/Desktop.wang" as Desktop;
 import Binary;
 
 fn main() {
-    const ui = Desktop.Open("first\nsecond", "first", "MATCH,PROXY", 17780, false);
+    const ui = Desktop.Open(false);
     Assert(ui.Available());
     var ok = true;
-    for page in 0..6 {
-        ui.page = page;
-        ui.monitor.Select(page == 5);
+    for page in 0..9 {
+        ui.Select(page);
         ui.dirty = true;
         if (ui.Tick(false) == "error") { ok = false; break; }
         const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
@@ -16,5 +15,5 @@ fn main() {
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: six frames committed");
+    Io.Println("Native window: nine frames committed");
 }

@@ -1,0 +1,366 @@
+import Canvas;
+import Controls;
+import Style as UI;
+import "Workspace.wang" as Workspace;
+
+pub const Nodes = 1;
+pub const Rules = 2;
+pub const Profiles = 6;
+pub const DNS = 7;
+pub const Settings = 8;
+
+pub fn PageName(page: int32) -> string {
+    const labels = ["Overview","Nodes","Rules","Connections","Traffic","Logs","Profiles","DNS","Settings"];
+    if (page < 0 || page >= labels.Len()) { return ""; }
+    return labels[page];
+}
+
+fn search() -> UI.Box { return UI.Bounds(240, 86, 492, 40); }
+fn clear() -> UI.Box { return UI.Bounds(744, 86, 232, 40); }
+fn table() -> UI.Box { return UI.Bounds(240, 142, 736, 384); }
+fn previous() -> UI.Box { return UI.Bounds(680, 544, 132, 44); }
+fn next() -> UI.Box { return UI.Bounds(828, 544, 148, 44); }
+fn pathInput() -> UI.Box { return UI.Bounds(240, 113, 548, 44); }
+fn add() -> UI.Box { return UI.Bounds(800, 113, 176, 44); }
+fn profiles() -> UI.Box { return UI.Bounds(240, 190, 736, 312); }
+fn forget(i: int32) -> UI.Box { return UI.Bounds(860, 198 + i*52, 104, 36); }
+fn reload() -> UI.Box { return UI.Bounds(240, 544, 220, 44); }
+fn resolver() -> UI.Box { return UI.Bounds(264, 164, 480, 44); }
+fn reset() -> UI.Box { return UI.Bounds(756, 164, 196, 44); }
+fn save() -> UI.Box { return UI.Bounds(760, 544, 216, 44); }
+fn port() -> UI.Box { return UI.Bounds(264, 166, 200, 44); }
+fn standard() -> UI.Box { return UI.Bounds(480, 166, 200, 44); }
+fn routing(i: int32) -> UI.Box { return UI.Bounds(264 + i*232, 302, 216, 44); }
+fn startup() -> UI.Box { return UI.Bounds(264, 465, 352, 44); }
+fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(292, 230, 620, 210)); }
+fn mode(i: int32) -> string {
+    if (i == 1) { return "global"; }
+    if (i == 2) { return "direct"; }
+    return "rule";
+}
+
+fn listen(value: string) -> int64 {
+    if (value == "") { return 0; }
+    if (value.StartsWith("0") || value.Len() > 5) { return -1; }
+    const raw = Bytes.FromString(value);
+    var n: int64 = 0;
+    for i in 0..raw.Len() {
+        if (raw[i] < 48 || raw[i] > 57) { return -1; }
+        n = n*10 + (raw[i] as int64) - 48;
+    }
+    if (n > 65535) { return -1; }
+    return n;
+}
+
+pub class Panel {
+    state: Workspace.State;
+    offset: int32;
+    editor: Controls.Editor;
+    private query: Controls.Filter;
+    private index: List<int32>;
+    private items: [string];
+    private currentMode: string;
+    private initial: int32;
+    private question: string;
+    private removing: int32;
+    private revision: int64;
+
+    pub fn Modal() -> bool { return self.question != ""; }
+    pub fn Focused() -> bool { return self.editor.focused || self.query.focused; }
+
+    fn rebuild(page: int32) {
+        self.index.Clear();
+        if (page == Nodes) { self.items = self.state.names.Split("\n"); }
+        else if (page == Rules) { self.items = self.state.rules.Split("\n"); }
+        else { return; }
+        for i in 0..self.items.Len() {
+            if (self.items[i] != "" && self.query.Matches(self.items[i])) { self.index.Push(i); }
+        }
+        if (self.offset >= self.index.Len()) { self.offset = 0; }
+    }
+
+    pub fn Enter(page: int32) {
+        self.revision = self.state.revision;
+        self.offset = 0;
+        self.question = "";
+        self.removing = -1;
+        self.query.Clear();
+        self.query.Focus(false);
+        self.editor = Controls.NewEditor(256);
+        if (page == DNS) {
+            self.editor = Controls.NewEditor(21);
+            self.editor.Set(self.state.book.resolver);
+        } else if (page == Settings) {
+            self.editor = Controls.NewEditor(5);
+            if (self.state.book.port > 0) { self.editor.Set(ToString(self.state.book.port)); }
+            self.currentMode = self.state.book.mode;
+            self.initial = self.state.book.page;
+        } else if (page == Profiles && self.state.book.active >= 0) {
+            self.offset = (self.state.book.active/6)*6;
+        }
+        self.rebuild(page);
+    }
+
+    pub fn Sync(page: int32) -> bool {
+        if (self.revision == self.state.revision) { return false; }
+        self.revision = self.state.revision;
+        if (page == Nodes || page == Rules) { self.rebuild(page); }
+        else { self.Enter(page); }
+        return true;
+    }
+
+    pub fn Page(page: int32, delta: int32) {
+        if (self.Modal() || self.Focused()) { return; }
+        var size = 8;
+        var count = self.index.Len();
+        if (page == Profiles) { size = 6; count = self.state.book.paths.Len(); }
+        if (delta < 0 && self.offset >= size) { self.offset -= size; }
+        if (delta > 0 && self.offset+size < count) { self.offset += size; }
+    }
+
+    pub fn Hit(page: int32, x: int32, y: int32) -> int32 {
+        if (self.Modal()) {
+            const d = dialog();
+            if (d.cancel.Contains(x,y)) { return 201; }
+            if (d.confirm.Contains(x,y)) { return 202; }
+            return 0;
+        }
+        if (page == Profiles || page == Nodes || page == Rules) {
+            if (previous().Contains(x,y)) { return 203; }
+            if (next().Contains(x,y)) { return 204; }
+        }
+        if (page == Profiles) {
+            if (pathInput().Contains(x,y)) { return 205; }
+            if (add().Contains(x,y)) { return 206; }
+            if (reload().Contains(x,y)) { return 207; }
+            const row = profiles().RowAt(x,y,52);
+            if (row >= 0 && row + self.offset < self.state.book.paths.Len()) {
+                if (forget(row).Contains(x,y)) { return 220 + row; }
+                return 210 + row;
+            }
+        }
+        if (page == Nodes || page == Rules) {
+            if (search().Contains(x,y)) { return 230; }
+            if (clear().Contains(x,y)) { return 231; }
+            const row = table().RowAt(x,y,48);
+            if (page == Nodes && row >= 0 && self.offset+row < self.index.Len()) { return 240+row; }
+        }
+        if (page == DNS || page == Settings) {
+            if (save().Contains(x,y)) { return 250; }
+            if (page == DNS) {
+                if (resolver().Contains(x,y)) { return 205; }
+                if (reset().Contains(x,y)) { return 251; }
+            } else {
+                if (port().Contains(x,y)) { return 205; }
+                if (standard().Contains(x,y)) { return 251; }
+                if (startup().Contains(x,y)) { return 252; }
+                for i in 0..3 { if (routing(i).Contains(x,y)) { return 260+i; } }
+            }
+        }
+        return 0;
+    }
+
+    pub fn Choose(page: int32, id: int32, running: bool) {
+        if (self.state.Busy()) { return; }
+        if (self.Modal()) {
+            self.question = "";
+            if (id == 202) {
+                if (self.removing >= 0) { self.state.Forget(self.removing, running); }
+                else { self.state.Settings(self.state.book.resolver, listen(self.editor.text), self.currentMode, self.initial, running); }
+            }
+            self.removing = -1;
+            return;
+        }
+        self.editor.Focus(id == 205);
+        self.query.Focus(id == 230);
+        if (id == 203) { self.Page(page, -1); }
+        if (id == 204) { self.Page(page, 1); }
+        if (id == 206) { self.state.Import(self.editor.text); }
+        if (id == 207) {
+            if (self.state.ActivePath() != "") { self.state.Import(self.state.ActivePath()); }
+            else { self.state.Status("Select a saved profile to reload it.", true); }
+        }
+        if (id >= 210 && id < 216) {
+            const index = self.offset + id-210;
+            if (index < self.state.book.paths.Len()) { self.state.Import(self.state.book.paths.Get(index)); }
+        }
+        if (id >= 220 && id < 226) {
+            self.removing = self.offset + id-220;
+            self.question = "Forget profile " + ToString(self.removing+1) + "? File stays.";
+        }
+        if (id == 231) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
+        if (id >= 240 && id < 248 && self.offset + id-240 < self.index.Len()) {
+            const name = self.items[self.index.Get(self.offset+id-240)];
+            self.state.Choose(name, running);
+        }
+        if (id == 251) { self.editor.Set(""); }
+        if (id == 252) { self.initial = (self.initial+1)%9; }
+        if (id >= 260 && id < 263) { self.currentMode = mode(id-260); }
+        if (id == 250) {
+            const book = self.state.book;
+            if (page == DNS) {
+                self.state.Settings(self.editor.text, book.port, book.mode, book.page, running);
+            } else if (self.currentMode != book.mode && self.currentMode != "rule") {
+                self.question = "Override rules: " + self.currentMode + "?";
+            } else {
+                self.state.Settings(book.resolver, listen(self.editor.text), self.currentMode, self.initial, running);
+            }
+        }
+    }
+
+    pub fn Key(page: int32, vk: int32, running: bool) -> bool {
+        if (self.Modal()) {
+            if (vk == 27) { self.Choose(page, 201, running); }
+            if (vk == 13) { self.Choose(page, 202, running); }
+            return true;
+        }
+        if (self.query.focused) {
+            if (self.query.Key(vk)) { self.offset = 0; self.rebuild(page); }
+            return true;
+        }
+        if (self.editor.focused) {
+            self.editor.Key(vk);
+            if (vk == 13) {
+                if (page == Profiles) { self.Choose(page, 206, running); }
+                else { self.Choose(page, 250, running); }
+            }
+            return true;
+        }
+        if (vk == 9) {
+            if (page == Nodes || page == Rules) { self.query.Focus(true); }
+            else if (page >= Profiles) { self.editor.Focus(true); }
+            return true;
+        }
+        if (vk == 33 || vk == 34) {
+            if (vk == 33) { self.Page(page, -1); }
+            else { self.Page(page, 1); }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn Input(page: int32, text: string) -> bool {
+        if (self.Modal() || self.state.Busy()) { return false; }
+        if (self.query.Input(text)) { self.offset = 0; self.rebuild(page); return true; }
+        return self.editor.Input(text);
+    }
+
+    fn list(c: Canvas.Canvas, page: int32) {
+        var hint = "Search nodes";
+        if (page == Rules) { hint = "Search rules"; }
+        search().Field(c, self.query.text, hint, self.query.focused);
+        clear().Button(c, "Clear filter", false);
+        const area = table();
+        area.Card(c);
+        if (self.index.Len() == 0) {
+            var empty = "No matches. Clear the filter to see all rows.";
+            if (self.query.text == "") { empty = "Import a YAML file in Profiles."; }
+            c.Label(264, 182, empty, UI.Muted, 2);
+        }
+        for i in 0..8 {
+            if (self.offset+i >= self.index.Len()) { break; }
+            const index = self.index.Get(self.offset+i);
+            const title = self.items[index];
+            var marker = "";
+            if (page == Nodes && title == self.state.selected) { marker = "Active"; }
+            area.Row(i,48).Item(c, ToString(index+1), title, marker, i>0);
+        }
+        c.Label(240,558,ToString(self.index.Len())+" items   Page "+ToString(self.offset/8+1),UI.Muted,2);
+        previous().Button(c, "Previous", false);
+        next().Button(c, "Next", false);
+    }
+
+    fn files(c: Canvas.Canvas) {
+        c.Label(240,84,"Local YAML path relative to this workspace", UI.Muted, 2);
+        pathInput().Edit(c, self.editor, "profiles/home.yaml");
+        add().Button(c, "Import", true);
+        const area = profiles();
+        area.Card(c);
+        const book = self.state.book;
+        if (book.paths.Len() == 0) {
+            c.Label(264,236,"No saved profiles",UI.Text,3);
+            c.Label(264,294,"Type a path above and press Enter.",UI.Muted,2);
+            c.Label(264,326,"Files stay in place. No copies are made.",UI.Muted,2);
+        }
+        for i in 0..6 {
+            const index = self.offset+i;
+            if (index >= book.paths.Len()) { break; }
+            var marker = "";
+            if (index == book.active) {
+                marker = "Active";
+                if (!self.state.Ready()) { marker = "Missing"; }
+            }
+            UI.Bounds(240,190+i*52,612,52).Item(c, ToString(index+1),book.paths.Get(index),marker,i>0);
+            forget(i).Button(c,"Forget",false);
+        }
+        reload().Button(c,"Reload active",false);
+        c.Label(484,558,ToString(book.paths.Len())+"   Pg "+ToString(self.offset/6+1),UI.Muted,2);
+        previous().Button(c, "Previous", false);
+        next().Button(c, "Next", false);
+    }
+
+    fn dns(c: Canvas.Canvas) {
+        UI.Bounds(240, 100, 736, 156).Card(c);
+        c.Label(264, 126, "IPv4 resolver", UI.Text, 2);
+        resolver().Edit(c, self.editor, "Off / enter an IPv4 address");
+        reset().Button(c, "Disable", false);
+        c.Label(264, 223, "UDP port 53 or a local 127.0.0.1:port", UI.Muted, 2);
+        UI.Bounds(240, 278, 736, 220).Card(c);
+        c.Label(264, 306, "What is resolved here?", UI.Text, 2);
+        c.Label(264, 350, "Only direct destinations and upstream servers.", UI.Muted, 2);
+        c.Label(264, 384, "Proxied domains are sent to the upstream.", UI.Muted, 2);
+        c.Label(264, 418, "With DNS off, use an IPv4 address or localhost.", UI.Muted, 2);
+        var current = self.state.book.resolver;
+        if (current == "") { current = "Off"; }
+        c.Label(240, 558, "Current: " + current, UI.Muted, 2);
+        save().Button(c, "Apply DNS", true);
+    }
+
+    fn settings(c: Canvas.Canvas) {
+        UI.Bounds(240, 100, 736, 134).Card(c);
+        c.Label(264, 124, "Loopback port override", UI.Text, 2);
+        port().Edit(c, self.editor, "From YAML");
+        standard().Button(c, "Use YAML", false);
+        if (self.state.Ready()) { c.Label(708, 182, "Using " + ToString(self.state.listen), UI.Muted, 2); }
+        UI.Bounds(240, 244, 736, 148).Card(c);
+        c.Label(264, 266, "Routing mode", UI.Text, 2);
+        for i in 0..3 {
+            const value = mode(i);
+            routing(i).Button(c, value.ToUpper(), self.currentMode == value);
+        }
+        var hint = "Rule: evaluate the profile in order.";
+        if (self.currentMode == "global") { hint = "Global: ignore all rules and proxy every request."; }
+        if (self.currentMode == "direct") { hint = "Direct: ignore all rules, including blocks."; }
+        c.Label(264, 362, hint, UI.Muted, 2);
+        UI.Bounds(240, 402, 736, 126).Card(c);
+        c.Label(264, 426, "Start page", UI.Text, 2);
+        startup().Button(c, PageName(self.initial)+"   >", false);
+        c.Label(648, 482, "Click to cycle", UI.Muted, 2);
+        c.Label(240, 558, "Applies to new connections only", UI.Muted, 2);
+        save().Button(c, "Apply", true);
+    }
+
+    pub fn Draw(c: Canvas.Canvas, page: int32) {
+        if (page == Profiles) { self.files(c); }
+        else if (page == DNS) { self.dns(c); }
+        else if (page == Settings) { self.settings(c); }
+        else { self.list(c,page); }
+        var hint = self.state.message;
+        var color = UI.Muted;
+        if (self.state.failed) { color = UI.Danger; }
+        if (hint == "") {
+            if (page == Nodes) { hint = "Select a node for new connections."; }
+            if (page == Rules) { hint = "First match wins in rule mode."; }
+            if (page == Profiles) { hint = "Click a row to load it. Forget never deletes YAML."; }
+        }
+        c.Label(240, 616, Canvas.Printable(hint, 60), color, 2);
+        if (self.Modal()) { dialog().Draw(c, self.question, "Cancel", "Confirm"); }
+    }
+}
+
+pub fn New() -> Panel {
+    return new Panel {
+        state:Workspace.New(), offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
+        index:List.New(), items:[""], currentMode:"rule", initial:0, question:"", removing:-1, revision:0
+    };
+}

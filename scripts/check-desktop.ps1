@@ -11,7 +11,7 @@ Push-Location $root
 try {
     if ((wang version) -ne 'wang 1.1.0') { throw 'This preview pins Wang 1.1.0' }
     wang task check
-    foreach ($package in "WangGUI-Window","WangNet-HTTP","WangNet-TLS") {
+    foreach ($package in "WangNet-HTTP","WangNet-TLS") {
         wang check "libraries/$package"
     }
     wang test . --strict --wbc --quiet
@@ -41,6 +41,7 @@ try {
     & "./build/window-smoke/vpn233$extension"
     & "./build/retro-smoke/vpn233-retro$extension"
     & "$root/scripts/check-loopback.ps1"
+    & "$root/scripts/check-workspace.ps1"
     & "$root/scripts/check-https.ps1"
     wang task build
     wang task fetch

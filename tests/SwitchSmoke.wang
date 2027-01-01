@@ -1,0 +1,210 @@
+// All endpoints are ephemeral loopback listeners owned by this test.
+// No controller, user settings, public DNS or public proxy is involved.
+import "../src/Worker.wang" as Worker;
+import "../src/Monitor.wang" as Monitor;
+
+fn listen() -> int64 {
+    const fd = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(fd, true);
+    return fd;
+}
+
+fn port(address: string) -> int64 {
+    return ParseI64(address.Split(":")[1]);
+}
+
+fn update(updates: Channel<string>, view: Monitor.Tracker) -> string {
+    const until = Time.NowMs() + 3000;
+    while (Time.NowMs() < until) {
+        if (updates.Len() > 0) {
+            const msg = updates.Receive();
+            Assert(!msg.StartsWith("error:") && !msg.Contains("private-marker"));
+            if (msg == "applied" || msg.StartsWith("refused:")) { return msg; }
+            view.Apply(msg);
+            return "snapshot";
+        }
+        Time.SleepMs(2);
+    }
+    Panic("missing worker update");
+    return "";
+}
+
+fn change(changes: Channel<string>, updates: Channel<string>, view: Monitor.Tracker, candidate: string, expected: bool) {
+    Assert(changes.TrySend(candidate));
+    for i in 0..12 {
+        const msg = update(updates, view);
+        if (msg == "snapshot") { continue; }
+        if (expected) { AssertEq(msg, "applied"); }
+        else { Assert(msg.StartsWith("refused:")); }
+        return;
+    }
+    Panic("configuration was not acknowledged");
+}
+
+fn begin(proxy: string, host: string) -> int64 {
+    const fd = Net.TryTcpOpen(proxy, 500);
+    Assert(fd > 0);
+    Net.SetTimeout(fd, 2000);
+    Net.TcpSend(fd, "CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    return fd;
+}
+
+fn headers(fd: int64) -> string {
+    var text = "";
+    while (!text.EndsWith("\r\n\r\n")) {
+        const c = Net.TcpRecv(fd, 1);
+        Assert(c.Len() == 1 && text.Len() < 1024);
+        text += c;
+    }
+    return text;
+}
+
+fn accept(listener: int64) -> int64 {
+    const until = Time.NowMs() + 2000;
+    var peer = Net.TcpAccept(listener);
+    while (peer == -1 && Time.NowMs() < until) {
+        Time.SleepMs(2);
+        peer = Net.TcpAccept(listener);
+    }
+    Assert(peer > 0);
+    Net.TcpSetNonblocking(peer, false);
+    Net.SetTimeout(peer, 2000);
+    return peer;
+}
+
+// Accepting on the expected socket proves which node actually received
+// the request, independent of the route label reported by the worker.
+fn upstream(listener: int64, client: int64, host: string) -> int64 {
+    const peer = accept(listener);
+    Assert(headers(peer).StartsWith("CONNECT {host} HTTP/1.1\r\n"));
+    Net.TcpSend(peer, "HTTP/1.1 200 OK\r\n\r\n");
+    Assert(headers(client).StartsWith("HTTP/1.1 200 "));
+    return peer;
+}
+
+fn exchange(client: int64, peer: int64) {
+    Net.TcpSend(client, "x");
+    AssertEq(Net.TcpRecv(peer, 1), "x");
+    Net.TcpSend(peer, "y");
+    AssertEq(Net.TcpRecv(client, 1), "y");
+}
+
+// Answer one A query for local.test while the worker's DIRECT dial waits.
+fn answer(dns: int64) {
+    const sender = Bytes.New(8);
+    const packet = Bytes.New(512);
+    var n = Net.TryUdpRecvFrom(dns, packet, 0, 512, sender);
+    const until = Time.NowMs() + 1000;
+    while (n == -1 && Time.NowMs() < until) {
+        Time.SleepMs(1);
+        n = Net.TryUdpRecvFrom(dns, packet, 0, 512, sender);
+    }
+    AssertEq(n, 28);
+    AssertEq(Crypto.HexEncode(packet.Slice(12, n)), "056c6f63616c04746573740000010001");
+    packet[2] = 129;
+    packet[3] = 128;
+    packet[7] = 1;
+    const data = Crypto.HexDecodeBytes("c00c000100010000000100047f000001");
+    for i in 0..data.Len() { packet[n+i] = data[i] as int32; }
+    AssertEq(Net.TryUdpSendTo(dns, packet, 0, n + data.Len(), sender), n + data.Len());
+}
+
+fn main() {
+    const first = listen();
+    const second = listen();
+    const target = listen();
+    const dns = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(dns, true);
+    const resolver = Net.LocalAddr(dns);
+    const oldSlot = listen();
+    const newSlot = listen();
+    const original = Net.LocalAddr(oldSlot);
+    const replacement = Net.LocalAddr(newSlot);
+    const address = Net.LocalAddr(target);
+    const text = "mixed-port: " + ToString(port(original)) + "\nproxies:\n" +
+    "  - name: alpha\n    type: http\n    server: 127.0.0.1\n    port: " + ToString(port(Net.LocalAddr(first))) +
+    "\n  - name: beta\n    type: http\n    server: 127.0.0.1\n    port: " + ToString(port(Net.LocalAddr(second))) +
+    "\nrules:\n  - MATCH,PROXY\n";
+    const commands: Channel<int64> = Channel.Create(8);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    const initial = Worker.Pack(text, "alpha", "", 0, "rule");
+    Net.Close(oldSlot);
+    const task = Worker.LaunchLive(initial, commands, updates, changes);
+    AssertEq(update(updates, view), "snapshot");
+    const a = begin(original, address);
+    const peerA = upstream(first, a, address);
+    exchange(a, peerA);
+    for i in 0..12 {
+        if (view.live.Len() > 0) { break; }
+        AssertEq(update(updates, view), "snapshot");
+    }
+    AssertEq(view.live.Len(), 1);
+    const originalId = view.live.Get(0).id;
+
+    // None of these may partially replace the selected node, mode or bind.
+    change(changes, updates, view, Worker.Pack(text, "beta", "", port(replacement), "direct"), false);
+    change(changes, updates, view, Worker.Pack(text, "private-marker", "", 0, "rule"), false);
+    change(changes, updates, view, Worker.Pack(text, "beta", "127.0.0.1:0", 0, "rule"), false);
+    change(changes, updates, view, Worker.Pack(text + "bad: private-marker\n", "beta", "", 0, "rule"), false);
+    change(changes, updates, view, Worker.Pack(text.Replace("MATCH,PROXY", "BAD,PROXY"), "beta", "", 0, "direct"), false);
+    const retry = begin(original, address);
+    const retryPeer = upstream(first, retry, address);
+    exchange(retry, retryPeer);
+    Net.Close(retry);
+    Net.Close(retryPeer);
+
+    change(changes, updates, view, Worker.Pack(text, "beta", "", 0, "rule"), true);
+    const b = begin(original, address);
+    const peerB = upstream(second, b, address);
+    exchange(b, peerB);
+    exchange(a, peerA);
+
+    Net.Close(newSlot);
+    change(changes, updates, view, Worker.Pack(text, "beta", resolver, port(replacement), "direct"), true);
+    const c = begin(replacement, "local.test:" + ToString(port(address)));
+    answer(dns);
+    const peerC = accept(target);
+    Assert(headers(c).StartsWith("HTTP/1.1 200 "));
+    exchange(c, peerC);
+    exchange(a, peerA);
+    exchange(b, peerB);
+
+    const direct = text.Replace("MATCH,PROXY", "MATCH,DIRECT");
+    change(changes, updates, view, Worker.Pack(direct, "alpha", "", port(replacement), "global"), true);
+    const d = begin(replacement, address);
+    const peerD = upstream(first, d, address);
+    exchange(d, peerD);
+
+    const reject = text.Replace("MATCH,PROXY", "MATCH,REJECT");
+    change(changes, updates, view, Worker.Pack(reject, "alpha", "", port(replacement), "rule"), true);
+    const denied = begin(replacement, address);
+    Assert(headers(denied).StartsWith("HTTP/1.1 403 "));
+    Net.Close(denied);
+    exchange(c, peerC);
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) { AssertEq(update(updates, view), "snapshot"); }
+    AssertEq(view.live.Len(), 0);
+    AssertEq(view.closed.Len(), 5);
+    var retained = false;
+    for i in 0..view.closed.Len() {
+        const row = view.closed.Get(i);
+        if (row.id == originalId) {
+            Assert(row.route.Contains("alpha"));
+            AssertEq(row.up, 3);
+            AssertEq(row.down, 3);
+            retained = true;
+        }
+    }
+    Assert(retained);
+    AssertEq(view.up, 9);
+    AssertEq(view.down, 9);
+    const sockets = [a, peerA, b, peerB, c, peerC, d, peerD, first, second, target, dns];
+    for i in 0..sockets.Len() { Net.Close(sockets[i]); }
+    const rebound = Net.TryTcpListen(original);
+    Assert(Result.IsOk(rebound));
+    Net.Close(Result.UnwrapOr(rebound, 0 as int64));
+    Io.Println("Live changes: refusal rollback, upstream switch, DNS, port, routing and retained streams passed");
+}

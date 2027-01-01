@@ -1,13 +1,15 @@
 import OperatingSystem;
 import "Desktop.wang" as Desktop;
-import "Gateway.wang" as Gateway;
 import "Input.wang" as Input;
+import "Workspace.wang" as Workspace;
 import "Worker.wang" as Worker;
 
-fn active(ui: Desktop.Session, opt: Input.Options) -> string {
+fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<string>) -> string {
     const commands: Channel<int64> = Channel.Create(16);
+    const changes: Channel<string> = Channel.Create(1);
     const updates = Worker.Updates();
-    const worker = Worker.Launch(opt.text, ui.Selected(), opt.resolver, commands, updates);
+    const state = ui.workspace.state;
+    const worker = Worker.LaunchLive(state.Initial(), commands, updates, changes);
     var command = "";
     var started = false;
     while (command == "") {
@@ -18,10 +20,15 @@ fn active(ui: Desktop.Session, opt: Input.Options) -> string {
                 command = "failed";
                 break;
             }
-            if (!started) { ui.Begin(); started = true; }
-            ui.Update(packet);
+            if (packet == "applied" || packet.StartsWith("refused:")) {
+                ui.Acknowledge(packet);
+            } else {
+                if (!started) { ui.Begin(); started = true; }
+                ui.Update(packet);
+            }
         }
         if (command != "" || worker.IsDone()) { command = "failed"; break; }
+        ui.Advance(requests, results, changes, true);
         command = ui.Tick(started);
         if (command == "start") { command = ""; }
         if (ui.monitor.request != 0 && commands.Len() < 15) {
@@ -29,11 +36,13 @@ fn active(ui: Desktop.Session, opt: Input.Options) -> string {
         }
         Time.SleepMs(16);
     }
-    // The last slot is reserved for Stop. The worker has room to publish
-    // final byte counts even if the window no longer consumes snapshots.
     if (!worker.IsDone()) { commands.Send(Worker.Stop); }
     if (!worker.Join()) { return "error"; }
-    while (updates.Len() > 0) { ui.Update(updates.Receive()); }
+    while (updates.Len() > 0) {
+        const packet = updates.Receive();
+        if (packet == "applied" || packet.StartsWith("refused:")) { ui.Acknowledge(packet); }
+        else { ui.Update(packet); }
+    }
     ui.monitor.TakeRequest();
     return command;
 }
@@ -41,35 +50,39 @@ fn active(ui: Desktop.Session, opt: Input.Options) -> string {
 fn main() {
     const args = OperatingSystem.args();
     if (args.Len() == 1 && args.Get(0) == "--help") {
-        Io.Println("vpn233 PROFILE [--node NAME] [--dns IPV4]");
+        Io.Println("vpn233 [PROFILE [--node NAME] [--dns IPV4]]");
         return;
     }
-    // With no file, only offer local loopback, and never start automatically.
-    if (args.Len() == 0) {
-        const local = Input.Local("mixed-port: 17780\nrules:\n  - IP-CIDR,127.0.0.0/8,DIRECT\n  - MATCH,REJECT\n");
-        window(local);
-        return;
+    const ui = Desktop.Model();
+    const state = ui.workspace.state;
+    state.Restore();
+    if (args.Len() > 0) {
+        const opt = Input.Load(args, 0);
+        if (opt.error != "") { Input.Fail(opt.error); return; }
+        if (opt.descriptor != "" || opt.ca.Len() > 0) {
+            Input.Fail("desktop expects a validated local YAML profile; use the separate HTTPS fetch command first");
+            return;
+        }
+        state.Open(args.Get(0), opt.text, opt.selected, opt.resolver);
+        if (state.failed) { Input.Fail(state.message); return; }
     }
-    window(Input.Load(args, 0));
-}
-
-fn window(opt: Input.Options) {
-    if (opt.error != "") { Input.Fail(opt.error); return; }
-    if (opt.descriptor != "" || opt.ca.Len() > 0) {
-        Input.Fail("desktop expects a validated local YAML profile; use the separate HTTPS fetch command first");
-        return;
-    }
-    const preview = Gateway.Prepare(opt.text, opt.selected, opt.resolver);
-    if (preview.error != "") { Input.Fail(preview.error); return; }
-    const cfg = preview.config;
-    const ui = Desktop.Open(cfg.names, cfg.name, cfg.rules, cfg.listen, true);
+    ui.Select(state.book.page);
+    ui.Attach(true);
     if (!ui.Available()) { Input.Fail("native window unavailable"); return; }
+
+    const requests: Channel<string> = Channel.Create(2);
+    const results: Channel<string> = Channel.Create(1);
+    const idle: Channel<string> = Channel.Create(1);
+    const files = Workspace.Launch(requests, results, state.generation);
     while (true) {
+        ui.Advance(requests, results, idle, false);
         var command = ui.Tick(false);
-        if (command == "start") { command = active(ui, opt); }
+        if (command == "start" && !state.Busy() && state.Ready()) { command = active(ui, requests, results); }
         if (command == "failed") { ui.Failed(); }
-        if (command == "close" || command == "error") { break; }
+        if (command == "close" || command == "error" || files.IsDone()) { break; }
         Time.SleepMs(16);
     }
     ui.Close();
+    requests.Send("");
+    if (!files.Join()) { Input.Fail("workspace worker stopped"); }
 }

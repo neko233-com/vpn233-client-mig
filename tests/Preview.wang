@@ -7,8 +7,13 @@ import Checksum;
 
 fn main() {
     const args = OperatingSystem.args();
-    Assert(args.Len() <= 1);
-    const ui = Desktop.Model("", "", "IP-CIDR,127.0.0.0/8,DIRECT\nMATCH,REJECT", 17780);
+    Assert(args.Len() <= 2);
+    const ui = Desktop.Model();
+    if (args.Len() == 2) {
+        const page = args.Get(1).ToInt();
+        Assert(page > 0 && page <= 9);
+        ui.Select(page - 1);
+    }
     const c = ui.Draw();
     // Compare palette-independent pixel indices to catch palette-only skins.
     Io.Println(Checksum.crc32(c.pixels));

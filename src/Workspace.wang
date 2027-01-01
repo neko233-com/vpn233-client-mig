@@ -1,0 +1,277 @@
+import "Catalog.wang" as Catalog;
+import "Gateway.wang" as Gateway;
+import "Input.wang" as Input;
+import "Worker.wang" as Worker;
+import "Dns.wang" as Dns;
+
+// Only one candidate may be in flight. A snapshot is not an acknowledgement.
+const IDLE = 0;
+const READ = 1;
+const READING = 2;
+const PROPOSE = 3;
+const WAIT = 4;
+const SAVE = 5;
+const SAVING = 6;
+
+fn file(path: string) -> string {
+    if (!Catalog.ValidPath(path)) { return ""; }
+    const args: List<string> = List.New();
+    args.Push(path);
+    const opt = Input.Load(args, 0);
+    if (opt.error != "") { return ""; }
+    return opt.text;
+}
+
+// File operations never run inside a render or network callback.
+fn io(requests: Channel<string>, results: Channel<string>, initial: string) {
+    var generation = initial;
+    while (true) {
+        const request = requests.Receive();
+        if (request == "") { break; }
+        const value = request.Substr(1, request.Len()-1);
+        if (request.StartsWith("R")) {
+            results.Send(file(value));
+        } else {
+            const catalog = Catalog.Decode(value);
+            var reply = "failed";
+            if (catalog.error == "" && catalog.SaveIf(generation)) {
+                generation = catalog.Generation();
+                reply = "saved";
+            }
+            results.Send(reply);
+        }
+    }
+}
+
+pub fn Launch(requests: Channel<string>, results: Channel<string>, initial: string) -> Task {
+    return Task.Launch(io, requests, results, initial);
+}
+
+pub class State {
+    book: Catalog.Catalog;
+    text: string;
+    selected: string;
+    names: string;
+    rules: string;
+    listen: int64;
+    revision: int64;
+    generation: string;
+    message: string;
+    failed: bool;
+    private phase: int32;
+    private draft: Catalog.Catalog;
+    private path: string;
+    private content: string;
+    private node: string;
+    private newNames: string;
+    private newRules: string;
+    private newPort: int64;
+    private readOnly: bool;
+
+    pub fn Busy() -> bool { return self.phase != IDLE; }
+    pub fn Ready() -> bool { return self.text != ""; }
+
+    pub fn ActivePath() -> string {
+        if (self.book.active < 0) { return ""; }
+        return self.book.paths.Get(self.book.active);
+    }
+
+    pub fn Status(text: string, failed: bool) {
+        self.message = text;
+        self.failed = failed;
+    }
+
+    fn abort(reason: string) {
+        self.phase = IDLE;
+        self.content = "";
+        self.Status(reason, true);
+    }
+
+    fn copy() {
+        self.draft = self.book.Copy();
+        self.content = self.text;
+        self.node = self.selected;
+        self.path = self.ActivePath();
+        self.newNames = self.names;
+        self.newRules = self.rules;
+        self.newPort = self.listen;
+    }
+
+    fn commit(persist: bool) {
+        self.book = self.draft.Copy();
+        self.text = self.content;
+        self.content = "";
+        self.selected = self.node;
+        self.names = self.newNames;
+        self.rules = self.newRules;
+        self.listen = self.newPort;
+        self.revision += 1;
+        self.phase = IDLE;
+        self.Status("Applied", false);
+        if (persist) {
+            if (self.readOnly) { self.Status("Session only: check the workspace file.", true); }
+            else { self.phase = SAVE; self.Status("Applied. Saving choices...", false); }
+        }
+    }
+
+    fn validate(running: bool, persist: bool) {
+        if (self.draft.error != "") { self.abort("Invalid workspace choices."); return; }
+        if (self.content == "") {
+            if (running) { self.abort("Stop the proxy first."); return; }
+            self.newNames = "";
+            self.newRules = "";
+            self.newPort = 0;
+            self.node = "";
+            self.commit(persist);
+            return;
+        }
+        const next = Gateway.PrepareDesktop(self.content, self.node, self.draft.resolver, self.draft.port, self.draft.mode);
+        if (next.error != "") { self.abort(next.error); return; }
+        const cfg = next.config;
+        if (self.path != "" && !self.draft.Select(self.path, cfg.name)) {
+            self.abort("Cannot add this profile to the workspace.");
+            return;
+        }
+        self.node = cfg.name;
+        self.newNames = cfg.names;
+        self.newRules = cfg.rules;
+        self.newPort = cfg.listen;
+        if (running) {
+            self.phase = PROPOSE;
+            self.Status("Waiting for the proxy...", false);
+        } else { self.commit(persist); }
+    }
+
+    pub fn Import(path: string) {
+        if (self.Busy()) { return; }
+        if (!Catalog.ValidPath(path)) {
+            self.abort("Enter a relative .yaml or .yml path.");
+            return;
+        }
+        self.copy();
+        self.path = path;
+        self.phase = READ;
+        self.Status("Reading profile...", false);
+    }
+
+    pub fn Choose(node: string, running: bool) {
+        if (self.Busy() || !self.Ready() || node == self.selected) { return; }
+        self.copy();
+        self.node = node;
+        self.validate(running, true);
+    }
+
+    pub fn Forget(index: int32, running: bool) {
+        if (self.Busy()) { return; }
+        self.copy();
+        if (index == self.book.active) {
+            if (running) { self.abort("Stop the active proxy before removing it."); return; }
+            self.content = "";
+            self.path = "";
+        }
+        if (!self.draft.Remove(index)) { self.abort("Unknown profile."); return; }
+        if (self.content == "") { self.validate(false, true); }
+        else { self.commit(true); }
+    }
+
+    pub fn Settings(resolver: string, port: int64, mode: string, page: int32, running: bool) {
+        if (self.Busy()) { return; }
+        if (resolver != "" && !Dns.ValidServer(resolver)) { self.abort("Expected IPv4 or 127.0.0.1:port."); return; }
+        if (port < 0 || port > 65535 || page < 0 || page > 8) { self.abort("Invalid port or initial page."); return; }
+        if (mode != "rule" && mode != "global" && mode != "direct") { self.abort("Invalid mode."); return; }
+        if (!self.Ready() && mode == "global") { self.abort("Select a proxy node first."); return; }
+        self.copy();
+        self.draft.resolver = resolver;
+        self.draft.port = port;
+        self.draft.mode = mode;
+        self.draft.page = page;
+        self.validate(running, true);
+    }
+
+    pub fn Initial() -> string {
+        return Worker.Pack(self.text, self.selected, self.book.resolver, self.book.port, self.book.mode);
+    }
+
+    pub fn Acknowledge(message: string) {
+        if (self.phase != WAIT) { return; }
+        if (message == "applied") { self.commit(true); }
+        else if (message.StartsWith("refused:")) {
+            self.abort(message.Substr(8, message.Len()-8));
+        }
+    }
+
+    pub fn Tick(requests: Channel<string>, results: Channel<string>, changes: Channel<string>, running: bool) {
+        if (self.phase == IDLE) { return; }
+        if (self.phase == READ) {
+            requests.Send("R" + self.path);
+            self.phase = READING;
+            return;
+        }
+        if (self.phase == READING && results.Len() > 0) {
+            self.content = results.Receive();
+            if (self.content == "") { self.abort("Cannot read this local YAML file."); return; }
+            self.node = "";
+            const index = self.draft.Index(self.path);
+            if (index >= 0) { self.node = self.draft.nodes.Get(index); }
+            self.validate(running, true);
+        }
+        if ((self.phase == PROPOSE || self.phase == WAIT) && !running) {
+            self.abort("Proxy stopped. Change was not applied.");
+            return;
+        }
+        if (self.phase == PROPOSE && changes.Len() == 0) {
+            changes.Send(Worker.Pack(self.content, self.node, self.draft.resolver, self.draft.port, self.draft.mode));
+            self.phase = WAIT;
+        }
+        if (self.phase == SAVE) {
+            requests.Send("S" + self.book.Encode());
+            self.phase = SAVING;
+            return;
+        }
+        if (self.phase == SAVING && results.Len() > 0) {
+            if (results.Receive() == "saved") { self.Status("Saved", false); }
+            else { self.Status("Active for this session only. Save failed.", true); }
+            self.phase = IDLE;
+        }
+    }
+
+    pub fn Restore() {
+        self.book = Catalog.Load();
+        if (self.book.error != "") {
+            self.readOnly = true;
+            self.book = Catalog.New();
+            self.abort("Cannot load the workspace. Original file kept.");
+            return;
+        }
+        self.generation = self.book.Generation();
+        if (self.book.active < 0) { return; }
+        self.copy();
+        self.content = file(self.path);
+        if (self.content == "") { self.abort("Saved profile missing. Import a local file."); return; }
+        self.node = self.book.nodes.Get(self.book.active);
+        self.validate(false, false);
+    }
+
+    // Explicit startup arguments override saved preferences for this run.
+    // Do not write to disk unless the user later edits the workspace.
+    pub fn Open(path: string, text: string, node: string, resolver: string) {
+        self.copy();
+        self.draft.resolver = resolver;
+        self.draft.port = 0;
+        self.draft.mode = "rule";
+        self.draft.active = -1;
+        self.content = text;
+        self.node = node;
+        self.path = "";
+        if (Catalog.ValidPath(path)) { self.path = path; }
+        self.validate(false, false);
+    }
+}
+
+pub fn New() -> State {
+    return new State {
+        book:Catalog.New(), text:"", selected:"", names:"", rules:"", listen:0, revision:0, generation:"",
+        message:"", failed:false, phase:IDLE, draft:Catalog.New(), path:"", content:"",
+        node:"", newNames:"", newRules:"", newPort:0, readOnly:false
+    };
+}

@@ -3,15 +3,73 @@ import "Gateway.wang" as Gateway;
 pub const Stop: int64 = -1;
 pub const CloseAll: int64 = -2;
 
-// Two-slot, one producer channel. A periodic snapshot may only occupy the
-// first slot. Even if the window stops polling, the final flush cannot block.
+// Reserve one slot for the terminal snapshot. The network owner publishes a
+// snapshot or an acknowledgement only while the other slot is empty.
 pub fn Updates() -> Channel<string> {
     return Channel.Create(2);
 }
 
-fn Run(text: string, choice: string, commands: Channel<int64>, updates: Channel<string>) {
-    const fields = choice.Split("\n");
-    const proxy = Gateway.Prepare(text, fields[0], fields[1]);
+// The first four fields are single-line; the untouched YAML occupies the
+// tail. Never interpolate this private frame into diagnostics or snapshots.
+pub fn Pack(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
+    if (selected.Len() > 128 || resolver.Len() > 32 || mode.Len() > 6 ||
+    selected.Contains("\n") || selected.Contains("\r") || resolver.Contains("\n") ||
+    resolver.Contains("\r") || mode.Contains("\n") || mode.Contains("\r") ||
+    port < 0 || port > 65535 || text.Len() > 262144) { return ""; }
+    return selected + "\n" + resolver + "\n" + ToString(port) + "\n" + mode + "\n" + text;
+}
+
+class Change {
+    text: string;
+    selected: string;
+    resolver: string;
+    port: int64;
+    mode: string;
+}
+
+fn unpack(packet: string) -> Change {
+    const result = new Change {text:"", selected:"", resolver:"", port:-1, mode:""};
+    if (packet == "" || packet.Len() > 262320) { return result; }
+    const data = Bytes.FromString(packet);
+    const fields: List<string> = List.New();
+    var start: int32 = 0;
+    // UTF-8 node names can occupy four bytes per scalar. No splitting the
+    // profile into lines; it may include arbitrary indentation and CRLF.
+    for i in 0..data.Len() {
+        if (i > 560 || data[i] == 13) { return result; }
+        if (data[i] != 10) { continue; }
+        fields.Push(data.Slice(start,i).AsString());
+        start = i + 1;
+        if (fields.Len() == 4) { break; }
+    }
+    if (fields.Len() != 4 || start >= data.Len() || data.Len() - start > 262144) { return result; }
+    const digits = Bytes.FromString(fields.Get(2));
+    if (digits.Len() == 0 || digits.Len() > 5 || (digits.Len() > 1 && digits[0] == 48)) { return result; }
+    var port: int64 = 0;
+    for i in 0..digits.Len() {
+        if (digits[i] < 48 || digits[i] > 57) { return result; }
+        port = port * 10 + (digits[i] as int64) - 48;
+    }
+    if (port > 65535) { return result; }
+    result.selected = fields.Get(0);
+    result.resolver = fields.Get(1);
+    result.mode = fields.Get(3);
+    result.port = port;
+    result.text = data.Slice(start, data.Len()).AsString();
+    return result;
+}
+
+fn apply(proxy: Gateway.Gateway, packet: string) -> string {
+    const change = unpack(packet);
+    if (change.port < 0) { return "refused:invalid configuration frame"; }
+    const error = proxy.Reconfigure(change.text, change.selected, change.resolver, change.port, change.mode);
+    if (error != "") { return "refused:" + error; }
+    return "applied";
+}
+
+fn Run(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) {
+    const first = unpack(initial);
+    const proxy = Gateway.PrepareDesktop(first.text, first.selected, first.resolver, first.port, first.mode);
     if (!proxy.Start()) {
         updates.Send("error:" + proxy.error);
         return;
@@ -25,9 +83,14 @@ fn Run(text: string, choice: string, commands: Channel<int64>, updates: Channel<
         if (op == CloseAll) { proxy.DisconnectAll(); }
         if (op > 0) { proxy.Disconnect(op); }
         const now = Time.NowMs();
-        if ((op != 0 || now >= next || next - now > 120) && updates.Len() == 0) {
-            updates.Send(proxy.monitor.Take(now));
-            next = now + 120;
+        if (updates.Len() == 0) {
+            if (changes.Len() > 0) {
+                updates.Send(apply(proxy, changes.Receive()));
+                next = now;
+            } else if (op != 0 || now >= next || next - now > 120) {
+                updates.Send(proxy.monitor.Take(now));
+                next = now + 120;
+            }
         }
         if (!proxy.Step(40)) { break; }
     }
@@ -37,7 +100,41 @@ fn Run(text: string, choice: string, commands: Channel<int64>, updates: Channel<
     updates.Send(proxy.monitor.Take(Time.NowMs()));
 }
 
-// Only validated, single-line names and resolver addresses can enter choice.
+pub fn LaunchLive(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) -> Task {
+    return Task.Launch(Run, initial, commands, updates, changes);
+}
+
 pub fn Launch(text: string, node: string, dns: string, commands: Channel<int64>, updates: Channel<string>) -> Task {
-    return Task.Launch(Run, text, node + "\n" + dns, commands, updates);
+    const changes: Channel<string> = Channel.Create(1);
+    return LaunchLive(Pack(text, node, dns, 0, "rule"), commands, updates, changes);
+}
+
+@Test
+fn WorkerFrameBoundaries() {
+    const text = "rules:\r\n  - MATCH,REJECT\r\n";
+    const frame = unpack(Pack(text, "东京 / 1", "127.0.0.1:5354", 65535, "direct"));
+    AssertEq(frame.text, text);
+    AssertEq(frame.selected, "东京 / 1");
+    AssertEq(frame.port, 65535);
+    AssertEq(frame.mode, "direct");
+    AssertEq(frame.resolver, "127.0.0.1:5354");
+    AssertEq(unpack(Pack(text, "", "", 0, "rule")).port, 0);
+    AssertEq(Pack(text, "name\nmalformed", "", 0, "rule"), "");
+    AssertEq(Pack(text, "", "bad\rhost", 0, "rule"), "");
+    AssertEq(Pack(text, "", "", 65536, "rule"), "");
+    AssertEq(unpack("\n\n65536\nrule\n" + text).port, -1);
+    AssertEq(unpack("\n\n0\nrule\n").port, -1);
+    AssertEq(unpack("unframed").port, -1);
+}
+
+@Test
+fn WorkerAckNoProfileData() {
+    const text = "rules:\n  - MATCH,REJECT\n";
+    const proxy = Gateway.Prepare(text, "", "");
+    const result = apply(proxy, Pack(text + "  - BAD,sensitive,DIRECT\n", "", "", 0, "direct"));
+    Assert(result.StartsWith("refused:"));
+    Assert(!result.Contains("sensitive"));
+    AssertEq(proxy.plan.Route("example.org"), "REJECT");
+    AssertEq(apply(proxy, Pack(text, "", "", 0, "direct")), "applied");
+    AssertEq(proxy.plan.Route("example.org"), "DIRECT");
 }
