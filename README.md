@@ -24,7 +24,7 @@ wang task retro            # Windows x64 复古版
 wang task macos            # macOS arm64 两个 .app、ZIP 和 CLI
 ```
 
-Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。[Windows x64 与 macOS arm64 原生门禁](https://github.com/neko233-com/vpn233-client-mig/actions/runs/53088520739)均已验证两套窗口、回环网络及工作区。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
+Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。[Windows x64 与 macOS arm64 原生门禁](https://github.com/neko233-com/vpn233-client-mig/actions/runs/53090533093)均已验证两套窗口、回环网络及工作区。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
 
 按 1–9 查看概览、节点、规则、连接、流量、日志、本地配置、DNS 和设置，按 0 进入地图。首次打开不创建演示配置也不监听。首页 Enter 导入或启停，退出需确认。点击概览统计卡可进入连接和流量页。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
 
