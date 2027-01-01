@@ -5,7 +5,7 @@
 | ID | 模块 | 可写路径 |
 | --- | --- | --- |
 | L00 | integration | * |
-| L01 | desktop | src/Desktop.wang、src/Dashboard.wang、src/Appearance.wang、src/Typography.wang、src/FontData.wang、src/Icons.wang、src/SessionViews.wang、src/WorkspaceView.wang、src/RuleList.wang |
+| L01 | desktop | src/Desktop.wang、src/Dashboard.wang、src/Appearance.wang、src/Typography.wang、src/FontData.wang、src/Icons.wang、src/SessionViews.wang、src/WorkspaceView.wang、src/ProfilePicker.wang、src/NodeForm.wang、src/RuleList.wang |
 | L02 | offline geography | src/Geo.wang、src/Coast.wang |
 | L03 | map | src/Globe.wang、src/Atlas.wang |
 | L04 | node timing | src/Latency.wang、src/DelayBoard.wang |
@@ -16,7 +16,7 @@
 | L15 | protocol | src/Protocol.wang、src/Datagram.wang、src/RequestBody.wang |
 | L16 | dns | src/Dns.wang、src/DnsWire.wang、src/DnsTransport.wang |
 | L17 | profile | src/Profile.wang、src/FlowYaml.wang、src/Policy.wang |
-| L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang、src/ViewPreferences.wang |
+| L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang、src/ProfileFiles.wang、src/NodeDraft.wang、src/ViewPreferences.wang |
 | L19 | upstream | src/Upstream.wang |
 | L20 | cli | src/Main.wang |
 | L21 | build | Taskfile.yml、src/Version.wang、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、resources/NotoSansSC-OFL.txt |

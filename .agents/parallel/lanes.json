@@ -22,6 +22,8 @@
         "src/FontData.wang",
         "src/SessionViews.wang",
         "src/WorkspaceView.wang",
+        "src/ProfilePicker.wang",
+        "src/NodeForm.wang",
         "src/RuleList.wang"
       ],
       "mode": "write"
@@ -134,6 +136,8 @@
         "src/Input.wang",
         "src/Workspace.wang",
         "src/Catalog.wang",
+        "src/ProfileFiles.wang",
+        "src/NodeDraft.wang",
         "src/ViewPreferences.wang"
       ],
       "mode": "write"
