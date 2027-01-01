@@ -2,7 +2,7 @@ name: Wang desktop preview
 
 on:
   push:
-    branches: [main, wang/native-rewrite]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -56,4 +56,5 @@ jobs:
           if (!$exe) { throw 'Wang compiler missing' }
           $env:WANG_EXE = $exe.FullName
           $env:PATH = $exe.DirectoryName + [IO.Path]::PathSeparator + $env:PATH
+          $env:CWANG = "0"
           wang task native
