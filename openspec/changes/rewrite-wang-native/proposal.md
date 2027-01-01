@@ -1,6 +1,6 @@
 ## Why
 
-Replace Go/MyGo and the downloaded core with an independently implemented Wang client. Preserve the existing installed product and user data until equivalent behavior is verified.
+Replace Go/MyGo and the downloaded core with an independently implemented Wang client. Leave existing installations and their data untouched. Legacy migration is out of scope.
 
 ## What Changes
 
@@ -10,5 +10,5 @@ Replace Go/MyGo and the downloaded core with an independently implemented Wang c
 
 ## Impact
 
-- Affected specs: wang-runtime; legacy product requirements remain parity targets.
+- Affected specs: wang-runtime; functional parity does not include importing or converting older installations or their data.
 - Affected code: client, build and release, documentation.
