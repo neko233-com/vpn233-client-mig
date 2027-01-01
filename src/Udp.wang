@@ -13,6 +13,11 @@ pub const BURST = 8;
 const IDLE_US: int64 = 120000000;
 const MAX_TARGETS = 64;
 const MAX_RELAYS = 4;
+const IDLE = 0;
+const DIRECT = 1;
+const REUSE = 2;
+const PROXY = 3;
+const DIAL = 4;
 
 class Target {
     peer: bytes;
@@ -41,7 +46,21 @@ pub class Association {
     control: int64;
     inbound: int64;
     record: int64;
+    // The gateway accounts for the current datagram only on successful send.
+    target: string;
+    chain: string;
+    rule: string;
+    size: int64;
     packet: bytes;
+    private reply: bytes;
+    private phase: int32;
+    private length: int64;
+    private offset: int32;
+    private port: int64;
+    private node: int32;
+    private listen: int64;
+    private lookup: Dns.Lookup;
+    private dial: Upstream.Pending;
     private socket: int64;
     private localPort: int64;
     private client: bytes;
@@ -56,6 +75,11 @@ pub class Association {
     // A committed policy change invalidates old reply permissions and relay
     // endpoints, but leaves the local client-facing BND.ADDR unchanged.
     pub fn Reset() {
+        self.finish(false);
+        self.target = "";
+        self.chain = "";
+        self.rule = "";
+        self.size = 0;
         if (self.direct > 0) { Net.Close(self.direct); self.direct = 0; }
         while (self.relays.Len() > 0) { self.relays.Pop().Close(); }
         self.targets.Clear();
@@ -74,16 +98,19 @@ pub class Association {
 
     pub fn Close() {
         self.Reset();
-        Net.Close(self.socket);
-        Net.Close(self.control);
+        if (self.socket > 0) { Net.Close(self.socket); self.socket = 0; }
+        if (self.control > 0) { Net.Close(self.control); self.control = 0; }
     }
 
     pub fn Alive() -> bool {
-        const packet = self.packet;
-        return Time.NowUs() < self.deadline && Net.TryTcpRecvInto(self.control,packet,0,1) == -1;
+        if (self.control <= 0 || Time.NowUs() >= self.deadline) { return false; }
+        if (Net.TryTcpRecvInto(self.control,self.reply,0,1) == -1) { return true; }
+        self.deadline = 0;
+        return false;
     }
 
     pub fn Read() -> int64 {
+        if (self.Pending()) { return -1; }
         const packet = self.packet;
         const n = Net.TryUdpRecvFrom(self.socket,packet,0,MAX_PACKET,self.sender);
         if (n < 0) { return n; }
@@ -130,50 +157,104 @@ pub class Association {
         self.targets.Push(new Target {peer:peer.Slice(0,8), expires:now+IDLE_US});
     }
 
-    pub fn Direct(n: int64, frame: Wire.Frame, resolver: Dns.Resolver) -> bool {
-        const ip = resolver.Resolve(frame.host);
-        if (ip == "127.0.0.1" && frame.port == self.localPort) { return false; }
-        const dest = Wire.Peer(ip,frame.port);
+    // A busy association holds one datagram in packet. Other datagrams
+    // wait in the bounded kernel queue, not in an unbounded application list.
+    pub fn Pending() -> bool { return self.phase != IDLE; }
+
+    pub fn BeginDirect(n: int64, frame: Wire.Frame, resolver: Dns.Resolver) {
+        if (self.Pending() || frame.offset <= 0 || n < frame.offset || n > MAX_PACKET) { return; }
+        self.length = n;
+        self.offset = frame.offset;
+        self.port = frame.port;
+        self.lookup = resolver.Begin(frame.host);
+        self.phase = DIRECT;
+    }
+
+    // Only resolve the configured server; pass the original destination
+    // header to SOCKS5 unchanged. Relay list positions can change in Replies.
+    pub fn BeginProxy(n: int64, id: int32, host: string, port: int64, resolver: Dns.Resolver, listen: int64) {
+        if (self.Pending() || id < 0 || n < 8 || n > MAX_PACKET) { return; }
+        self.length = n;
+        self.node = id;
+        for i in 0..self.relays.Len() {
+            if (self.relays.Get(i).node == id) { self.phase = REUSE; return; }
+        }
+        if (self.relays.Len() >= MAX_RELAYS || Time.NowUs() < self.retry) { return; }
+        self.port = port;
+        self.listen = listen;
+        self.lookup = resolver.Begin(host);
+        self.phase = PROXY;
+    }
+
+    fn finish(sent: bool) -> int32 {
+        self.lookup.Close();
+        self.dial.Close();
+        self.phase = IDLE;
+        if (!sent) { return -1; }
+        self.deadline = Time.NowUs()+IDLE_US;
+        return 1;
+    }
+
+    fn sendDirect() -> bool {
+        const ip = self.lookup.ip;
+        if (ip == "127.0.0.1" && self.port == self.localPort) { return false; }
+        const dest = Wire.Peer(ip,self.port);
         if (dest.Len() != 8 || dest[0] == 0 || dest[0] >= 224) { return false; }
         if (self.direct <= 0) { self.direct = bind("0.0.0.0:0"); }
-        const length = n-frame.offset;
-        if (self.direct <= 0 || !self.Alive() || Net.TryUdpSendTo(self.direct,self.packet,frame.offset,length,dest) != length) { return false; }
+        const length = self.length-self.offset;
+        if (self.direct <= 0 || Net.TryUdpSendTo(self.direct,self.packet,self.offset,length,dest) != length) { return false; }
         self.remember(dest);
-        self.deadline = Time.NowUs()+IDLE_US;
         return true;
     }
 
-    // Resolve only the configured server. The SOCKS destination bytes,
-    // including any domain name, pass through unmodified.
-    pub fn Proxy(n: int64,id: int32,host: string,port: int64,resolver: Dns.Resolver,listen: int64) -> bool {
-        for i in 0..self.relays.Len() {
-            const relay = self.relays.Get(i);
-            if (relay.node == id) { return self.forward(relay,n); }
+    fn forward(relay: Relay) -> bool {
+        if (Net.TryTcpRecvInto(relay.control,self.reply,0,1) != -1) { return false; }
+        return Net.TryUdpSendTo(relay.socket,self.packet,0,self.length,relay.peer) == self.length;
+    }
+
+    // No poll or sleep. Return zero to resume next turn, one for a complete
+    // send or minus one for a dropped datagram. No direct fallback.
+    pub fn Advance(resolver: Dns.Resolver) -> int32 {
+        if (!self.Pending()) { return -1; }
+        if (!self.Alive()) { return self.finish(false); }
+        if (self.phase == REUSE) {
+            for i in 0..self.relays.Len() {
+                const relay = self.relays.Get(i);
+                if (relay.node == self.node) { return self.finish(self.forward(relay)); }
+            }
+            return self.finish(false);
         }
-        if (self.relays.Len() >= MAX_RELAYS || Time.NowUs() < self.retry) { return false; }
-        const ip = resolver.Resolve(host);
-        if (ip == "" || (ip == "127.0.0.1" && port == listen)) { return false; }
+        if (self.phase != DIAL) {
+            if (!resolver.Advance(self.lookup)) { return 0; }
+            if (self.phase == DIRECT) { return self.finish(self.sendDirect()); }
+            const ip = self.lookup.ip;
+            if (ip == "" || (ip == "127.0.0.1" && self.port == self.listen)) { return self.finish(false); }
+            self.dial = Upstream.BeginAssociate(ip,self.port);
+            self.phase = DIAL;
+        }
+        const status = self.dial.Advance();
+        if (status == 0) { return 0; }
+        if (status < 0) {
+            self.retry = Time.NowUs()+1000000;
+            return self.finish(false);
+        }
+        // Keep the validated peer in owned storage for native UDP windows.
         const peer = Bytes.New(8);
-        const control = Upstream.Associate(ip,port,peer);
-        if (control <= 0) { self.retry = Time.NowUs()+1000000; return false; }
+        if (!Binary.copy(peer,0,self.dial.peer,0,8)) { return self.finish(false); }
+        const control = self.dial.Take();
+        if (control <= 0) { return self.finish(false); }
         const socket = bind("0.0.0.0:0");
-        if (socket <= 0) { Net.Close(control); return false; }
-        const relay = new Relay {node:id,control:control,socket:socket,peer:peer};
+        if (socket <= 0) { Net.Close(control); return self.finish(false); }
+        const relay = new Relay {node:self.node,control:control,socket:socket,peer:peer};
         self.relays.Push(relay);
-        return self.forward(relay,n);
-    }
-
-    fn forward(relay: Relay,n: int64) -> bool {
-        if (!self.Alive() || Net.TryTcpRecvInto(relay.control,self.sender,0,1) != -1) { return false; }
-        if (Net.TryUdpSendTo(relay.socket,self.packet,0,n,relay.peer) != n) { return false; }
-        self.deadline = Time.NowUs()+IDLE_US;
-        return true;
+        return self.finish(self.forward(relay));
     }
 
     // Report only successfully written payload bytes, never protocol headers.
     pub fn Replies() -> int64 {
         if (!self.Alive()) { return 0; }
-        const packet = self.packet;
+        // The ingress datagram may still be waiting on DNS or a handshake.
+        const packet = self.reply;
         var down: int64 = 0;
         var i = self.relays.Len();
         while (i > 0) {
@@ -213,7 +294,9 @@ pub class Association {
 // Gateway owns the TCP descriptor. Only transfer it on a successful reply.
 pub fn Open(control: int64,host: string,port: int64) -> Association {
     const result = new Association {
-        control:0,inbound:0,record:0,packet:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
+        control:0,inbound:0,record:0,target:"",chain:"",rule:"",size:0,
+        packet:Bytes.New(MAX_PACKET),reply:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
+        phase:IDLE,length:0,offset:0,port:0,node:-1,listen:0,lookup:Dns.Empty(),dial:Upstream.Empty(),
         direct:0,targets:List.New(),relays:List.New(),choices:Map.New(),deadline:0,retry:0
     };
     if (!Net.PeerAddr(control).StartsWith("127.0.0.1:") || (host != "0.0.0.0" && host != "127.0.0.1")) { return result; }
@@ -232,4 +315,71 @@ pub fn Open(control: int64,host: string,port: int64) -> Association {
     result.localPort = local;
     result.deadline = Time.NowUs()+IDLE_US;
     return result;
+}
+
+fn waitUdp(socket: int64) {
+    const watch = Bytes.New(16);
+    Binary.write_le(watch,0,8,socket);
+    watch[8] = 1;
+    AssertEq(Net.UdpPoll(watch,0,1,1000),1);
+    AssertEq(watch[12],1);
+}
+
+@Test
+fn PendingDatagramIsolatedFromEstablishedReplies() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.TcpSetNonblocking(server,true);
+    const receiver = bind("127.0.0.1:0");
+    const port = ParseI64(Net.LocalAddr(receiver).Split(":")[1]);
+    const flow = Open(server,"127.0.0.1",port);
+    Assert(flow.control > 0);
+    const sender = bind("127.0.0.1:0");
+    const peer = Wire.Peer("127.0.0.1",ParseI64(Net.LocalAddr(sender).Split(":")[1]));
+    const dns = Dns.New(Net.LocalAddr(receiver));
+    Assert(Wire.Header(flow.packet,peer));
+    flow.packet[10] = 250;
+    flow.BeginDirect(11,Wire.Parse(flow.packet,11),dns);
+    AssertEq(flow.Advance(dns),1);
+    Assert(!flow.Pending());
+    waitUdp(sender);
+    const data = Bytes.New(32);
+    const from = Bytes.New(8);
+    AssertEq(Net.TryUdpRecvFrom(sender,data,0,32,from),1);
+    AssertEq(data[0],250);
+
+    // Request another destination but withhold the DNS answer. The prior
+    // DIRECT path can still deliver a return packet in the same turn.
+    const payload = Crypto.HexDecodeBytes("000000030c77616974696e672e7465737401bb7a");
+    Assert(Binary.copy(flow.packet,0,payload,0,payload.Len()));
+    flow.BeginDirect(payload.Len(),Wire.Parse(flow.packet,payload.Len()),dns);
+    AssertEq(flow.Advance(dns),0);
+    Assert(flow.Pending() && flow.Read() == -1);
+    waitUdp(receiver);
+    Assert(Net.TryUdpRecvFrom(receiver,data,0,32,Bytes.New(8)) > 0);
+    data[0] = 81;
+    AssertEq(Net.TryUdpSendTo(sender,data,0,1,from),1);
+    waitUdp(flow.direct);
+    AssertEq(flow.Replies(),1);
+    waitUdp(receiver);
+    AssertEq(Net.TryUdpRecvFrom(receiver,data,0,32,from),11);
+    AssertEq(data[10],81);
+    AssertEq(Crypto.HexEncode(flow.packet.Slice(0,payload.Len())),Crypto.HexEncode(payload));
+    flow.Reset();
+    Assert(!flow.Pending() && flow.Advance(dns) == -1);
+    Assert(flow.Alive());
+
+    // Cancel an in-flight SOCKS5 setup while its peer withholds the reply.
+    const upstreamPort = ParseI64(Net.LocalAddr(listener).Split(":")[1]);
+    flow.BeginProxy(payload.Len(),0,"127.0.0.1",upstreamPort,dns,0);
+    AssertEq(flow.Advance(dns),0);
+    Assert(flow.Pending());
+    flow.Close();
+    Assert(!flow.Pending() && !flow.Alive());
+    AssertEq(flow.Advance(dns),-1);
+    Net.Close(client);
+    Net.Close(listener);
+    Net.Close(receiver);
+    Net.Close(sender);
 }
