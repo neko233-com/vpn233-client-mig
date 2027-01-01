@@ -57,4 +57,5 @@ try {
     if ((Get-FileHash -LiteralPath $notice).Hash -ne (Get-FileHash -LiteralPath 'resources/NotoSansSC-OFL.txt').Hash) {
         throw 'Desktop package missing the matching font license'
     }
+    & "$root/scripts/check-packaged-app.ps1"
 } finally { Pop-Location }

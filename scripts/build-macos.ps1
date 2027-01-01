@@ -5,6 +5,7 @@ using namespace System.IO.Compression
 # Preview bundles only. Cross-builds are not a Gatekeeper or native launch test.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$env:CWANG = '0'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'build/macos-arm64'
 

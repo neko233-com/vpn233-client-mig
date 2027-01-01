@@ -28,7 +28,7 @@ if ($IsWindows -and $arch -eq 'X64' -and $Target -ceq 'windows-x64') {
 if (![Path]::IsPathFullyQualified($Destination)) { throw 'Absolute destination required' }
 $destination = [Path]::TrimEndingDirectorySeparator([Path]::GetFullPath($Destination))
 $parent = [Directory]::GetParent($destination)
-if (!$parent -or !$parent.Exists -or $parent.LinkTarget -or
+if (!$parent -or !$parent.Exists -or $parent.LinkTarget -or ($parent.Attributes -band [FileAttributes]::ReparsePoint) -or
     [Path]::GetFileName($destination).IndexOfAny([Path]::GetInvalidFileNameChars()) -ge 0 -or
     (Test-Path -LiteralPath $destination) -or [DirectoryInfo]::new($destination).LinkTarget) {
     throw 'Expected an unused destination inside an existing build or fixture directory'

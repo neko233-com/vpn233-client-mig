@@ -37,11 +37,8 @@ cmds = ["wang build-bin . -o build/cli"]
 
 [tasks.desktop]
 deps = ["restore"]
-desc = "Build the Windows x64 desktop client"
-cmds = [
-    "wang build-bin src/Window.wang --target windows -o build/desktop",
-    "pwsh -NoProfile -Command Copy-Item -LiteralPath resources/NotoSansSC-OFL.txt -Destination build/desktop/NotoSansSC-OFL.txt -ErrorAction Stop",
-]
+desc = "Build the Windows x64 GUI client, portable ZIP and SHA-256"
+cmds = ["pwsh -NoProfile -File scripts/build-windows.ps1"]
 
 [tasks.native]
 desc = "Native Windows x64 or macOS arm64 gate"
@@ -53,7 +50,7 @@ cmds = ["wang build-bin src/Fetch.wang -o build/fetch"]
 
 [tasks.macos]
 deps = ["restore"]
-desc = "Build Apple Silicon app bundle and secure CLI"
+desc = "Build Apple Silicon app bundle, ZIP, SHA-256 and secure CLI"
 cmds = ["pwsh -NoProfile -File scripts/build-macos.ps1"]
 
 [tasks.gallery]
