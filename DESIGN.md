@@ -1,6 +1,6 @@
 # VPN233 DESIGN.md
 
-> Wang 开发版：桌面只沿用原版 VPN233 的 Clash Verge Rev 风格，以 docs/assets/first-run.png、home.png 与 proxies.png 为视觉基线。1000×660 逻辑画布上保留 204 px 左栏、页头分段控件与当前状态。Desktop、Dashboard、SessionViews、WorkspaceView 和 Atlas 负责布局与交互；Appearance、Icons 和 Typography 提供应用层令牌、线性图标及中英文排版。客户端使用独立 WangGUI-Mono，Retro 仅作 Gallery 示例。设置中的浅色与深色复用控件和命中区域，Appearance.Themed 先选择语义调色板再生成抗锯齿色阶。深浅切换和日志记录级别单独保存在 ViewPreferences，不重启代理。节点、地图共享策略组和测试数据。未接通的系统功能不得画成已启用。
+> Wang 开发版：桌面只沿用原版 VPN233 的 Clash Verge Rev 风格，以 docs/assets/first-run.png、home.png 与 proxies.png 为视觉基线。1000×660 逻辑画布上保留 204 px 左栏、页头分段控件与当前状态。Desktop、Dashboard、SessionViews、WorkspaceView 和 Atlas 负责布局与交互；Appearance、Icons 和 Typography 提供应用层令牌、线性图标及中英文排版。客户端使用独立 WangGUI-Mono，Retro 仅作 Gallery 示例。设置中的浅色与深色复用控件和命中区域，Appearance.Themed 先选择语义调色板再生成抗锯齿色阶。深浅切换和日志记录级别单独保存在 ViewPreferences，不重启代理。节点、地图共享策略组和测试数据。进程页用 ProcessView 双卡片展示同一进程中的客户端与代理，DesktopRun 在旧任务结束后才允许重启。停止、重启和退出共用二次确认。未接通的系统功能不得画成已启用。
 >
 > 以下是 v0.9.35 历史设计基线，不是开发版已实现的功能列表。
 > 唯一实现源：`internal/ui/theme.go`、`internal/ui/widgets.go`、`internal/ui/ui.go`、`internal/ui/layout.go`。
