@@ -1,33 +1,83 @@
 import Canvas;
 import Charts;
 import Controls;
-import Style as UI;
+import "Appearance.wang" as UI;
 import "Monitor.wang" as Monitor;
 
-const SIZE = 8;
 const ACTIVE = 0;
 const HISTORY = 1;
 const LOGS = 2;
 const FIRST = 110;
+const END_ROW = 130;
+const RESET = 150;
+const CATEGORY = 151;
 
-fn tab(index: int32) -> UI.Box { return UI.Bounds(240 + index*156, 92, 148, 42); }
+fn tab(index: int32) -> UI.Box { return UI.Bounds(226 + index*106, 90, 106, 28); }
 fn query(logs: bool) -> UI.Box {
-    if (logs) { return UI.Bounds(240, 92, 560, 42); }
-    return UI.Bounds(556, 92, 244, 42);
+    if (logs) { return UI.Bounds(366, 88, 406, 32); }
+    return UI.Bounds(644, 88, 232, 32);
 }
-fn bulk() -> UI.Box { return UI.Bounds(812, 92, 164, 42); }
-fn table() -> UI.Box { return UI.Bounds(240, 150, 736, SIZE*50); }
-fn previous() -> UI.Box { return UI.Bounds(680, 570, 132, 48); }
-fn next() -> UI.Box { return UI.Bounds(828, 570, 148, 48); }
-fn confirm() -> UI.Dialog { return UI.Confirmation(UI.Bounds(328, 225, 560, 202)); }
-fn dismiss() -> UI.Box { return UI.Bounds(264, 568, 160, 44); }
-fn disconnect() -> UI.Box { return UI.Bounds(744, 568, 208, 44); }
+fn category() -> UI.Box { return UI.Bounds(224, 88, 132, 32); }
+fn bulk() -> UI.Box { return UI.Bounds(886, 88, 92, 32); }
+fn previous() -> UI.Box { return UI.Bounds(814, 610, 78, 30); }
+fn next() -> UI.Box { return UI.Bounds(900, 610, 78, 30); }
+fn confirm() -> UI.Dialog { return UI.Confirmation(UI.Bounds(365, 236, 472, 174)); }
+fn dismiss() -> UI.Box { return UI.Bounds(246, 578, 82, 32); }
+fn disconnect() -> UI.Box { return UI.Bounds(788, 578, 168, 32); }
+fn clearFilter() -> UI.Box { return UI.Bounds(551, 392, 100, 32); }
+fn endRow(y: int32) -> UI.Box { return UI.Bounds(906, y + 4, 58, 28); }
+
+fn centered(c: Canvas.Canvas, b: UI.Box, text: string, ink: int32, px: int32, bold: bool) {
+    UI.Text(c, b.x + (b.w - UI.Width(text,px,bold))/2, b.y + (b.h-px)/2, text, ink, px, bold);
+}
+
+fn action(c: Canvas.Canvas, b: UI.Box, text: string, enabled: bool) {
+    if (enabled) { b.Button(c, text, false); return; }
+    c.Rect(b.x,b.y,b.w,b.h,UI.Border,7);
+    c.Rect(b.x+1,b.y+1,b.w-2,b.h-2,UI.Highlight,6);
+    centered(c,b,text,UI.Muted,13,false);
+}
+
+fn segment(c: Canvas.Canvas, index: int32, title: string, selected: bool) {
+    const b = tab(index);
+    if (selected) { c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6); }
+    centered(c,b,title,UI.Ink,13,selected);
+}
+
+fn empty(c: Canvas.Canvas, center: int32, top: int32, icon: string, title: string, hint: string) {
+    c.Rect(center-18,top,36,36,UI.Highlight,11);
+    UI.Icon(c,center-8,top+10,icon,UI.Muted);
+    UI.Text(c,center-UI.Width(title,15,true)/2,top+50,title,UI.Ink,15,true);
+    UI.Text(c,center-UI.Width(hint,12,false)/2,top+78,hint,UI.Muted,12,false);
+}
+
+fn eventType(message: string) -> int32 {
+    if (message.StartsWith("Open #") || message.StartsWith("Close #")) { return 1; }
+    if (message.StartsWith("Reject ")) { return 2; }
+    if (message.StartsWith("Dial failed ") || message.StartsWith("error:")) { return 3; }
+    return 4;
+}
+
+fn eventName(index: int32) -> string {
+    if (index == 0) { return "全部"; }
+    if (index == 1) { return "连接"; }
+    if (index == 2) { return "拒绝"; }
+    if (index == 3) { return "错误"; }
+    return "其他";
+}
+
+fn units(n: int64, unit: int64, suffix: string) -> string {
+    const tenth = n%unit*10/unit;
+    if (tenth == 0) { return ToString(n/unit)+suffix; }
+    return ToString(n/unit)+"."+ToString(tenth)+suffix;
+}
 
 pub fn Amount(n: int64) -> string {
     if (n < 1024) { return ToString(n)+" B"; }
-    if (n < 1048576) { return ToString(n/1024)+" KiB"; }
-    if (n < 1073741824) { return ToString(n/1048576)+" MiB"; }
-    return ToString(n/1073741824)+" GiB";
+    if (n < 1048576) { return units(n,1024," KiB"); }
+    if (n < 1073741824) { return units(n,1048576," MiB"); }
+    if (n < 1099511627776) { return units(n,1073741824," GiB"); }
+    return units(n,1099511627776," TiB");
 }
 
 fn pad(n: int64) -> string {
@@ -40,18 +90,61 @@ fn utc(ms: int64) -> string {
     return pad(s/3600%24) + ":" + pad(s/60%60) + ":" + pad(s%60) + " UTC";
 }
 
+fn duration(item: Monitor.Record, now: int64) -> string {
+    var end = item.ended;
+    if (end == 0) { end = now; }
+    if (end < item.started) { return "—"; }
+    const seconds = (end-item.started)/1000;
+    if (seconds < 60) { return ToString(seconds)+" 秒"; }
+    if (seconds < 3600) { return ToString(seconds/60)+" 分"; }
+    return ToString(seconds/3600)+" 时";
+}
+
 fn detail(item: Monitor.Record, now: int64) -> string {
     var end = item.ended;
-    var status = "Active";
+    var status = "已关闭  " + utc(end);
     if (end == 0) {
         end = now;
-        status = "Up " + Amount(item.upRate) + "/s  Down " + Amount(item.downRate) + "/s";
+        status = "活跃    上传 " + Amount(item.upRate) + "/s    下载 " + Amount(item.downRate) + "/s";
     }
-    else { status = "Closed " + utc(end); }
-    return "#{item.id}  {item.kind}  {status}\n" + item.target +
-    "\nRoute: " + item.route + "\nRule: " + item.rule + "\nStart: " + utc(item.started) +
-    "    Duration: " + ToString((end-item.started)/1000) + " s" +
-    "\nUpload: {item.up} B    Download: {item.down} B";
+    return "#{item.id}    {item.kind}    {status}\n主机    " + item.target +
+    "\n链路    " + item.route + "\n规则    " + item.rule + "\n开始    " + utc(item.started) +
+    "    时长    " + ToString((end-item.started)/1000) + " 秒" +
+    "\n上传    {item.up} B    下载    {item.down} B";
+}
+
+fn column(c: Canvas.Canvas, x: int32, title: string) {
+    if (x > 240) { c.Rect(x-9,142,1,16,UI.Border,0); }
+    UI.Text(c,x,144,title,UI.Muted,12,true);
+}
+
+fn connectionHeader(c: Canvas.Canvas, history: bool) {
+    column(c,240,"主机");
+    column(c,449,"流量");
+    column(c,577,"链路");
+    column(c,703,"规则");
+    column(c,820,"时长");
+    if (history) { column(c,889,"关闭 (UTC)"); }
+    c.Rect(234,167,734,1,UI.Border,0);
+}
+
+fn connection(c: Canvas.Canvas, y: int32, item: Monitor.Record, now: int64) {
+    UI.Text(c,240,y+4,UI.Clip(item.target,192,12,false),UI.Ink,12,false);
+    UI.Text(c,240,y+20,UI.Clip(item.kind,192,11,false),UI.Muted,11,false);
+    UI.Icon(c,446,y+2,"down",UI.Download);
+    UI.Icon(c,446,y+18,"up",UI.Upload);
+    UI.Text(c,466,y+4,Amount(item.down),UI.Ink,11,false);
+    UI.Text(c,466,y+20,Amount(item.up),UI.Ink,11,false);
+    UI.Text(c,577,y+12,UI.Clip(item.route,110,12,false),UI.Ink,12,false);
+    UI.Text(c,703,y+12,UI.Clip(item.rule,100,12,false),UI.Ink,12,false);
+    UI.Text(c,820,y+12,duration(item,now),UI.Ink,12,false);
+    if (item.ended > 0) { UI.Text(c,889,y+12,utc(item.ended).Substr(0,8),UI.Muted,12,false); }
+    else { endRow(y).Button(c,"结束",false); }
+}
+
+fn rate(c: Canvas.Canvas, x: int32, y: int32, direction: string, speed: int64, ink: int32) {
+    UI.Icon(c,x,y,direction,ink);
+    UI.Text(c,x+18,y+2,Amount(speed)+"/s",UI.Muted,11,false);
 }
 
 pub class Panel {
@@ -60,6 +153,8 @@ pub class Panel {
     filter: Controls.Filter;
     mode: int32;
     offset: int32;
+    private categoryIndex: int32;
+    private total: int32;
     // IDs and text owned by the painted rows, not by a newer network snapshot.
     private keys: List<int64>;
     private details: List<string>;
@@ -81,6 +176,8 @@ pub class Panel {
         if (logs) { self.mode = LOGS; }
         self.filter.Focus(false);
         self.filter.Clear();
+        self.total = 0;
+        self.categoryIndex = 0;
         self.offset = 0;
         self.line = 0;
         self.description = "";
@@ -105,7 +202,7 @@ pub class Panel {
         // A selected row may naturally end while a confirmation is open.
         // Dismiss the question; it must never turn into a bulk operation.
         self.asking = "";
-        self.description = "This connection has ended.";
+        self.description = "连接已结束。";
         for i in 0..self.data.closed.Len() {
             const item = self.data.closed.Get(i);
             if (item.id == self.selected) { self.description = detail(item, self.data.now); }
@@ -114,6 +211,26 @@ pub class Panel {
     }
 
     pub fn Modal() -> bool { return self.description != "" || self.asking != ""; }
+
+    fn table() -> UI.Box {
+        if (self.mode == LOGS) { return UI.Bounds(234,142,734,448); }
+        return UI.Bounds(234,168,734,432);
+    }
+
+    fn rowHeight() -> int32 {
+        if (self.mode == LOGS) { return 28; }
+        return 36;
+    }
+
+    fn pageSize() -> int32 { return self.table().h / self.rowHeight(); }
+
+    fn count() -> int32 {
+        if (self.mode == ACTIVE) { return self.data.live.Len() as int32; }
+        if (self.mode == HISTORY) { return self.data.closed.Len() as int32; }
+        return self.data.logs.Len() as int32;
+    }
+
+    fn filtered() -> bool { return self.filter.text != "" || self.categoryIndex != 0; }
 
     pub fn Hit(x: int32, y: int32) -> int32 {
         if (self.asking != "") {
@@ -132,19 +249,35 @@ pub class Panel {
             if (tab(1).Contains(x,y)) { return 101; }
         }
         if (query(self.mode == LOGS).Contains(x,y)) { return 102; }
-        if (bulk().Contains(x,y)) { return 103; }
-        if (previous().Contains(x,y)) { return 104; }
-        if (next().Contains(x,y)) { return 105; }
-        const i = table().RowAt(x,y,50);
-        if (i >= 0 && i < self.keys.Len()) { return FIRST + i; }
+        if (self.mode == LOGS && category().Contains(x,y)) { return CATEGORY; }
+        if (self.count() > 0 && bulk().Contains(x,y)) { return 103; }
+        if (self.offset > 0 && previous().Contains(x,y)) { return 104; }
+        if (self.offset + self.pageSize() < self.total && next().Contains(x,y)) { return 105; }
+        if (self.total == 0 && self.filtered() && clearFilter().Contains(x,y)) { return RESET; }
+        const list = self.table();
+        const i = list.RowAt(x,y,self.rowHeight());
+        if (i >= 0 && i < self.keys.Len()) {
+            if (self.mode == ACTIVE && endRow(list.y+i*self.rowHeight()).Contains(x,y)) { return END_ROW + i; }
+            return FIRST + i;
+        }
         return 0;
     }
 
     pub fn Capture(id: int32) {
         self.pressed = "";
-        if (id >= FIRST && id-FIRST < self.details.Len()) {
-            self.pressed = self.details.Get(id-FIRST).Split("\n")[0];
-        }
+        const row = self.rowIndex(id);
+        if (row >= 0) { self.pressed = self.identity(row); }
+    }
+
+    fn rowIndex(id: int32) -> int32 {
+        if (id >= FIRST && id-FIRST < self.details.Len()) { return id-FIRST; }
+        if (self.mode == ACTIVE && id >= END_ROW && id-END_ROW < self.details.Len()) { return id-END_ROW; }
+        return -1;
+    }
+
+    fn identity(row: int32) -> string {
+        if (self.mode == ACTIVE) { return ToString(self.keys.Get(row)); }
+        return self.details.Get(row);
     }
 
     pub fn Page(direction: int32) {
@@ -154,8 +287,9 @@ pub class Panel {
             if (self.line < 0) { self.line = 0; }
             return;
         }
-        if (direction < 0 && self.offset >= SIZE) { self.offset -= SIZE; }
-        if (direction > 0 && self.keys.Len() == SIZE) { self.offset += SIZE; }
+        const size = self.pageSize();
+        if (direction < 0 && self.offset >= size) { self.offset -= size; }
+        if (direction > 0 && self.offset+size < self.total) { self.offset += size; }
     }
 
     pub fn Choose(id: int32) {
@@ -173,22 +307,24 @@ pub class Panel {
             return;
         }
         if (id == 106) { self.description = ""; self.selected = 0; return; }
-        if (id == 108 && self.selected > 0) { self.asking = "Close this connection?"; return; }
+        if (id == 108 && self.selected > 0) { self.asking = "确定结束这条连接吗？"; return; }
         if (self.Modal()) { return; }
         if (id == 100 || id == 101) { self.mode = id - 100; self.offset = 0; }
         if (id == 103) {
-            if (self.mode == ACTIVE && self.data.live.Len() > 0) { self.asking = "Close all connections?"; }
-            if (self.mode == HISTORY && self.data.closed.Len() > 0) { self.asking = "Clear closed history?"; }
-            if (self.mode == LOGS && self.data.logs.Len() > 0) { self.asking = "Clear all logs?"; }
+            if (self.mode == ACTIVE && self.data.live.Len() > 0) { self.asking = "确定关闭全部活跃连接（包括未显示的）吗？"; }
+            if (self.mode == HISTORY && self.data.closed.Len() > 0) { self.asking = "确定清空全部已关闭记录吗？"; }
+            if (self.mode == LOGS && self.data.logs.Len() > 0) { self.asking = "确定清空全部日志吗？"; }
         }
         if (id == 104) { self.Page(-1); }
         if (id == 105) { self.Page(1); }
-        if (id >= FIRST && id-FIRST < self.details.Len()) {
-            const text = self.details.Get(id-FIRST);
-            if (text.Split("\n")[0] != self.pressed) { return; }
-            self.description = text;
-            self.selected = self.keys.Get(id-FIRST);
+        if (id == CATEGORY) { self.categoryIndex = (self.categoryIndex+1)%5; self.offset = 0; }
+        if (id == RESET) { self.filter.Clear(); self.categoryIndex = 0; self.offset = 0; }
+        const row = self.rowIndex(id);
+        if (row >= 0 && self.identity(row) == self.pressed) {
+            self.description = self.details.Get(row);
+            self.selected = self.keys.Get(row);
             self.line = 0;
+            if (id >= END_ROW && self.selected > 0) { self.asking = "确定结束这条连接吗？"; }
         }
     }
 
@@ -211,7 +347,9 @@ pub class Panel {
         if (self.mode == LOGS) {
             for i in 0..self.data.logs.Len() {
                 const index = self.data.logs.Len()-1-i;
-                if (self.filter.Matches(self.data.logs.Get(index))) { found.Push(index); }
+                const message = self.data.logs.Get(index);
+                if (self.categoryIndex != 0 && eventType(message) != self.categoryIndex) { continue; }
+                if (self.filter.Matches(message)) { found.Push(index); }
             }
         } else {
             var records = self.data.live;
@@ -228,56 +366,87 @@ pub class Panel {
     }
 
     fn showDetail(c: Canvas.Canvas) {
-        UI.Bounds(240, 92, 736, 540).Card(c);
+        UI.Bounds(224,88,754,552).Card(c);
+        if (self.mode == LOGS) { UI.Section(c,246,108,"log","日志详情",UI.Ink,UI.Highlight); }
+        else { UI.Section(c,246,108,"link","连接详情",UI.Ink,UI.Highlight); }
+        c.Rect(246,151,710,1,UI.Border,0);
         const lines: List<string> = List.New();
         for part in self.description.Split("\n") {
-            const ascii = Canvas.Printable(part, 4096);
             var at: int32 = 0;
-            while (at < ascii.Len()) {
-                var count = ascii.Len() - at;
-                if (count > 55) { count = 55; }
-                lines.Push(ascii.Substr(at, count));
+            while (at < part.Len()) {
+                var count = part.Len() - at;
+                if (count > 48) { count = 48; }
+                lines.Push(part.Substr(at, count));
                 at += count;
             }
         }
         while (self.line > 0 && self.line >= lines.Len()) { self.line -= 8; }
         for i in 0..14 {
             if (i+self.line >= lines.Len()) { break; }
-            c.Label(264, 120+i*30, lines.Get(self.line+i), UI.Text, 2);
+            UI.Text(c,246,170+i*26,lines.Get(self.line+i),UI.Ink,14,false);
         }
-        if (lines.Len() > 14) { c.Label(264, 539, "PgUp / PgDn  -  scroll details", UI.Muted, 2); }
-        dismiss().Button(c, "Back", false);
-        if (self.selected > 0) { disconnect().Button(c, "Disconnect", true); }
+        if (lines.Len() > 14) { UI.Text(c,246,544,"按 PgUp / PgDn 翻页",UI.Muted,12,false); }
+        dismiss().Button(c,"返回",false);
+        if (self.selected > 0) { disconnect().Button(c,"结束连接",true); }
+    }
+
+    fn toolbar(c: Canvas.Canvas) {
+        if (self.mode == LOGS) {
+            category().Card(c);
+            UI.Text(c,238,97,eventName(self.categoryIndex),UI.Ink,13,false);
+            UI.Icon(c,329,96,"chevron",UI.Muted);
+            query(true).Field(c,self.filter.text,"过滤日志内容",self.filter.focused);
+            centered(c,UI.Bounds(772,88,114,32),ToString(self.total)+" / "+ToString(self.count())+" 行",UI.Muted,12,false);
+            action(c,bulk(),"清空",self.count() > 0);
+            return;
+        }
+        UI.Bounds(224,88,216,32).Card(c);
+        segment(c,0,"活跃 "+ToString(self.data.live.Len()),self.mode == ACTIVE);
+        segment(c,1,"已关闭 "+ToString(self.data.closed.Len()),self.mode == HISTORY);
+        if (self.series.Count() > 0) {
+            rate(c,452,96,"down",self.series.downRate,UI.Download);
+            rate(c,548,96,"up",self.series.upRate,UI.Upload);
+        }
+        query(false).Field(c,self.filter.text,"过滤主机、协议、链路、规则",self.filter.focused);
+        if (self.mode == ACTIVE && self.count() > 0) { bulk().Button(c,"关闭全部",true); }
+        else if (self.mode == ACTIVE) { action(c,bulk(),"关闭全部",false); }
+        else { action(c,bulk(),"清空历史",self.count() > 0); }
+    }
+
+    fn showEmpty(c: Canvas.Canvas) {
+        if (self.filtered()) {
+            empty(c,601,282,"search","没有匹配的记录","换个关键词，或清除筛选条件后再试。");
+            clearFilter().Button(c,"清除筛选",true);
+        } else if (self.mode == LOGS) {
+            empty(c,601,308,"log","还没有日志","启动本地代理后，这里会显示运行和连接记录。");
+        } else if (self.mode == HISTORY) {
+            empty(c,601,320,"clock","暂无已关闭连接","连接关闭后会显示在这里，最多保留最近 300 条。");
+        } else {
+            empty(c,601,320,"link","当前没有活跃连接","应用通过本地代理访问网络后，这里会显示实时连接。");
+        }
     }
 
     fn showTable(c: Canvas.Canvas) {
-        var action = "Close all";
-        var empty = "No live tunnels. Route a TCP request here.";
-        if (self.mode == HISTORY) { action = "Clear"; empty = "Ended tunnels will appear here."; }
-        if (self.mode == LOGS) { action = "Clear"; empty = "No events yet. Start the proxy to collect logs."; }
-        else {
-            tab(0).Button(c, "Live " + ToString(self.data.live.Len()), self.mode == ACTIVE);
-            tab(1).Button(c, "Closed " + ToString(self.data.closed.Len()), self.mode == HISTORY);
-        }
-        query(self.mode == LOGS).Field(c, self.filter.text, "Filter", self.filter.focused);
-        bulk().Button(c, action, false);
-        const list = table();
-        list.Card(c);
         const found = self.matches();
-        while (self.offset > 0 && self.offset >= found.Len()) { self.offset -= SIZE; }
+        self.total = found.Len() as int32;
+        self.toolbar(c);
+        const size = self.pageSize();
+        while (self.offset > 0 && self.offset >= self.total) { self.offset -= size; }
         self.keys.Clear();
         self.details.Clear();
-        if (found.Len() == 0) {
-            if (self.filter.text != "") { empty = "No matches. Press Esc in the filter to clear it."; }
-            c.Label(264, 187, empty, UI.Muted, 2);
-        }
-        for i in 0..SIZE {
-            if (self.offset+i >= found.Len()) { break; }
+        UI.Bounds(224,130,754,472).Card(c);
+        if (self.mode != LOGS) { connectionHeader(c,self.mode == HISTORY); }
+        if (self.total == 0) { self.showEmpty(c); return; }
+        const list = self.table();
+        for i in 0..size {
+            if (self.offset+i >= self.total) { break; }
             const index = found.Get(self.offset+i);
-            const row = list.Row(i, 50);
+            const row = list.Row(i,self.rowHeight());
             if (self.mode == LOGS) {
                 const message = self.data.logs.Get(index);
-                row.Item(c, ToString(index+1), message, "", i > 0);
+                UI.Text(c,240,row.y+8,"#"+ToString(index+1),UI.Muted,12,false);
+                UI.Text(c,301,row.y+8,eventName(eventType(message)),UI.Ink,12,true);
+                UI.Text(c,359,row.y+8,UI.Clip(message,602,12,false),UI.Ink,12,false);
                 self.keys.Push(0);
                 self.details.Push(message);
             } else {
@@ -287,41 +456,116 @@ pub class Panel {
                 var key: int64 = 0;
                 if (self.mode == ACTIVE) { key = item.id; }
                 self.keys.Push(key);
-                self.details.Push(detail(item, self.data.now));
-                const label = Canvas.Printable(item.target, 28) + "  " + item.route;
-                row.Item(c, ToString(item.id), label, Amount(item.up + item.down), i > 0);
+                self.details.Push(detail(item,self.data.now));
+                connection(c,row.y,item,self.data.now);
             }
         }
-        c.Label(240, 587, ToString(found.Len())+" items   Page "+ToString(1 + self.offset / SIZE), UI.Muted, 2);
-        previous().Button(c, "Previous", false);
-        next().Button(c, "Next", false);
+        const page = 1 + self.offset/size;
+        const pages = (self.total+size-1)/size;
+        UI.Text(c,226,619,"共 {self.total} 条    第 {page} / {pages} 页    点击记录查看详情",UI.Muted,12,false);
+        action(c,previous(),"上一页",self.offset > 0);
+        action(c,next(),"下一页",self.offset + size < self.total);
     }
 
     pub fn Draw(c: Canvas.Canvas) {
         if (self.description != "") { self.showDetail(c); }
         else { self.showTable(c); }
-        if (self.asking != "") { confirm().Draw(c, self.asking, "Cancel", "Confirm"); }
+        if (self.asking != "") { confirm().Draw(c, self.asking, "取消", "确认"); }
     }
 
     pub fn Traffic(c: Canvas.Canvas) {
-        UI.Bounds(240, 96, 360, 116).Metric(c, "Uploaded", Amount(self.data.up));
-        UI.Bounds(616, 96, 360, 116).Metric(c, "Downloaded", Amount(self.data.down));
-        UI.Bounds(240, 230, 736, 390).Card(c);
-        UI.Bounds(264, 253, 320, 24).Status(c, "Up " + Amount(self.series.upRate) + "/s", 9);
-        UI.Bounds(616, 253, 320, 24).Status(c, "Down " + Amount(self.series.downRate) + "/s", 10);
-        self.series.Draw(c, 264, 304, 686, 242);
+        const usage = aggregate(self.data);
+        tile(c,224,"down",UI.Download,"本次下载",Amount(self.data.down));
+        tile(c,415,"up",UI.Upload,"本次上传",Amount(self.data.up));
+        tile(c,606,"chart",UI.Muted,"合计",Amount(self.data.up+self.data.down));
+        tile(c,797,"globe",UI.Accent,"最近目标",ToString(usage.Len()));
+
+        UI.Bounds(224,166,372,474).Card(c);
+        UI.Section(c,240,182,"chart","实时流量",UI.Muted,UI.Highlight);
+        UI.Text(c,504,189,"最近两分钟",UI.Muted,12,false);
+        c.Rect(240,222,340,1,UI.Border,0);
         if (self.series.Count() == 0) {
-            c.Label(300, 397, "Waiting for two measurements", UI.Muted, 2);
+            empty(c,410,358,"chart","等待流量采样","启动本地代理后，这里会显示实时速率。");
+        } else {
+            rate(c,240,240,"down",self.series.downRate,UI.Download);
+            rate(c,412,240,"up",self.series.upRate,UI.Upload);
+            self.series.Draw(c,240,276,340,268);
+            UI.Text(c,240,556,ToString(self.series.SpanMs()/1000)+" 秒前",UI.Muted,12,false);
+            UI.Text(c,556,556,"现在",UI.Muted,12,false);
+            UI.Text(c,240,602,"峰值  "+Amount(self.series.peak)+"/s",UI.Ink,13,true);
         }
-        c.Label(264, 573, ToString(self.series.SpanMs()/1000)+" s  /  Peak " + Amount(self.series.peak) + "/s", UI.Muted, 2);
-        c.Label(820, 573, "Latest", UI.Muted, 2);
+        UI.Bounds(606,166,372,474).Card(c);
+        UI.Section(c,622,182,"globe","目标",UI.Muted,UI.Highlight);
+        UI.Text(c,826,189,"按主机和端口统计",UI.Muted,12,false);
+        c.Rect(622,222,340,1,UI.Border,0);
+        if (usage.Len() == 0) {
+            empty(c,792,358,"globe","还没有访问记录","有连接后，这里会按流量显示访问目标。");
+            return;
+        }
+        var largest: int64 = 0;
+        for i in 0..8 {
+            if (i >= usage.Len()) { break; }
+            var best = i;
+            for j in (i+1)..usage.Len() {
+                if (usage.Get(j).bytesUsed > usage.Get(best).bytesUsed) { best = j; }
+            }
+            const item = usage.Get(best);
+            usage.Set(best,usage.Get(i));
+            usage.Set(i,item);
+            if (i == 0) { largest = item.bytesUsed; }
+            const y = 238+i*44;
+            c.Rect(622,y,20,18,UI.Highlight,4);
+            centered(c,UI.Bounds(622,y,20,18),ToString(i+1),UI.Muted,11,true);
+            UI.Text(c,650,y+3,UI.Clip(item.target,210,12,false),UI.Ink,12,false);
+            const label = Amount(item.bytesUsed);
+            UI.Text(c,962-UI.Width(label,12,false),y+3,label,UI.Muted,12,false);
+            c.Rect(622,y+26,340,5,UI.Highlight,2);
+            if (item.bytesUsed > 0) {
+                const fraction = (item.bytesUsed as float64)/(largest as float64);
+                c.Rect(622,y+26,1+((339.0*fraction) as int32),5,UI.Accent,2);
+            }
+        }
+        UI.Text(c,622,603,"仅统计活跃和保留的已关闭连接，最多显示 8 项。",UI.Muted,12,false);
     }
+}
+
+fn tile(c: Canvas.Canvas, x: int32, icon: string, ink: int32, title: string, value: string) {
+    c.Rect(x,88,181,66,UI.Border,9);
+    c.Rect(x+1,89,179,64,UI.Highlight,8);
+    UI.Icon(c,x+12,98,icon,ink);
+    UI.Text(c,x+34,100,title,UI.Muted,12,false);
+    UI.Text(c,x+13,122,value,UI.Ink,18,true);
+}
+
+class Usage {
+    target: string;
+    bytesUsed: int64;
+}
+
+// Never retain a second history; clearing records also removes them here.
+fn aggregate(data: Monitor.Tracker) -> List<Usage> {
+    const items: List<Usage> = List.New();
+    const index: Map<string,int32> = Map.New();
+    for i in 0..2 {
+        var records = data.live;
+        if (i == 1) { records = data.closed; }
+        for j in 0..records.Len() {
+            const item = records.Get(j);
+            if (!index.Has(item.target)) {
+                index.Set(item.target,items.Len() as int32);
+                items.Push(new Usage {target:item.target,bytesUsed:0});
+            }
+            const row = items.Get(index.Get(item.target));
+            row.bytesUsed += item.up + item.down;
+        }
+    }
+    return items;
 }
 
 pub fn New() -> Panel {
     return new Panel {
         data:Monitor.New(), series:Charts.New(), filter:Controls.NewFilter(), mode:ACTIVE,
-        offset:0, keys:List.New(), details:List.New(), selected:0, description:"", line:0,
+        offset:0, total:0, categoryIndex:0, keys:List.New(), details:List.New(), selected:0, description:"", line:0,
         asking:"", pressed:"", request:0
     };
 }
@@ -339,7 +583,7 @@ fn StableCloseAndFilter() {
     p.Draw(c);
     p.Choose(first);
     Assert(!p.Modal());
-    p.Choose(p.Hit(580, 115));
+    p.Choose(p.Hit(680, 115));
     Assert(p.filter.Input("ONE.TEST"));
     Assert(p.Key(49));
     p.Draw(c);
@@ -353,10 +597,10 @@ fn StableCloseAndFilter() {
     AssertEq(p.TakeRequest(), id);
     AssertEq(p.TakeRequest(), 0);
     p.Select(false);
-    p.Choose(p.Hit(884, 115));
+    p.Choose(p.Hit(904, 115));
     p.Key(27);
     AssertEq(p.TakeRequest(), 0);
-    p.Choose(p.Hit(884, 115));
+    p.Choose(p.Hit(904, 115));
     p.Key(13);
     AssertEq(p.TakeRequest(), -2);
 }
@@ -366,7 +610,7 @@ fn HistoryAndLogClearing() {
     const p = New();
     p.data.Open("example.test:80", "http", "DIRECT", "MATCH,DIRECT", 1000);
     p.data.Close(0, 2000);
-    p.Choose(p.Hit(440, 112));
+    p.Choose(p.Hit(401, 112));
     p.Choose(p.Hit(900, 112));
     p.Key(13);
     AssertEq(p.data.closed.Len(), 0);
@@ -392,9 +636,79 @@ fn EndWhileConfirming() {
     sender.Close(0, 1700);
     sender.Open("localhost:99", "socks", "DIRECT", "MATCH,DIRECT", 1800);
     p.Apply(sender.Take(2000));
-    Assert(p.description.Contains("Closed"));
+    Assert(p.description.Contains("已关闭"));
     AssertEq(p.asking, "");
     p.Key(13);
     AssertEq(p.TakeRequest(), 0);
     AssertEq(p.data.live.Len(), 1);
+}
+
+@Test
+fn RowCommandsStayBoundToConnection() {
+    const p = New();
+    const c = UI.New(1000,660);
+    p.Draw(c);
+    AssertEq(p.Hit(920,104),0);
+    AssertEq(p.Hit(936,181),0);
+    p.data.Open("first.test:443","http","DIRECT","MATCH",10);
+    p.Draw(c);
+    const id = p.Hit(936,181);
+    AssertEq(id,END_ROW);
+    p.Capture(id);
+    const second = p.data.Open("second.test:443","http","DIRECT","MATCH",20);
+    p.Draw(c);
+    p.Choose(id);
+    Assert(!p.Modal());
+    p.Capture(id);
+    p.Choose(id);
+    Assert(p.Modal());
+    AssertEq(p.TakeRequest(),0);
+    p.Key(13);
+    AssertEq(p.TakeRequest(),second);
+}
+
+@Test
+fn LogPageAndCategory() {
+    const c = UI.New(1000,660);
+    const p = New();
+    p.Select(true);
+    for i in 0..17 { p.data.Log("Reject example.test:443 : MATCH"); }
+    p.Draw(c);
+    AssertEq(p.Hit(249,589),FIRST+15);
+    AssertEq(p.Hit(249,590),0);
+    p.Choose(p.Hit(940,626));
+    p.Draw(c);
+    AssertEq(p.offset,16);
+    AssertEq(p.Hit(940,626),0);
+    AssertEq(p.Hit(249,143),FIRST);
+    AssertEq(p.Hit(249,180),0);
+    p.Choose(p.Hit(250,99));
+    p.Draw(c);
+    AssertEq(p.total,0);
+    p.Choose(p.Hit(611,410));
+    p.Draw(c);
+    AssertEq(p.total,17);
+    AssertEq(p.offset,0);
+}
+
+@Test
+fn RetainedTargetsOnly() {
+    const p = New();
+    const c = UI.New(1000,660);
+    p.Traffic(c);
+    p.data.Open("same.test:443","http","DIRECT","MATCH",10);
+    p.data.Transfer(0,1024,256);
+    p.data.Close(0,100);
+    p.data.Open("same.test:443","http","DIRECT","MATCH",200);
+    p.data.Transfer(0,64,192);
+    p.data.Open("same.test:80","http","DIRECT","MATCH",400);
+    p.data.Transfer(1,1234,9876);
+    const usage = aggregate(p.data);
+    AssertEq(usage.Len(),2);
+    AssertEq(Amount(usage.Get(0).bytesUsed),"1.5 KiB");
+    p.series.Sample(0,0,0);
+    p.series.Sample(1000,p.data.up,p.data.down);
+    p.Traffic(c);
+    p.data.closed.Clear();
+    AssertEq(aggregate(p.data).Get(0).bytesUsed,256);
 }
