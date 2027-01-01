@@ -15,30 +15,33 @@ try {
     wang check src/transport/Tls.wang
     wang test src --strict --wbc --quiet
     wang test src --strict --native --quiet
-    foreach ($entry in 'src/Window.wang','editions/Retro','.') {
+    foreach ($entry in 'src/Window.wang','examples/WidgetGallery','examples/WidgetGallery/Retro','.') {
         $manifest = wang symbols $entry --json | ConvertFrom-Json
         $styles = @($manifest.modules.file | Where-Object { $_ -match '[/\\]WangGUI-(Mono|Retro)[/\\]' })
         if ($entry -eq '.') {
             if ($manifest.modules.file -match 'WangGUI-') { throw 'UI linked into CLI' }
         } else {
-            $expected = if ($entry -eq 'editions/Retro') { 'Retro' } else { 'Mono' }
+            $expected = if ($entry -eq 'examples/WidgetGallery/Retro') { 'Retro' } else { 'Mono' }
             if ($styles.Count -ne 1 -or $styles[0] -notlike "*WangGUI-$expected*") {
                 throw "Unexpected style dependency for $entry"
             }
         }
     }
     wang build-bin tests/Preview.wang -o build/mono-preview
-    wang build-bin editions/RetroPreview -o build/retro-preview
-    $mono = & "./build/mono-preview/vpn233$extension"
-    $retro = & "./build/retro-preview/vpn233-retro$extension"
-    if ($mono -notmatch '^\d+$' -or $retro -notmatch '^\d+$' -or $mono -eq $retro) {
-        throw 'Missing desktop frame or palette-only variant'
+    $preview = "./build/mono-preview/vpn233$extension"
+    $empty = & $preview
+    $frame = "build/mono-preview/home-$([Guid]::NewGuid()).png"
+    try {
+        $loaded = & $preview $frame 1 --fixture
+        if ($empty -notmatch '^\d+$' -or $loaded -notmatch '^\d+$' -or $empty -eq $loaded) {
+            throw 'Missing desktop frame or identical empty and populated dashboards'
+        }
+        Write-Host "Desktop indexed frame CRCs: empty=$empty, loaded=$loaded"
+    } finally {
+        if (Test-Path -LiteralPath $frame -PathType Leaf) { Remove-Item -LiteralPath $frame }
     }
-    Write-Host "Desktop indexed frame CRCs: Mono=$mono, Retro=$retro"
     wang build-bin tests/WindowSmoke.wang -o build/window-smoke
-    wang build-bin editions/RetroSmoke -o build/retro-smoke
     & "./build/window-smoke/vpn233$extension"
-    & "./build/retro-smoke/vpn233-retro$extension"
     & "$root/scripts/check-loopback.ps1"
     & "$root/scripts/check-workspace.ps1"
     & "$root/scripts/check-https.ps1"
@@ -46,8 +49,12 @@ try {
     wang task fetch
     if ($IsWindows) {
         wang task desktop
-        wang task retro
+        $notice = 'build/desktop/NotoSansSC-OFL.txt'
     } else {
         wang task macos
+        $notice = 'build/macos-arm64/VPN233.app/Contents/Resources/NotoSansSC-OFL.txt'
+    }
+    if ((Get-FileHash -LiteralPath $notice).Hash -ne (Get-FileHash -LiteralPath 'resources/NotoSansSC-OFL.txt').Hash) {
+        throw 'Desktop package missing the matching font license'
     }
 } finally { Pop-Location }

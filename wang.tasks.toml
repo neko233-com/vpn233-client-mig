@@ -14,7 +14,6 @@ cmds = [
     "wang check examples/WidgetGallery/src/Window.wang",
     "wang run examples/WidgetGallery",
     "wang run examples/WidgetGallery/Retro",
-    "wang check editions/Retro",
     "wang check .",
     "wang check src/SecureMain.wang",
     "wang check src/Fetch.wang",
@@ -34,7 +33,10 @@ cmds = ["wang build-bin . -o build/cli"]
 [tasks.desktop]
 deps = ["restore"]
 desc = "Build the Windows x64 desktop client"
-cmds = ["wang build-bin src/Window.wang --target windows -o build/desktop"]
+cmds = [
+    "wang build-bin src/Window.wang --target windows -o build/desktop",
+    "pwsh -NoProfile -Command Copy-Item -LiteralPath resources/NotoSansSC-OFL.txt -Destination build/desktop/NotoSansSC-OFL.txt -ErrorAction Stop",
+]
 
 [tasks.native]
 desc = "Native Windows x64 or macOS arm64 gate"
@@ -46,7 +48,7 @@ cmds = ["wang build-bin src/Fetch.wang -o build/fetch"]
 
 [tasks.macos]
 deps = ["restore"]
-desc = "Build both Apple Silicon app bundles and secure CLI"
+desc = "Build Apple Silicon app bundle and secure CLI"
 cmds = ["pwsh -NoProfile -File scripts/build-macos.ps1"]
 
 [tasks.gallery]
@@ -54,17 +56,10 @@ deps = ["restore"]
 desc = "Build the independent Windows control gallery"
 cmds = ["wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o build/gallery"]
 
-[tasks.retro]
-deps = ["restore"]
-desc = "Build the same desktop against WangGUI-Retro only"
-cmds = ["wang build-bin editions/Retro --target windows -o build/retro"]
-
 [tasks.windows-smoke]
 deps = ["restore"]
-desc = "Commit ten pages and map interaction frames in each edition (Windows x64 only)"
+desc = "Commit ten pages and map interaction frames (Windows x64 only)"
 cmds = [
     "wang build-bin tests/WindowSmoke.wang -o build/window-smoke",
     "pwsh -NoProfile -Command ./build/window-smoke/vpn233.exe",
-    "wang build-bin editions/RetroSmoke -o build/retro-smoke",
-    "pwsh -NoProfile -Command ./build/retro-smoke/vpn233-retro.exe",
 ]

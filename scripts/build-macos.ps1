@@ -107,7 +107,7 @@ function Build-Edition([string]$app, [string]$source, [string]$identifier) {
     foreach ($path in $stage, $bundle, $contents, "$contents/MacOS", "$contents/Resources") {
         New-BuildDirectory $path
     }
-    $files = @("MacOS/$binary", 'Info.plist', 'Resources/AppIcon.icns')
+    $files = @("MacOS/$binary", 'Info.plist', 'Resources/AppIcon.icns', 'Resources/NotoSansSC-OFL.txt')
     if ($IsMacOS) { $files += '_CodeSignature/CodeResources' }
     foreach ($item in Get-ChildItem -LiteralPath $bundle -Recurse -Force) {
         if ($item.LinkType) { throw "Unexpected link: $item" }
@@ -127,6 +127,7 @@ function Build-Edition([string]$app, [string]$source, [string]$identifier) {
     [File]::Copy((Join-Path $stage $binary), $exe, $true)
     $minimum = Assert-Arm64App $exe
     Write-Icon "$contents/Resources/AppIcon.icns"
+    [File]::Copy((Join-Path $root 'resources/NotoSansSC-OFL.txt'), "$contents/Resources/NotoSansSC-OFL.txt", $true)
     $plist = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -171,5 +172,4 @@ try {
     [void](Assert-Arm64App (Join-Path $out 'cli/vpn233'))
     [void](Assert-Arm64App (Join-Path $out 'fetch/vpn233'))
     Build-Edition 'VPN233' 'src/Window.wang' 'com.neko233.vpn233.preview'
-    Build-Edition 'VPN233-Retro' 'editions/Retro' 'com.neko233.vpn233.preview.retro'
 } finally { Pop-Location }
