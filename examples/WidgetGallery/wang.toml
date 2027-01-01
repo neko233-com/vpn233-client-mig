@@ -4,7 +4,7 @@ version = "0.1.0"
 entry = "src/Main.wang"
 
 [dependencies]
-Canvas = { path = "../../libraries/WangGUI-Canvas" }
-Controls = { path = "../../libraries/WangGUI-Controls" }
-NativeWindow = { path = "../../libraries/WangGUI-Window" }
-Style = { path = "../../libraries/WangGUI-Mono" }
+Canvas = { path = "../../.packages/ui/WangGUI-Canvas" }
+Controls = { path = "../../.packages/ui/WangGUI-Controls" }
+NativeWindow = { path = "../../.packages/ui/WangGUI-Window" }
+Style = { path = "../../.packages/ui/WangGUI-Mono" }

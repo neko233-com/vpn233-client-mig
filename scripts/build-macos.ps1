@@ -163,6 +163,7 @@ function Build-Edition([string]$app, [string]$source, [string]$identifier) {
 
 Push-Location -LiteralPath $root
 try {
+    & "$root/scripts/restore-frameworks.ps1"
     New-BuildDirectory (Join-Path $root 'build')
     New-BuildDirectory $out
     wang build-bin src/SecureMain.wang --target macos -o (Join-Path $out 'cli')

@@ -1,5 +1,0 @@
-[package]
-name = "WangGUI-Controls"
-version = "0.2.0"
-entry = "src/Controls.wang"
-description = "Style-independent geometry, pointer capture and filter model"

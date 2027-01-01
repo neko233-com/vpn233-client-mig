@@ -6,6 +6,7 @@ tasks:
       - wang run . -- --help
   test:
     cmds:
+      - wang task restore
       - wang test . --strict
   check:
     cmds:

@@ -1,6 +1,11 @@
 version = 1
 
+[tasks.restore]
+desc = "Restore and verify locked UI source ZIPs"
+cmds = ["pwsh -NoProfile -File scripts/restore-frameworks.ps1"]
+
 [tasks.check]
+deps = ["restore"]
 desc = "Check CLI, desktop, formatting and VM tests"
 cmds = [
     "wang format --check src",
@@ -23,6 +28,7 @@ desc = "Build the native command line proxy"
 cmds = ["wang build-bin . -o build/cli"]
 
 [tasks.desktop]
+deps = ["restore"]
 desc = "Build the Windows x64 desktop client"
 cmds = ["wang build-bin src/Window.wang --target windows -o build/desktop"]
 
@@ -35,18 +41,22 @@ desc = "Build the native HTTPS import tool"
 cmds = ["wang build-bin src/Fetch.wang -o build/fetch"]
 
 [tasks.macos]
+deps = ["restore"]
 desc = "Build both Apple Silicon app bundles and secure CLI"
 cmds = ["pwsh -NoProfile -File scripts/build-macos.ps1"]
 
 [tasks.gallery]
+deps = ["restore"]
 desc = "Build the independent Windows control gallery"
 cmds = ["wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o build/gallery"]
 
 [tasks.retro]
+deps = ["restore"]
 desc = "Build the same desktop against WangGUI-Retro only"
 cmds = ["wang build-bin editions/Retro --target windows -o build/retro"]
 
 [tasks.windows-smoke]
+deps = ["restore"]
 desc = "Commit six real window frames in each edition (Windows x64 only)"
 cmds = [
     "wang build-bin tests/WindowSmoke.wang -o build/window-smoke",

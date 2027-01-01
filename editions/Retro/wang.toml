@@ -4,10 +4,10 @@ version = "0.10.0-dev"
 entry = "../../src/Window.wang"
 
 [dependencies]
-Canvas = { path = "../../libraries/WangGUI-Canvas" }
-Controls = { path = "../../libraries/WangGUI-Controls" }
-NativeWindow = { path = "../../libraries/WangGUI-Window" }
-Style = { path = "../../libraries/WangGUI-Retro" }
-Charts = { path = "../../libraries/WangGUI-Charts" }
+Canvas = { path = "../../.packages/ui/WangGUI-Canvas" }
+Controls = { path = "../../.packages/ui/WangGUI-Controls" }
+NativeWindow = { path = "../../.packages/ui/WangGUI-Window" }
+Style = { path = "../../.packages/ui/WangGUI-Retro" }
+Charts = { path = "../../.packages/ui/WangGUI-Charts" }
 Tls = { path = "../../libraries/WangNet-TLS" }
 Http1 = { path = "../../libraries/WangNet-HTTP" }

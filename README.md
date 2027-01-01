@@ -6,9 +6,12 @@
 
 ## 快速开始
 
+首次执行 `wang task restore` 从六个独立 Release 下载固定版本源码 ZIP。SHA-256、版本及传递依赖全部匹配后才会安装到忽略版本控制的 `.packages/ui/`。后续用本地缓存离线恢复；也可以通过 `pwsh -File scripts/restore-frameworks.ps1 -Offline -ArchiveDirectory <源码ZIP目录>` 指定归档目录。框架版本与客户端版本互不联动。
+
 只面向 **Windows x64** 和 **macOS arm64（Apple Silicon）**。安装相应平台的 Wang 1.1.0 正式包和 PowerShell 7.3+。在仓库根目录执行：
 
 ```powershell
+wang task restore
 wang task check
 wang run . -- check examples/local.yaml
 wang run . -- nodes examples/chain.yaml
@@ -68,10 +71,10 @@ wang run . -- serve examples/chain.yaml --node local-socks
 
 | 风格框架 | 独立绘制 | Windows x64 构建 |
 | --- | --- | --- |
-| [WangGUI-Mono](libraries/WangGUI-Mono/README.md) | 圆角卡片、蓝色选中边、主次按钮 | `wang task desktop` → `build/desktop/vpn233.exe` |
-| [WangGUI-Retro](libraries/WangGUI-Retro/README.md) | 双层浮雕边、内凹仪表、方形状态灯、条纹页头 | `wang task retro` → `build/retro/vpn233-retro.exe` |
+| [WangGUI-Mono](https://github.com/neko233-com/WangGUI-Mono/releases/tag/v0.1.0) | 圆角卡片、蓝色选中边、主次按钮 | `wang task desktop` → `build/desktop/vpn233.exe` |
+| [WangGUI-Retro](https://github.com/neko233-com/WangGUI-Retro/releases/tag/v0.1.0) | 双层浮雕边、内凹仪表、方形状态灯、条纹页头 | `wang task retro` → `build/retro/vpn233-retro.exe` |
 
-共用底层包：[Canvas](libraries/WangGUI-Canvas/README.md) 画布和字形、[Controls](libraries/WangGUI-Controls/README.md) 命中与输入、[Window](libraries/WangGUI-Window/README.md) 原生事件和提交、[Charts](libraries/WangGUI-Charts/README.md) 速率采样与曲线。复制所需包目录并保留相对层级即可离线复用。原 Controls 0.1 的绘图 API 已迁移至 Mono。
+共用底层包：[Canvas](https://github.com/neko233-com/WangGUI-Canvas/releases/tag/v0.1.0) 画布和字形、[Controls](https://github.com/neko233-com/WangGUI-Controls/releases/tag/v0.2.0) 命中与输入、[Window](https://github.com/neko233-com/WangGUI-Window/releases/tag/v0.1.0) 原生事件和提交、[Charts](https://github.com/neko233-com/WangGUI-Charts/releases/tag/v0.1.0) 速率采样与曲线。每个框架在自己的仓库开发、测试、打标签，只发布源码 ZIP。本仓库只消费 [frameworks.lock.json](frameworks.lock.json) 固定的版本。原 Controls 0.1 的绘图 API 已迁移至 Mono。
 
 [独立计数器](examples/WidgetGallery/)与 VPN233 使用相同风格接口，不引用网络或客户端模块。可在仓库根目录运行：
 

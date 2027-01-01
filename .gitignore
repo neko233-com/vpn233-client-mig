@@ -28,3 +28,4 @@
 *.subscription
 *.der
 *.key
+/.packages/

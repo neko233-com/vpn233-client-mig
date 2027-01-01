@@ -1,9 +1,0 @@
-[package]
-name = "WangGUI-Mono"
-version = "0.1.0"
-entry = "src/Mono.wang"
-description = "Quiet neutral desktop controls with rounded surfaces and blue focus"
-
-[dependencies]
-Canvas = { path = "../WangGUI-Canvas" }
-Controls = { path = "../WangGUI-Controls" }

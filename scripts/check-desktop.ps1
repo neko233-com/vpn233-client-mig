@@ -11,7 +11,7 @@ Push-Location $root
 try {
     if ((wang version) -ne 'wang 1.1.0') { throw 'This preview pins Wang 1.1.0' }
     wang task check
-    foreach ($package in "WangGUI-Canvas","WangGUI-Charts","WangGUI-Controls","WangGUI-Mono","WangGUI-Retro","WangGUI-Window","WangNet-HTTP","WangNet-TLS") {
+    foreach ($package in "WangGUI-Window","WangNet-HTTP","WangNet-TLS") {
         wang check "libraries/$package"
     }
     wang test . --strict --wbc --quiet
