@@ -1,4 +1,6 @@
 import OperatingSystem;
+import "Refresh.wang" as Refresh;
+import "RefreshWorker.wang" as RefreshWorker;
 import "Main.wang" as Cli;
 import "Input.wang" as Input;
 import "Https.wang" as Https;
@@ -14,10 +16,6 @@ fn main() {
     }
     const opt = Input.Load(args, first);
     if (opt.error != "") { Input.Fail(opt.error); return; }
-    if (opt.interval > 0 && args.Get(0) == "serve") {
-        Input.Fail("automatic refresh is not available for this listener yet");
-        return;
-    }
     var trust: int64 = 0;
     if (opt.ca.Len() > 0) {
         trust = Net.TlsClientConfig(opt.ca);
@@ -45,6 +43,24 @@ fn main() {
             Io.Println("upload={usage.upload} download={usage.download} total={usage.total} expire={usage.expire}");
         }
     }
-    Cli.Run(args, service);
+    if (args.Get(0) == "serve" && opt.interval > 0) {
+        serve(service, opt);
+    } else { Cli.Run(args, service); }
     if (trust > 0) { Net.TlsCloseConfig(trust); }
+}
+
+fn serve(service: Gateway.Gateway, opt: Input.Options) {
+    if (!service.Start()) { Input.Fail(service.error); return; }
+    const schedule = Refresh.New(opt.interval, Time.NowUs()/1000);
+    Io.Println("VPN233 listening on 127.0.0.1:" + ToString(service.config.listen) +
+    " (refresh " + Subscription.IntervalLabel(opt.interval) + ")");
+    while (service.Step(250)) {
+        if (!schedule.Begin(Time.NowUs()/1000)) { continue; }
+        if (RefreshWorker.Once(service, opt)) { Io.Println("Subscription updated"); }
+        else { Io.Println("Subscription refresh failed; retaining last validated profile"); }
+        schedule.Finish(Time.NowUs()/1000);
+        if (service.error != "") { break; }
+    }
+    service.Close();
+    Input.Fail(service.error);
 }

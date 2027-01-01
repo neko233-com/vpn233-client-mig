@@ -7,7 +7,7 @@
 | L00 | integration | * |
 | L01 | desktop | src/Desktop.wang、src/SessionViews.wang、src/WorkspaceView.wang |
 | L07 | rules | src/Rules.wang |
-| L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang、src/transport/ |
+| L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang、src/Refresh.wang、src/RefreshWorker.wang、src/transport/ |
 | L12 | window | src/Window.wang |
 | L14 | gateway | src/Gateway.wang、src/Worker.wang、src/Monitor.wang |
 | L15 | protocol | src/Protocol.wang、src/RequestBody.wang |

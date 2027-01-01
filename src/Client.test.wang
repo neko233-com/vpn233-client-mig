@@ -1,6 +1,7 @@
 import "Gateway.wang" as Gateway;
 import "Desktop.wang" as Desktop;
 import "Input.wang" as Input;
+import "Refresh.wang" as Refresh;
 
 @Test
 fn invalidPolicyDoesNotStart() {

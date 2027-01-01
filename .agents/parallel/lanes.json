@@ -36,7 +36,9 @@
         "src/Subscription.wang",
         "src/Fetch.wang",
         "src/SecureMain.wang",
-        "src/transport/"
+        "src/transport/",
+        "src/Refresh.wang",
+        "src/RefreshWorker.wang"
       ],
       "mode": "write"
     },

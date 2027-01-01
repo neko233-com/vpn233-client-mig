@@ -1,0 +1,31 @@
+// Native secure build only. The task opens its own verified TLS session.
+// Byte buffers and handles are never shared across Wang task boundaries.
+import "Https.wang" as Https;
+import "Gateway.wang" as Gateway;
+import "Input.wang" as Input;
+
+fn fetch(descriptor: string, resolver: string, publicRoot: string, out: Channel<string>) {
+    const config = Net.TlsClientConfig(Crypto.HexDecodeBytes(publicRoot));
+    if (config <= 0) { return; }
+    const download = Https.Get(descriptor, resolver, config);
+    Net.TlsCloseConfig(config);
+    if (download.error == "") {
+        out.Send(download.text);
+        out.Send(download.usage);
+    }
+}
+
+pub fn Once(proxy: Gateway.Gateway, opt: Input.Options) -> bool {
+    if (proxy.listener <= 0 || opt.ca.Len() == 0 || opt.descriptor == "") { return false; }
+    const out: Channel<string> = Channel.Create(2);
+    const worker = Task.Launch(fetch, opt.descriptor, opt.resolver, Crypto.HexEncode(opt.ca), out);
+    while (!worker.IsDone()) {
+        if (!proxy.Step(40)) { break; }
+    }
+    if (!worker.Join() || proxy.error != "" || out.Len() != 2) { return false; }
+    const text = out.Receive();
+    const usage = out.Receive();
+    if (!proxy.Refresh(text, opt.selected)) { return false; }
+    opt.Replace(text, usage);
+    return true;
+}

@@ -9,6 +9,7 @@ Invoke-NativeFixtures {
     wang build-bin tests/TlsTransport.wang -o (Join-Path $work 'transport')
     if ($IsMacOS) {
         wang build-bin src/SecureMain.wang -o (Join-Path $work 'client')
+        wang build-bin tests/RefreshSmoke.wang -o (Join-Path $work 'refresh')
         wang build-bin tests/TlsSmoke.wang -o (Join-Path $work 'echo')
     }
     foreach ($i in 0..1) {
@@ -22,6 +23,7 @@ Invoke-NativeFixtures {
     foreach ($name in 'config','invalid','redirect','truncated') {
         "https://localhost:$port/$name" | Set-Content (Join-Path $work "$name.source")
     }
+    "https://localhost:$port/config`nrefresh=6h" | Set-Content (Join-Path $work 'scheduled.source')
     "https://127.0.0.1:$port/config" | Set-Content (Join-Path $work 'mismatch.source')
     $guards[0].Stop()
     $server = Start-Fixture peer @("$port","$gw")
@@ -57,6 +59,8 @@ Invoke-NativeFixtures {
         Expect client (@('check') + $params) 0 'upload=123 download=456 total=9999 expire=2000000000'
         Expect client @('check','invalid.source','--subscription','--ca','cert/ca.der') 2 'YAML'
         $guards[1].Stop()
+        Wait-Success (Start-Fixture refresh @("$gw")) 30
+        $params[0] = "scheduled.source"
         $proxy = Start-Fixture client (@('serve') + $params)
         if ((Read-Ready $proxy) -notlike "VPN233 listening on 127.0.0.1:$gw *") { throw 'Unexpected proxy endpoint' }
         Wait-Success (Start-Fixture echo @("$gw")) 15

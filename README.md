@@ -24,7 +24,7 @@ wang task retro            # Windows x64 复古版
 wang task macos            # macOS arm64 两个 .app、ZIP 和 CLI
 ```
 
-Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。Windows 已完成本机回环和原生窗口测试；macOS 目前只确认交叉打包与结构，未在 Apple Silicon 真机验收。两端均不是可替换已安装正式版的发布包。
+Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。[Windows x64 与 macOS arm64 原生门禁](https://github.com/neko233-com/vpn233-client-mig/actions/runs/53088520739)均已验证两套窗口、回环网络及工作区。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
 
 按 1–9 查看概览、节点、规则、连接、流量、日志、本地配置、DNS 和设置。首次打开不创建演示配置也不监听。首页 Enter 导入或启停，退出需确认。点击概览统计卡可进入连接和流量页。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
 
@@ -69,7 +69,7 @@ TLS 使用 Wang 内建 `Net.Tls*`。HTTP 生态库是 [wang-http](https://github
 
 下载工具只做传输和 HTTP/UTF-8 校验，原子新建文件、拒绝覆盖，不自动加载或执行。须另做配置校验。订阅可能含敏感信息，只应写入受限目录，不要提交或分享。**桌面版和普通 CLI 只加载本地 YAML，不支持 HTTPS 节点。** 当前 Wang 1.1.0 无法把 CPU 窗口和 TLS 合并到同一 Windows 程序，遇到该配置会报错而非转直连。
 
-**macOS arm64 加密版 CLI**：`wang task macos` 另生成 `build/macos-arm64/cli/vpn233`，可用 `check home.source --subscription --ca root.der --dns <IPv4>` 在内存中验证订阅并查看响应提供的配额；`serve` 使用同样参数。支持 `type: https` 或 `type: http` 加 `tls: true` 以及可选 `sni`。不接受跳过证书验证。自动刷新未接入，服务拒绝带刷新计划的描述文件。该版本只完成交叉编译，须在 Mac 端运行原生门禁确认。
+**macOS arm64 加密版 CLI**：`wang task macos` 另生成 `build/macos-arm64/cli/vpn233`，可用 `check home.source --subscription --ca root.der --dns <IPv4>` 在内存中验证订阅并查看响应提供的配额；`serve` 使用同样参数。支持 `type: https` 或 `type: http` 加 `tls: true` 以及可选 `sni`。不接受跳过证书验证。加密版 CLI 的描述文件可选第二行 `refresh=6h`、`12h`、`24h`、`3d` 或 `7d`（均使用 `refresh=` 前缀），不填则不自动刷新。间隔从上次请求完成时计算。更新在后台运行，不变更监听端口；下载失败、失去选中节点、非法策略组或端口变化时保留旧配置。刷新只更新内存，不写回订阅文件，不由桌面进程调用。
 
 ## 会话监控
 
