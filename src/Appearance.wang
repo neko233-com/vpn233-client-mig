@@ -1,0 +1,304 @@
+import Style as Base;
+import Canvas;
+import Controls;
+import "Typography.wang" as Font;
+import "Icons.wang" as Icons;
+
+// Keep the shared Canvas/Charts indices; app-specific soft fills are
+// separate from text and status colors. Slots 32..255 are glyph ramps.
+pub const Background: int32 = 0;
+pub const Surface: int32 = 1;
+pub const Ink: int32 = 2;
+pub const Muted: int32 = 3;
+pub const Border: int32 = 4;
+pub const Highlight: int32 = 5;
+pub const Accent: int32 = 6;
+pub const Success: int32 = 7;
+pub const Danger: int32 = 8;
+pub const Upload: int32 = 9;
+pub const Download: int32 = 10;
+pub const BlueTint: int32 = 13;
+pub const GreenTint: int32 = 14;
+pub const OrangeTint: int32 = 15;
+pub const PurpleTint: int32 = 16;
+pub const Purple: int32 = 17;
+pub const RedTint: int32 = 18;
+pub const Shadow: int32 = 19;
+const SoftBorder: int32 = 20;
+
+pub fn New(width: int32, height: int32) -> Canvas.Canvas {
+    const c = Base.New(width,height);
+    c.colors = [
+    0xf9f9fa,0xffffff,0x0b0b0c,0x5b6472,0xe3e5e8,0xf3f4f6,0x3958b9,0x15803d,0xb91c1c,
+    0xbf5600,0x00796f,0xede9fe,0xdbeafe,0xe5eaf5,0xe1f1ea,0xfbf0e5,0xede9fa,
+    0x6c58b5,0xfbeaec,0xdde1e7,0xe8ebef,0x6f7886,0x959ba5,0xc5cad3,
+    0x516887,0xe3e7ec,0xb45309,0xfff5e6,0xf7f8fa,0xeff6ff,0xd5dfed,0xeaf6f2
+    ];
+    Font.Init(c);
+    return c;
+}
+
+pub fn Text(c: Canvas.Canvas, x: int32, y: int32, text: string, ink: int32, px: int32, bold: bool) {
+    Font.Text(c,x,y,text,ink,px,bold);
+}
+
+pub fn Width(text: string, px: int32, bold: bool) -> int32 { return Font.Width(text,px,bold); }
+
+pub fn Clip(text: string, width: int32, px: int32, bold: bool) -> string {
+    return Font.Clip(text,width,px,bold);
+}
+
+pub fn Label(c: Canvas.Canvas, x: int32, y: int32, text: string, ink: int32, size: int32) {
+    var px = 14;
+    if (size <= 1) { px = 12; }
+    else if (size == 3) { px = 18; }
+    else if (size >= 4) { px = 22; }
+    Text(c,x,y,text,ink,px,size > 2);
+}
+
+pub fn Icon(c: Canvas.Canvas, x: int32, y: int32, name: string, ink: int32) {
+    Icons.Draw(c,x,y,name,ink);
+}
+
+pub fn Section(c: Canvas.Canvas, x: int32, y: int32, name: string, title: string, ink: int32, tint: int32) {
+    c.Rect(x,y,26,26,tint,6);
+    Icon(c,x+5,y+5,name,ink);
+    Text(c,x+34,y+6,title,Ink,14,true);
+}
+
+// Find the leftmost Unicode scalar that leaves the caret in view.
+// Never shorten a file path by altering the editor's original value.
+fn scroll(text: string, caret: int32, room: int32) -> int32 {
+    var lo = 0;
+    var hi = caret;
+    while (lo < hi) {
+        const i = (lo+hi)/2;
+        if (Width(text.Substr(i,caret-i),13,false) > room) { lo = i+1; }
+        else { hi = i; }
+    }
+    return lo;
+}
+
+pub class Box {
+    x: int32;
+    y: int32;
+    w: int32;
+    h: int32;
+
+    pub fn Contains(px: int32, py: int32) -> bool {
+        return Controls.Contains(self.x,self.y,self.w,self.h,px,py);
+    }
+
+    // Subpixel coverage at the four arcs. Canvas.Rect covers the interior;
+    // paint only the transition band missing from its integer scanlines.
+    fn arcs(c: Canvas.Canvas, r: int32, edge: int32, solid: bool) {
+        if (self.w < 2*r || self.h < 2*r) { return; }
+        for j in 0..r {
+            const dy = 2*(r-j)-1;
+            for i in 0..r {
+                const dx = 2*(r-i)-1;
+                const delta = dx*dx+dy*dy-4*r*r;
+                if (delta > 4*r) { continue; }
+                if (delta < -12*r+8) { break; }
+                var alpha = 8-2*delta/r;
+                if (alpha > 15) { alpha = 15; }
+                if (!solid) {
+                    const inside = 8-2*(delta+8*r-4)/(r-1);
+                    if (inside > 0) { alpha = 15-inside; }
+                }
+                var pixel = edge;
+                if (alpha <= 0) { pixel = Surface; }
+                else if (edge == Border) {
+                    // A border is only ~10% darker than the white card.
+                    if (alpha < 5) { pixel = Background; }
+                    else if (alpha < 9) { pixel = Highlight; }
+                    else if (alpha < 13) { pixel = SoftBorder; }
+                } else if (alpha < 15) { pixel = Font.Shade(edge,Surface,alpha); }
+                c.Rect(self.x+i,self.y+j,1,1,pixel,0);
+                c.Rect(self.x+self.w-i-1,self.y+j,1,1,pixel,0);
+                c.Rect(self.x+i,self.y+self.h-j-1,1,1,pixel,0);
+                c.Rect(self.x+self.w-i-1,self.y+self.h-j-1,1,1,pixel,0);
+            }
+        }
+    }
+
+    fn panel(c: Canvas.Canvas, radius: int32, edge: int32, fill: int32) {
+        c.Rect(self.x,self.y,self.w,self.h,edge,radius);
+        c.Rect(self.x+1,self.y+1,self.w-2,self.h-2,fill,radius-1);
+        self.arcs(c,radius,edge,false);
+    }
+
+    pub fn Card(c: Canvas.Canvas) { self.panel(c,10,Border,Surface); }
+
+    fn center(c: Canvas.Canvas, title: string, ink: int32, px: int32, bold: bool) {
+        if (self.w <= 8 || self.h < px) { return; }
+        const shown = Clip(title,self.w-8,px,bold);
+        const left = self.x + (self.w-Width(shown,px,bold))/2;
+        Text(c,left,self.y+(self.h-px)/2,shown,ink,px,bold);
+    }
+
+    pub fn Button(c: Canvas.Canvas, title: string, primary: bool) {
+        if (primary) {
+            c.Rect(self.x,self.y,self.w,self.h,Ink,6);
+            self.arcs(c,6,Ink,true);
+            self.center(c,title,Surface,13,false);
+        } else {
+            self.panel(c,6,Border,Surface);
+            self.center(c,title,Ink,13,false);
+        }
+    }
+
+    pub fn Badge(c: Canvas.Canvas, title: string) {
+        c.Rect(self.x,self.y,self.w,self.h,Accent,self.h/2);
+        self.center(c,title,Surface,11,false);
+    }
+
+    pub fn Field(c: Canvas.Canvas, text: string, placeholder: string, focused: bool) {
+        self.field(c,text,placeholder,focused,text.Len() as int32);
+    }
+
+    pub fn Edit(c: Canvas.Canvas, editor: Controls.Editor, placeholder: string) {
+        self.field(c,editor.text,placeholder,editor.focused,editor.cursor);
+    }
+
+    fn field(c: Canvas.Canvas, text: string, placeholder: string, focused: bool, cursor: int32) {
+        if (self.w < 36 || self.h < 22) { return; }
+        var edge = Border;
+        if (focused) { edge = Accent; }
+        self.panel(c,7,edge,Surface);
+        const room = self.w-24;
+        const left = self.x+11;
+        const top = self.y+(self.h-13)/2;
+        var start = 0;
+        var caret = 0;
+        if (focused) {
+            start = scroll(text,cursor,room);
+            caret = Width(text.Substr(start,cursor-start),13,false);
+        }
+        if (text == "") {
+            Text(c,left,top,Clip(placeholder,room,13,false),Muted,13,false);
+        } else if (focused) {
+            // Draw the two sides separately: an ellipsis in the suffix
+            // must never hide the last glyph to the left of the cursor.
+            Text(c,left,top,text.Substr(start,cursor-start),Ink,13,false);
+            const tail = text.Substr(cursor,text.Len()-cursor);
+            if (room > caret+1) { Text(c,left+caret+1,top,Clip(tail,room-caret-1,13,false),Ink,13,false); }
+        } else {
+            Text(c,left,top,Clip(text,room,13,false),Ink,13,false);
+        }
+        if (focused) { c.Rect(left+caret,top-1,1,16,Accent,0); }
+    }
+
+    pub fn Metric(c: Canvas.Canvas, name: string, value: string) {
+        self.Card(c);
+        if (self.w < 40 || self.h < 48) { return; }
+        const top = self.y+(self.h-40)/2;
+        Text(c,self.x+16,top,Clip(name,self.w-32,12,false),Muted,12,false);
+        Text(c,self.x+16,top+20,Clip(value,self.w-32,16,true),Ink,16,true);
+    }
+
+    pub fn Link(c: Canvas.Canvas, name: string, value: string) {
+        self.Card(c);
+        if (self.w < 80 || self.h < 32) { return; }
+        const top = self.y+(self.h-14)/2;
+        const title = Clip(name,self.w-56,13,true);
+        Text(c,self.x+14,top,title,Ink,13,true);
+        const left = 30+Width(title,13,true);
+        if (left+36 < self.w) { Text(c,self.x+left,top+1,Clip(value,self.w-left-36,12,false),Muted,12,false); }
+        Icon(c,self.x+self.w-28,top-1,"chevron",Muted);
+    }
+
+    pub fn Status(c: Canvas.Canvas, title: string, tone: int32) {
+        if (self.w < 24 || self.h < 12) { return; }
+        const top = self.y+(self.h-12)/2;
+        c.Rect(self.x,top+3,6,6,tone,3);
+        Text(c,self.x+12,top,Clip(title,self.w-12,12,false),Ink,12,false);
+    }
+
+    pub fn Row(index: int32, height: int32) -> Box {
+        if (height <= 0 || index < 0 || index >= self.h/height) { return Bounds(0,0,0,0); }
+        return Bounds(self.x,self.y+index*height,self.w,height);
+    }
+
+    pub fn RowAt(px: int32, py: int32, height: int32) -> int32 {
+        return Controls.RowAt(self.x,self.y,self.w,self.h,px,py,height);
+    }
+
+    pub fn Item(c: Canvas.Canvas, number: string, title: string, marker: string, divider: bool) {
+        if (self.w < 120 || self.h < 18) { return; }
+        if (divider) { c.Rect(self.x+16,self.y,self.w-32,1,Border,0); }
+        const top = self.y+(self.h-13)/2;
+        Text(c,self.x+16,top,Clip(number,40,12,false),Muted,12,false);
+        var right = 16;
+        if (marker != "" && self.w >= 220 && self.h >= 24) {
+            const mark = Clip(marker,88,11,false);
+            const w = Width(mark,11,false)+16;
+            Bounds(self.x+self.w-w-16,self.y+(self.h-20)/2,w,20).Badge(c,mark);
+            right += w+10;
+        }
+        Text(c,self.x+60,top,Clip(title,self.w-60-right,13,false),Ink,13,false);
+    }
+}
+
+fn wrap(b: Base.Box) -> Box { return new Box {x:b.x,y:b.y,w:b.w,h:b.h}; }
+
+pub fn Bounds(x: int32, y: int32, w: int32, h: int32) -> Box {
+    return wrap(Base.Bounds(x,y,w,h));
+}
+
+pub class Dialog {
+    panel: Box;
+    cancel: Box;
+    confirm: Box;
+
+    pub fn Draw(c: Canvas.Canvas, question: string, negative: string, positive: string) {
+        const b = self.panel;
+        if (b.w == 0) { return; }
+        c.Rect(b.x-2,b.y+2,b.w+4,b.h+3,Shadow,12);
+        b.Card(c);
+        Bounds(b.x+16,b.y+10,b.w-32,self.cancel.y-b.y-20).center(c,question,Ink,16,true);
+        self.cancel.Button(c,negative,false);
+        self.confirm.Button(c,positive,true);
+    }
+}
+
+pub fn Confirmation(panel: Box) -> Dialog {
+    const d = Base.Confirmation(Base.Bounds(panel.x,panel.y,panel.w,panel.h));
+    return new Dialog {panel:wrap(d.panel),cancel:wrap(d.cancel),confirm:wrap(d.confirm)};
+}
+
+@Test
+fn EditorKeepsChineseCaretVisible() {
+    const s = "文件/节点";
+    AssertEq(scroll(s,4,Width("件/节",13,false)),1);
+    AssertEq(scroll(s,0,32),0);
+    AssertEq(scroll(s,5,0),5);
+    const editor = Controls.NewEditor(20);
+    editor.Set(s);
+    editor.Focus(true);
+    editor.Key(37);
+    const c = New(96,40);
+    Bounds(0,0,55,36).Edit(c,editor,"搜索");
+    AssertEq(editor.text,s);
+    AssertEq(editor.cursor,4);
+    const caret = 11+Width(s.Substr(scroll(s,4,31),4-scroll(s,4,31)),13,false);
+    AssertEq(c.pixels[18*96+caret] as int32,Accent);
+}
+@Test
+fn ToolbarIconsStayInsideBounds() {
+    const c = New(24,24);
+    const icons = ["home","layers","nodes","map","link","chart","rules","log","dns","settings","pin","shield","globe","up","down","clock","bolt","server","chevron","search","plus","check","trash","refresh","close"];
+    for i in 0..icons.Len() {
+        c.Rect(4,4,16,16,Surface,0);
+        Icon(c,4,4,icons[i],Ink);
+        var n = 0;
+        for y in 0..24 {
+            for x in 0..24 {
+                const pixel = c.pixels[24*y+x] as int32;
+                if (x < 4 || x >= 20 || y < 4 || y >= 20) { AssertEq(pixel,Background); }
+                else if (pixel != Surface) { n += 1; }
+            }
+        }
+        Assert(n > 4);
+    }
+}

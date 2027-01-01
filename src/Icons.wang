@@ -1,0 +1,164 @@
+import Canvas;
+import "Typography.wang" as Font;
+
+// Half-pixel coordinates on a 16 px grid. Combine stroke coverage before
+// compositing so rounded joins never grow darker than straight edges.
+class Path {
+    mask: bytes;
+
+    fn line(a: int32, b: int32, u: int32, v: int32) {
+        var left = a;
+        var top = b;
+        var right = u;
+        var bottom = v;
+        if (a > u) { left = u; right = a; }
+        if (b > v) { top = v; bottom = b; }
+        const dx = u-a;
+        const dy = v-b;
+        const len2 = dx*dx + dy*dy;
+        for y in ((top-2)/2)..((bottom+3)/2) {
+            for x in ((left-2)/2)..((right+3)/2) {
+                const i = x*2+1-a;
+                const j = y*2+1-b;
+                const t = i*dx+j*dy;
+                var distance = 4*(i*i+j*j);
+                if (t >= len2) {
+                    distance = 4*((i-dx)*(i-dx)+(j-dy)*(j-dy));
+                } else if (t > 0) {
+                    const area = i*dy-j*dx;
+                    distance = 4*area*area/len2;
+                }
+                if (distance >= 19) { continue; }
+                var level = 15;
+                if (distance > 0) { level = 13-distance; }
+                if (distance > 6) { level = (19-distance)/2; }
+                const p = y*16+x;
+                if (level > self.mask[p]) { self.mask[p] = level; }
+            }
+        }
+    }
+
+    fn stroke(points: [int32]) {
+        var i = 2;
+        while (i < points.Len()) {
+            self.line(points[i-2],points[i-1],points[i],points[i+1]);
+            i += 2;
+        }
+    }
+
+    fn circle(x: int32, y: int32, r: int32) {
+        const a = (r*38+50)/100;
+        const b = (r*92+50)/100;
+        const d = (r*71+50)/100;
+        self.stroke([x,y-r,x+a,y-b,x+d,y-d,x+b,y-a,x+r,y,x+b,y+a,x+d,y+d,x+a,y+b,x,y+r,x-a,y+b,x-d,y+d,x-b,y+a,x-r,y,x-b,y-a,x-d,y-d,x-a,y-b,x,y-r]);
+    }
+
+    fn shape(name: string) {
+        if (name == "home") {
+            self.stroke([3,15,16,4,29,15]);
+            self.stroke([6,13,6,27,26,27,26,13]);
+            self.stroke([13,27,13,18,19,18,19,27]);
+        } else if (name == "layers") {
+            self.stroke([4,10,16,4,28,10,16,16,4,10]);
+            self.stroke([4,16,16,22,28,16]);
+            self.stroke([4,22,16,28,28,22]);
+        } else if (name == "nodes") {
+            self.circle(7,9,4);
+            self.circle(25,9,4);
+            self.circle(16,24,4);
+            self.line(11,9,21,9);
+            self.line(9,13,14,20);
+            self.line(23,13,18,20);
+        } else if (name == "map" || name == "globe") {
+            self.circle(16,16,12);
+            self.stroke([16,4,13,8,11,15,12,22,16,28,20,22,21,15,19,8,16,4]);
+            self.line(4,16,28,16);
+        } else if (name == "link") {
+            self.stroke([15,11,20,6,23,5,26,6,28,9,27,13,21,19,18,20,15,19]);
+            self.stroke([17,21,12,26,9,27,6,26,4,23,5,19,11,13,14,12,17,13]);
+        } else if (name == "chart") {
+            self.line(6,21,6,25);
+            self.line(13,17,13,25);
+            self.line(20,12,20,25);
+            self.line(27,6,27,25);
+        } else if (name == "rules") {
+            self.line(5,8,27,8);
+            self.line(5,15,15,15);
+            self.line(5,22,12,22);
+            self.circle(23,19,4);
+            self.line(23,23,23,27);
+        } else if (name == "log") {
+            self.stroke([6,6,26,6,28,8,28,24,26,26,6,26,4,24,4,8,6,6]);
+            self.stroke([10,12,14,16,10,20]);
+            self.line(17,20,22,20);
+        } else if (name == "dns") {
+            self.stroke([12,4,20,4,20,11,12,11,12,4]);
+            self.line(16,11,16,16);
+            self.stroke([8,21,8,16,24,16,24,21]);
+            self.stroke([4,21,12,21,12,28,4,28,4,21]);
+            self.stroke([20,21,28,21,28,28,20,28,20,21]);
+        } else if (name == "settings") {
+            self.stroke([13,3,19,3,20,7,22,8,26,7,29,12,26,15,26,17,29,20,26,25,22,24,20,25,19,29,13,29,12,25,10,24,6,25,3,20,6,17,6,15,3,12,6,7,10,8,12,7,13,3]);
+            self.circle(16,16,4);
+        } else if (name == "pin") {
+            self.stroke([16,29,11,23,7,16,7,11,9,7,13,4,19,4,23,7,25,11,25,16,21,23,16,29]);
+            self.circle(16,13,3);
+        } else if (name == "shield") {
+            self.stroke([16,4,25,8,25,17,23,22,20,25,16,28,12,25,9,22,7,17,7,8,16,4]);
+            self.stroke([12,15,15,18,21,12]);
+        } else if (name == "up" || name == "down") {
+            self.line(16,6,16,26);
+            if (name == "up") { self.stroke([8,14,16,6,24,14]); }
+            else { self.stroke([8,18,16,26,24,18]); }
+        } else if (name == "clock") {
+            self.circle(16,16,11);
+            self.stroke([16,9,16,16,21,19]);
+        } else if (name == "bolt") {
+            self.stroke([18,4,6,18,15,18,14,28,26,14,17,14,18,4]);
+        } else if (name == "server") {
+            self.stroke([6,6,26,6,26,14,6,14,6,6]);
+            self.stroke([6,18,26,18,26,26,6,26,6,18]);
+            self.line(10,10,11,10);
+            self.line(10,22,11,22);
+        } else if (name == "chevron") {
+            self.stroke([13,10,19,16,13,22]);
+        } else if (name == "search") {
+            self.circle(14,14,9);
+            self.line(21,21,27,27);
+        } else if (name == "plus") {
+            self.line(16,6,16,26);
+            self.line(6,16,26,16);
+        } else if (name == "check") {
+            self.stroke([6,16,13,23,26,9]);
+        } else if (name == "trash") {
+            self.line(5,9,27,9);
+            self.stroke([8,9,9,27,23,27,24,9]);
+            self.stroke([12,9,12,5,20,5,20,9]);
+            self.line(13,14,13,22);
+            self.line(19,14,19,22);
+        } else if (name == "refresh") {
+            self.stroke([26,13,23,8,19,6,13,6,8,9,6,13,6,19,9,23,14,26,20,26,25,22]);
+            self.stroke([26,6,26,13,19,13]);
+        } else if (name == "close") {
+            self.line(8,8,24,24);
+            self.line(8,24,24,8);
+        }
+    }
+}
+
+pub fn Draw(c: Canvas.Canvas, x: int32, y: int32, name: string, ink: int32) {
+    if (x <= -16 || y <= -16 || x >= c.width || y >= c.height) { return; }
+    const path = new Path {mask: Bytes.New(256)};
+    path.shape(name);
+    for j in 0..16 {
+        const py = y+j;
+        if (py < 0 || py >= c.height) { continue; }
+        for i in 0..16 {
+            const px = x+i;
+            const level = path.mask[j*16+i] as int32;
+            if (level == 0 || px < 0 || px >= c.width) { continue; }
+            const pos = py*c.width+px;
+            c.Rect(px,py,1,1,Font.Shade(ink,c.pixels[pos] as int32,level),0);
+        }
+    }
+}
