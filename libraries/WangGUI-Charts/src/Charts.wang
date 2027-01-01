@@ -1,0 +1,180 @@
+import Canvas;
+
+const LIMIT = 120;
+const HISTORY_MS: int64 = 120000;
+
+class Point {
+    start: int64;
+    at: int64;
+    up: int64;
+    down: int64;
+}
+
+// Elapsed is in [1000,120000]. Divide before scaling to handle int64 totals.
+fn rate(delta: int64, elapsed: int64) -> int64 {
+    return (delta / elapsed) * 1000 + (delta % elapsed) * 1000 / elapsed;
+}
+
+pub class Series {
+    private points: List<Point>;
+    private at: int64;
+    private up: int64;
+    private down: int64;
+    upRate: int64;
+    downRate: int64;
+    peak: int64;
+
+    pub fn Count() -> int32 { return self.points.Len() as int32; }
+
+    // Time covered by the visible samples, including the first interval.
+    pub fn SpanMs() -> int64 {
+        if (self.Count() == 0) { return 0; }
+        const span = self.at - self.points.Get(0).start;
+        if (span > HISTORY_MS) { return HISTORY_MS; }
+        return span;
+    }
+
+    pub fn Reset() {
+        self.points.Clear();
+        self.at = -1;
+        self.up = 0;
+        self.down = 0;
+        self.upRate = 0;
+        self.downRate = 0;
+        self.peak = 0;
+    }
+
+    // First observation sets the baseline. Never fabricate zero samples for
+    // missing reports or join two sessions across a counter/clock reset.
+    pub fn Sample(nowMs: int64, upTotal: int64, downTotal: int64) {
+        if (nowMs < 0 || upTotal < 0 || downTotal < 0) {
+            self.Reset();
+            return;
+        }
+        if (self.at < 0 || nowMs < self.at || upTotal < self.up || downTotal < self.down || nowMs - self.at > HISTORY_MS) {
+            self.Reset();
+        } else {
+            const elapsed = nowMs - self.at;
+            if (elapsed < 1000) { return; }
+            self.upRate = rate(upTotal - self.up, elapsed);
+            self.downRate = rate(downTotal - self.down, elapsed);
+            while (self.Count() > 0 && (self.Count() >= LIMIT || nowMs - self.points.Get(0).at >= HISTORY_MS)) {
+                self.points.RemoveAt(0);
+            }
+            self.points.Push(new Point { start:self.at, at:nowMs, up:self.upRate, down:self.downRate });
+            self.peak = 0;
+            for i in 0..self.Count() {
+                const p = self.points.Get(i);
+                if (p.up > self.peak) { self.peak = p.up; }
+                if (p.down > self.peak) { self.peak = p.down; }
+            }
+        }
+        self.at = nowMs;
+        self.up = upTotal;
+        self.down = downTotal;
+    }
+
+    pub fn Draw(c: Canvas.Canvas, x: int32, y: int32, w: int32, h: int32) {
+        if (w < 2 || h < 2 || w > 8192 || h > 8192 || x <= -w || y <= -h || x >= c.width || y >= c.height) { return; }
+        const n = self.Count();
+        const full = c.colors.Len() >= 13;
+        var upInk = 2;
+        var downInk = 6;
+        if (full) { upInk = 9; downInk = 10; }
+        if (c.colors.Len() < 7) { return; }
+        const bottom = y + h - 1;
+        if (full && n > 1) {
+            for i in 1..n {
+                const p = self.points.Get(i-1);
+                const q = self.points.Get(i);
+                const left = self.column(p.at, x, w);
+                const right = self.column(q.at, x, w);
+                if (right <= left) { continue; }
+                const upStart = height(p.up, self.peak, h);
+                const upEnd = height(q.up, self.peak, h);
+                const downStart = height(p.down, self.peak, h);
+                const downEnd = height(q.down, self.peak, h);
+                for col in left..(right+1) {
+                    const u = upStart + (upEnd - upStart) * (col - left) / (right - left);
+                    const d = downStart + (downEnd - downStart) * (col - left) / (right - left);
+                    shade(c, col, bottom, u, d);
+                }
+            }
+        }
+        for i in 0..5 {
+            c.Rect(x, y + i * (h-1) / 4, w, 1, 4, 0);
+            c.Rect(x + i * (w-1) / 4, y, 1, h, 4, 0);
+        }
+        if (n == 0) { return; }
+        var prevX = self.column(self.points.Get(0).at, x, w);
+        var prevUp = bottom - height(self.points.Get(0).up, self.peak, h);
+        var prevDown = bottom - height(self.points.Get(0).down, self.peak, h);
+        for i in 0..n {
+            const p = self.points.Get(i);
+            const px = self.column(p.at, x, w);
+            const pyUp = bottom - height(p.up, self.peak, h);
+            const pyDown = bottom - height(p.down, self.peak, h);
+            stroke(c, prevX, prevUp, px, pyUp, upInk);
+            stroke(c, prevX, prevDown, px, pyDown, downInk);
+            prevX = px;
+            prevUp = pyUp;
+            prevDown = pyDown;
+        }
+    }
+
+    fn column(t: int64, x: int32, w: int32) -> int32 {
+        if (self.Count() <= 1) { return x + w - 1; }
+        const start = self.points.Get(0).at;
+        return x + ((t - start) * (w-1) / (self.at - start)) as int32;
+    }
+}
+
+pub fn New() -> Series {
+    return new Series { points:List.New(), at:-1, up:0, down:0, upRate:0, downRate:0, peak:0 };
+}
+
+fn height(value: int64, peak: int64, h: int32) -> int32 {
+    if (peak <= 0) { return 0; }
+    // Reduce only beyond 50 significant bits; scale without integer overflow.
+    var v = value;
+    var ceiling = peak;
+    while (ceiling > 1000000000000000) {
+        ceiling /= 2;
+        v /= 2;
+    }
+    return (v * (h-1) / ceiling) as int32;
+}
+
+// Four coverage levels without generating RGB values or mutating the palette.
+fn shade(c: Canvas.Canvas, col: int32, bottom: int32, u: int32, d: int32) {
+    if (col < 0 || col >= c.width) { return; }
+    var amount = u;
+    if (d > amount) { amount = d; }
+
+    for offset in 0..amount {
+        const row = bottom - offset;
+        if (row >= 0 && row < c.height && (col + row * 3) % 4 <= offset * 4 / amount) {
+            var ink = 11;
+            if (offset < d && (offset >= u || (row / 2 + col) % 2 == 0)) { ink = 12; }
+            c.Rect(col, row, 1, 1, ink, 0);
+        }
+    }
+}
+
+// Bresenham rasterization includes both endpoints and coincident columns.
+fn stroke(c: Canvas.Canvas, x0: int32, y0: int32, x1: int32, y1: int32, ink: int32) {
+    var x = x0;
+    var y = y0;
+    const dx = x1 - x0;
+    var dy = y0 - y1;
+    var step = 1;
+    if (dy > 0) { dy = -dy; step = -1; }
+    var error = dx + dy;
+    while (true) {
+        c.Rect(x, y, 1, 1, ink, 0);
+        if (x == x1 && y == y1) { break; }
+        const twice = error * 2;
+        if (twice >= dy) { error += dy; x += 1; }
+        if (twice <= dx) { error += dx; y += step; }
+    }
+}

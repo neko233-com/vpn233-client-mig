@@ -1,0 +1,8 @@
+[package]
+name = "WangGUI-Charts"
+version = "0.1.0"
+entry = "src/Charts.wang"
+description = "Bounded, elapsed-time dual counter charts on an indexed Wang canvas"
+
+[dependencies]
+Canvas = { path = "../WangGUI-Canvas" }

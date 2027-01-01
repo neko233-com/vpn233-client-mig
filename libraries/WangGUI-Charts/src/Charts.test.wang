@@ -1,0 +1,88 @@
+import Canvas;
+import "Charts.wang" as Charts;
+
+@Test
+fn MeasuredRatesAndClockResets() {
+    const s = Charts.New();
+    s.Sample(0, 700, 100);
+    s.Sample(999, 1200, 500);
+    AssertEq(s.Count(), 0);
+    s.Sample(1000, 1300, 1100);
+    AssertEq(s.Count(), 1);
+    AssertEq(s.upRate, 600);
+    AssertEq(s.downRate, 1000);
+    s.Sample(2500, 1600, 1700);
+    AssertEq(s.SpanMs(), 2500);
+    AssertEq(s.upRate, 200);
+    AssertEq(s.downRate, 400);
+    AssertEq(s.peak, 1000);
+    s.Sample(3500, 0, 0);
+    AssertEq(s.Count(), 0);
+    AssertEq(s.peak, 0);
+    s.Sample(4500, 100, 200);
+    AssertEq(s.Count(), 1);
+    s.Sample(1, 100, 200);
+    AssertEq(s.Count(), 0);
+    s.Sample(121002, 500, 800);
+    AssertEq(s.Count(), 0);
+    s.Sample(122002, 600, 800);
+    AssertEq(s.upRate, 100);
+    AssertEq(s.downRate, 0);
+    s.Reset();
+    AssertEq(s.Count(), 0);
+    AssertEq(s.upRate, 0);
+}
+
+@Test
+fn SlidingWindowAndLargeTotals() {
+    const s = Charts.New();
+    s.Sample(0, 0, 0);
+    s.Sample(1000, 100000, 0);
+    for i in 2..121 { s.Sample((i as int64) * 1000, 100000, i as int64); }
+    AssertEq(s.Count(), 120);
+    AssertEq(s.SpanMs(), 120000);
+    AssertEq(s.peak, 100000);
+    s.Sample(121000, 100001, 122);
+    AssertEq(s.Count(), 120);
+    AssertEq(s.peak, 2);
+    s.Reset();
+    s.Sample(0, 0, 0);
+    s.Sample(1000, 9223372036854775807, 7);
+    AssertEq(s.upRate, 9223372036854775807);
+    const c = Canvas.New(40, 22);
+    s.Draw(c, 1, 2, 37, 17);
+    AssertEq(c.pixels[2 * 40 + 37], 2);
+}
+
+@Test
+fn ChartFillsWidthAndClips() {
+    const s = Charts.New();
+    s.Sample(0, 0, 0);
+    s.Sample(1000, 1, 0);
+    s.Sample(2000, 4, 0);
+    const c = Canvas.New(50, 30);
+    c.colors = [0,1,2,3,4,5,6,7,8,9,10,11,12];
+    s.Draw(c, 2, 3, 46, 22);
+    var shaded = false;
+    for x in 2..48 {
+        var hit = false;
+        for y in 3..25 {
+            const ink = c.pixels[y * 50 + x];
+            if (ink == 9) { hit = true; }
+            if (ink == 11) { shaded = true; }
+        }
+        Assert(hit);
+    }
+    Assert(shaded);
+    AssertEq(c.pixels[17 * 50 + 2], 9);
+    AssertEq(c.pixels[3 * 50 + 47], 9);
+    AssertEq(c.pixels[24 * 50 + 47], 10);
+    AssertEq(c.pixels[24 * 50 + 48], 0);
+    const small = Canvas.New(20, 10);
+    s.Draw(small, 0, 0, 20, 10);
+    AssertEq(small.pixels[19], 2);
+    AssertEq(small.pixels[199], 6);
+    s.Draw(small, -10, -5, 12, 12);
+    s.Draw(small, 0, 0, 0, 0);
+    s.Draw(small, 0, 0, 2, 2);
+}
