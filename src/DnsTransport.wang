@@ -58,98 +58,162 @@ fn remaining(until: int64) -> int32 {
     return ((until-now)/1000) as int32;
 }
 
-fn udp(socket: int64, peer: bytes, request: bytes, until: int64) -> Wire.Reply {
-    Net.UdpSetNonblocking(socket,true);
-    const watch = Bytes.New(16);
-    Binary.write_le(watch,0,8,socket);
-    const source = Bytes.New(8);
-    const response = Bytes.New(512);
-    if (remaining(until) == 0) { return Wire.Failure("retry"); }
-    if (Net.TryUdpSendTo(socket,request,0,request.Len(),peer) != request.Len()) { return Wire.Failure("retry"); }
-    const wait = remaining(until);
-    watch[8] = 1;
-    if (wait == 0 || Net.UdpPoll(watch,0,1,wait) != 1 || watch[12] != 1) { return Wire.Failure("retry"); }
-    const n = Net.TryUdpRecvFrom(socket,response,0,response.Len(),source);
-    if (n == -3) { return Wire.Failure("invalid"); }
-    if (n < 0) { return Wire.Failure("retry"); }
-    if (!samePeer(peer,source)) { return Wire.Failure("invalid"); }
-    return Wire.Parse(request,response.Slice(0,n));
-}
+const DONE = 0;
+const UDP_SEND = 1;
+const UDP_RECEIVE = 2;
+const CONNECTING = 3;
+const TCP_SEND = 4;
+const TCP_LENGTH = 5;
+const TCP_BODY = 6;
 
-// Finish exactly one window. EOF before the announced end is a malformed
-// frame. No read may consume any bytes of a subsequent DNS message.
-fn transfer(socket: int64, data: bytes, sending: bool, until: int64) -> string {
-    const watch = Bytes.New(16);
-    Binary.write_le(watch,0,8,socket);
-    watch[8] = 1;
-    if (sending) { watch[8] = 2; }
-    var at = 0;
-    while (at < data.Len()) {
-        if (Time.NowUs() >= until) { return "retry"; }
-        var n = 0;
-        if (sending) { n = Net.TryTcpSendWindow(socket,data,at,data.Len()-at); }
-        else { n = Net.TryTcpRecvInto(socket,data,at,data.Len()-at); }
-        if (n == -1) {
-            const wait = remaining(until);
-            if (wait == 0 || Net.TcpPoll(watch,0,1,wait) != 1 || watch[12] >= 16) { return "retry"; }
-        } else if (n <= 0) {
-            if (!sending && n == 0) { return "invalid"; }
-            return "retry";
-        } else { at += n; }
+// The attempt owns one socket at a time, including the pending TCP ID.
+// No call to Advance waits for another packet or a readiness notification.
+pub class Attempt {
+    reply: Wire.Reply;
+    private stage: int32;
+    private socket: int64;
+    private until: int64;
+    private address: string;
+    private peer: bytes;
+    private source: bytes;
+    private request: bytes;
+    private data: bytes;
+    private at: int32;
+
+    fn release() {
+        if (self.socket > 0) { Net.Close(self.socket); }
+        self.socket = 0;
     }
-    return "";
+
+    pub fn Close() {
+        self.release();
+        self.stage = DONE;
+    }
+
+    fn fail(status: string) -> bool {
+        self.reply = Wire.Failure(status);
+        self.Close();
+        return true;
+    }
+
+    // Never disclose a negative or malformed response to a second resolver
+    // just because validation consumed the last instant of this slice.
+    fn complete() -> bool {
+        if (self.reply.status == "truncated") { return self.fail("invalid"); }
+        if (self.reply.status == "ok" && Time.NowUs() >= self.until) { return self.fail("retry"); }
+        self.Close();
+        return true;
+    }
+
+    fn prepareTcp() -> bool {
+        self.data = Bytes.New(self.request.Len()+2);
+        self.data[0] = self.request.Len()/256;
+        self.data[1] = self.request.Len()%256;
+        self.at = 0;
+        self.stage = TCP_SEND;
+        return Binary.copy(self.data,2,self.request,0,self.request.Len());
+    }
+
+    pub fn Advance() -> bool {
+        // At most one syscall for each stage; return on partial I/O.
+        if (self.stage == DONE) { return true; }
+        if (Time.NowUs() >= self.until) { return self.fail("retry"); }
+        if (self.stage == UDP_SEND) {
+            const sent = Net.TryUdpSendTo(self.socket,self.request,0,self.request.Len(),self.peer);
+            if (sent == -1) { return false; }
+            if (sent != self.request.Len()) { return self.fail("retry"); }
+            self.stage = UDP_RECEIVE;
+        }
+        if (self.stage == UDP_RECEIVE) {
+            const n = Net.TryUdpRecvFrom(self.socket,self.data,0,self.data.Len(),self.source);
+            if (n == -1) { return false; }
+            if (n == -3) { return self.fail("invalid"); }
+            if (n < 0) { return self.fail("retry"); }
+            if (!samePeer(self.peer,self.source)) { return self.fail("invalid"); }
+            self.reply = Wire.Parse(self.request,self.data.Slice(0,n));
+            if (self.reply.status != "truncated") { return self.complete(); }
+
+            // Only validated TC can promote the same question at the same peer.
+            self.release();
+            const wait = remaining(self.until);
+            if (wait == 0) { return self.fail("retry"); }
+            self.socket = Net.TryTcpOpenStart(self.address,wait);
+            if (self.socket <= 0) { return self.fail("retry"); }
+            self.stage = CONNECTING;
+        }
+        if (self.stage == CONNECTING) {
+            const ready = Net.TryTcpOpenFinish(self.socket);
+            if (ready == 0) { return false; }
+            if (ready != 1) { return self.fail("retry"); }
+            if (!self.prepareTcp()) { return self.fail("invalid"); }
+        }
+        if (self.stage == TCP_SEND) {
+            const n = Net.TryTcpSendWindow(self.socket,self.data,self.at,self.data.Len()-self.at);
+            if (n == -1) { return false; }
+            if (n <= 0) { return self.fail("retry"); }
+            self.at += n;
+            if (self.at < self.data.Len()) { return false; }
+            self.stage = TCP_LENGTH;
+            self.at = 0;
+            self.data = Bytes.New(2);
+        }
+        // Read only this frame. On a short prefix or body the next pass
+        // resumes at the original byte offset, without replaying writes.
+        const got = Net.TryTcpRecvInto(self.socket,self.data,self.at,self.data.Len()-self.at);
+        if (got == -1) { return false; }
+        if (got == 0) { return self.fail("invalid"); }
+        if (got < 0) { return self.fail("retry"); }
+        self.at += got;
+        if (self.at < self.data.Len()) { return false; }
+        if (self.stage == TCP_LENGTH) {
+            const length = (self.data[0] as int32)*256+(self.data[1] as int32);
+            if (length < self.request.Len()) { return self.fail("invalid"); }
+            self.stage = TCP_BODY;
+            self.at = 0;
+            self.data = Bytes.New(length);
+            return false;
+        }
+        self.reply = Wire.Parse(self.request,self.data);
+        return self.complete();
+    }
 }
 
-fn tcp(socket: int64, request: bytes, until: int64) -> Wire.Reply {
-    Net.TcpSetNonblocking(socket,true);
-    const frame = Bytes.New(request.Len()+2);
-    frame[0] = request.Len()/256;
-    frame[1] = request.Len()%256;
-    if (!Binary.copy(frame,2,request,0,request.Len())) { return Wire.Failure("invalid"); }
-    if (transfer(socket,frame,true,until) != "") { return Wire.Failure("retry"); }
-    const size = Bytes.New(2);
-    const head = transfer(socket,size,false,until);
-    if (head != "") { return Wire.Failure(head); }
-    const length = (size[0] as int32)*256+(size[1] as int32);
-    if (length < request.Len()) { return Wire.Failure("invalid"); }
-    const response = Bytes.New(length);
-    const body = transfer(socket,response,false,until);
-    if (body != "") { return Wire.Failure(body); }
-    const reply = Wire.Parse(request,response);
-    if (reply.status == "truncated") { return Wire.Failure("invalid"); }
-    return reply;
+pub fn Empty() -> Attempt {
+    return new Attempt {
+        reply:Wire.Failure("invalid"), stage:DONE, socket:0, until:0, address:"",
+        peer:b"", source:b"", request:b"", data:b"", at:0
+    };
 }
 
-pub fn Exchange(server: string, request: bytes, until: int64) -> Wire.Reply {
+pub fn Begin(server: string, request: bytes, until: int64) -> Attempt {
+    const attempt = Empty();
     const peer = dnsPeer(server);
     if (peer.Len() != 8 || peer[0] == 0 || peer[0] >= 224 || request.Len() < 19 || request.Len() > 271) {
-        return Wire.Failure("invalid");
+        return attempt;
     }
-    if (remaining(until) == 0) { return Wire.Failure("retry"); }
+    if (remaining(until) == 0) { attempt.fail("retry"); return attempt; }
+    attempt.address = server;
+    if (!server.Contains(":")) { attempt.address += ":53"; }
+    attempt.until = until;
+    attempt.request = Bytes.New(request.Len());
+    if (!Binary.copy(attempt.request,0,request,0,request.Len())) { return attempt; }
+    attempt.peer = peer;
+    attempt.source = Bytes.New(8);
+    attempt.data = Bytes.New(512);
     var bind = "0.0.0.0:0";
     if (peer[0] == 127) { bind = "127.0.0.1:0"; }
-    const socket = Result.UnwrapOr(Net.TryUdpBind(bind),0 as int64);
-    if (socket <= 0) { return Wire.Failure("retry"); }
-    const result = udp(socket,peer,request,until);
-    Net.Close(socket);
-    // Do not disclose a rejected or malformed question to another server
-    // just because validation consumed the remainder of this time slice.
-    if (result.status == "negative" || result.status == "invalid") { return result; }
-    if (Time.NowUs() >= until) { return Wire.Failure("retry"); }
-    if (result.status != "truncated") { return result; }
+    attempt.socket = Result.UnwrapOr(Net.TryUdpBind(bind),0 as int64);
+    if (attempt.socket <= 0) { attempt.fail("retry"); return attempt; }
+    Net.UdpSetNonblocking(attempt.socket,true);
+    attempt.stage = UDP_SEND;
+    return attempt;
+}
 
-    // Wire.Parse checks the ID, query and flags before reporting TC.
-    var address = server;
-    if (!server.Contains(":")) { address += ":53"; }
-    const wait = remaining(until);
-    if (wait == 0) { return Wire.Failure("retry"); }
-    const stream = Net.TryTcpOpen(address,wait);
-    if (stream <= 0) { return Wire.Failure("retry"); }
-    const reply = tcp(stream,request,until);
-    Net.Close(stream);
-    if (reply.status == "negative" || reply.status == "invalid") { return reply; }
-    if (Time.NowUs() >= until) { return Wire.Failure("retry"); }
-    return reply;
+// Standalone callers only. The gateway never calls the synchronous wrapper.
+pub fn Exchange(server: string, request: bytes, until: int64) -> Wire.Reply {
+    const attempt = Begin(server,request,until);
+    while (!attempt.Advance()) { Time.SleepMs(1); }
+    return attempt.reply;
 }
 
 @Test
@@ -184,14 +248,26 @@ fn checkFrame(response: string, status: string) {
     Net.TcpSendHex(server,response);
     AssertEq(Net.TryTcpShutdownWrite(server),1);
     const query = Wire.Query("a.test",Crypto.HexDecodeBytes("1234"));
-    const reply = tcp(client,query,Time.NowUs()+1000000);
+    const attempt = Empty();
+    Net.TcpSetNonblocking(client,true);
+    attempt.socket = client;
+    attempt.request = query;
+    attempt.until = Time.NowUs()+1000000;
+    Assert(attempt.prepareTcp());
+    while (!attempt.Advance()) { Time.SleepMs(1); }
+    const reply = attempt.reply;
     AssertEq(reply.status,status);
     if (status == "ok") { AssertEq(reply.ip,"192.0.2.255"); }
     const sent = Bytes.New(query.Len()+2);
-    Net.TcpSetNonblocking(server,true);
-    AssertEq(transfer(server,sent,false,Time.NowUs()+1000000),"");
+    var at = 0;
+    while (at < sent.Len()) {
+        const got = Net.TryTcpRecvInto(server,sent,at,sent.Len()-at);
+        Assert(got > 0);
+        at += got;
+    }
     AssertEq(Crypto.HexEncode(sent),"0018"+Crypto.HexEncode(query));
-    Net.Close(client);
+    AssertEq(attempt.socket,0);
+    attempt.Close();
     Net.Close(server);
     Net.Close(listener);
 }
@@ -205,4 +281,69 @@ fn DnsTcpFramesAndEarlyEof() {
     checkFrame("0000","invalid");
     checkFrame("00","invalid");
     checkFrame("0029"+answer,"invalid");
+}
+
+@Test
+fn DnsCancellationAndPendingIo() {
+    const request = Wire.Query("a.test",Crypto.HexDecodeBytes("1234"));
+    const udp = Net.UdpBind("127.0.0.1:0");
+    const attempt = Begin(Net.LocalAddr(udp),request,Time.NowUs()+1000000);
+    const fd = attempt.socket;
+    Assert(fd > 0);
+    Assert(!attempt.Advance() && attempt.stage == UDP_RECEIVE);
+    Assert(!attempt.Advance());
+    attempt.Close();
+    attempt.Close();
+    Assert(attempt.Advance() && attempt.socket == 0);
+    AssertEq(Net.TryUdpRecvFrom(fd,Bytes.New(512),0,512,Bytes.New(8)),-2);
+    const timeout = Begin(Net.LocalAddr(udp),request,Time.NowUs()+1000000);
+    timeout.until = Time.NowUs();
+    Assert(timeout.Advance() && timeout.reply.status == "retry" && timeout.socket == 0);
+    Net.Close(udp);
+
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(listener);
+    const pending = Empty();
+    pending.socket = Net.TryTcpOpenStart(address,1000);
+    pending.stage = CONNECTING;
+    const id = pending.socket;
+    Assert(id > 0);
+    pending.Close();
+    pending.Close();
+    AssertEq(Net.TryTcpOpenFinish(id),-2);
+    Net.Close(listener);
+}
+
+@Test
+fn DnsPartialTcpCanBeCancelled() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.TcpSetNonblocking(client,true);
+    Net.SetTimeout(server,1000);
+    const attempt = Empty();
+    attempt.socket = client;
+    attempt.request = Wire.Query("a.test",Crypto.HexDecodeBytes("1234"));
+    attempt.until = Time.NowUs()+1000000;
+    Assert(attempt.prepareTcp());
+    Assert(!attempt.Advance() && attempt.stage == TCP_LENGTH);
+    Net.TcpSendHex(server,"00");
+    for i in 0..100 {
+        Assert(!attempt.Advance());
+        if (attempt.at == 1) { break; }
+        Time.SleepMs(1);
+    }
+    Assert(attempt.at == 1 && attempt.stage == TCP_LENGTH);
+    Net.TcpSendHex(server,"281234");
+    for i in 0..100 {
+        Assert(!attempt.Advance());
+        if (attempt.stage == TCP_BODY && attempt.at == 2) { break; }
+        Time.SleepMs(1);
+    }
+    Assert(attempt.stage == TCP_BODY && attempt.at == 2);
+    attempt.Close();
+    Assert(attempt.Advance() && attempt.socket == 0 && attempt.reply.status != "ok");
+    AssertEq(Net.TryTcpRecvInto(client,Bytes.New(1),0,1),-2);
+    Net.Close(server);
+    Net.Close(listener);
 }

@@ -45,11 +45,61 @@ fn literal(host: string) -> string {
     return "";
 }
 
+pub class Lookup {
+    ip: string;
+    private name: string;
+    private key: string;
+    private owner: string;
+    private revision: int64;
+    private until: int64;
+    private started: int64;
+    private index: int32;
+    private done: bool;
+    private attempt: Transport.Attempt;
+
+    pub fn Close() {
+        self.attempt.Close();
+        self.done = true;
+    }
+
+    fn step(servers: List<string>) -> bool {
+        if (Time.NowUs() >= self.until) { self.Close(); return true; }
+        if (self.started < 0) {
+            const id = Result.UnwrapOr(Crypto.SecureRandomBytes(2),Bytes.New(0));
+            const packet = Wire.Query(self.name,id);
+            if (packet.Len() == 0) { self.Close(); return true; }
+            const now = Time.NowUs();
+            if (now >= self.until) { self.Close(); return true; }
+            const deadline = now+(self.until-now)/((servers.Len()-self.index) as int64);
+            self.attempt = Transport.Begin(servers.Get(self.index),packet,deadline);
+            self.started = now;
+        }
+        if (!self.attempt.Advance()) { return false; }
+        const reply = self.attempt.reply;
+        if (reply.status == "ok") { self.ip = reply.ip; }
+        if (reply.status == "retry" && self.index+1 < servers.Len()) {
+            // Yield before retrying; do not monopolize an event loop pass.
+            self.index += 1;
+            self.started = -1;
+            return false;
+        }
+        self.Close();
+        return true;
+    }
+}
+
+pub fn Empty() -> Lookup {
+    return new Lookup {ip:"",name:"",key:"",owner:"",revision:0,until:0,started:-1,
+        index:0,done:true,attempt:Transport.Empty()};
+}
+
 pub class Resolver {
+    private owner: string;
+    private revision: int64;
     private servers: List<string>;
     private entries: List<Binding>;
 
-    pub fn Clear() { self.entries.Clear(); }
+    pub fn Clear() { self.entries.Clear(); self.revision += 1; }
 
     fn find(key: string, now: int64) -> string {
         var i = self.entries.Len();
@@ -63,6 +113,11 @@ pub class Resolver {
     }
 
     fn remember(key: string, ip: string, seconds: int64, started: int64) {
+        // Simultaneous misses can finish independently. Do not leave an
+        // older binding behind a newer one with a shorter (or zero) TTL.
+        for i in 0..self.entries.Len() {
+            if (self.entries.Get(i).name == key) { self.entries.RemoveAt(i); break; }
+        }
         if (seconds <= 0 || ip == "") { return; }
         var ttl = seconds;
         if (ttl > TTL_LIMIT) { ttl = TTL_LIMIT; }
@@ -70,36 +125,45 @@ pub class Resolver {
         self.entries.Push(new Binding {name:key,ip:ip,expires:started+ttl*1000000});
     }
 
-    pub fn Resolve(host: string) -> string {
-        const ip = literal(host);
-        if (ip != "") { return ip; }
-        const count = self.servers.Len();
-        if (count == 0 || host == "" || host.Len() > 254) { return ""; }
+    // Begin never performs network I/O. Literal addresses and positive
+    // cache hits do not acquire a socket or consume an event loop turn.
+    pub fn Begin(host: string) -> Lookup {
+        const lookup = Empty();
+        lookup.ip = literal(host);
+        if (lookup.ip != "" || self.servers.Len() == 0 || host == "" || host.Len() > 254) { return lookup; }
         const name = host.ToLower();
         var key = name;
         if (name.EndsWith(".")) { key = name.Substr(0,name.Len()-1); }
-        const start = Time.NowUs();
-        const cached = self.find(key,start);
-        if (cached != "") { return cached; }
-        const until = start+BUDGET_US;
-        for i in 0..count {
-            // A fresh ID per endpoint. Split the remaining budget rather
-            // than starting a new timeout for every retry.
-            const id = Result.UnwrapOr(Crypto.SecureRandomBytes(2),Bytes.New(0));
-            if (id.Len() != 2) { return ""; }
-            const packet = Wire.Query(name,id);
-            if (packet.Len() == 0) { return ""; }
-            const now = Time.NowUs();
-            if (now >= until) { return ""; }
-            const deadline = now+(until-now)/((count-i) as int64);
-            const reply = Transport.Exchange(self.servers.Get(i),packet,deadline);
-            if (reply.status == "ok") {
-                self.remember(key,reply.ip,reply.ttl,now);
-                return reply.ip;
-            }
-            if (reply.status != "retry") { return ""; }
+        const now = Time.NowUs();
+        lookup.ip = self.find(key,now);
+        if (lookup.ip != "") { return lookup; }
+        lookup.name = name;
+        lookup.key = key;
+        lookup.owner = self.owner;
+        lookup.revision = self.revision;
+        lookup.until = now+BUDGET_US;
+        lookup.done = false;
+        return lookup;
+    }
+
+    pub fn Advance(lookup: Lookup) -> bool {
+        if (lookup.done) { return true; }
+        if (lookup.owner != self.owner || lookup.revision != self.revision) {
+            lookup.Close();
+            return true;
         }
-        return "";
+        if (!lookup.step(self.servers)) { return false; }
+        if (lookup.ip != "") {
+            self.remember(lookup.key,lookup.ip,lookup.attempt.reply.ttl,lookup.started);
+        }
+        return true;
+    }
+
+    // For one-off synchronous callers such as the independent HTTPS tool.
+    pub fn Resolve(host: string) -> string {
+        const lookup = self.Begin(host);
+        while (!self.Advance(lookup)) { Time.SleepMs(1); }
+        return lookup.ip;
     }
 }
 
@@ -108,7 +172,7 @@ pub fn New(value: string) -> Resolver {
     if (ValidResolvers(value)) {
         for server in value.Split(",") { servers.Push(server); }
     }
-    return new Resolver { servers:servers, entries:List.New() };
+    return new Resolver { owner:value, revision:0, servers:servers, entries:List.New() };
 }
 
 // Explicit one-off downloads and measurements never populate a running
@@ -177,5 +241,41 @@ fn DnsCacheIsBoundedAndNeverExtendsLife() {
     AssertEq(resolver.find("host0.test",1),"");
     AssertEq(resolver.find("host1.test",1),"192.0.2.3");
     resolver.Clear();
+    AssertEq(resolver.entries.Len(),0);
+}
+
+@Test
+fn DnsLookupImmediateAndScoped() {
+    const resolver = New("127.0.0.1:5300");
+    const literalIp = resolver.Begin("127.0.0.2");
+    Assert(resolver.Advance(literalIp) && literalIp.ip == "127.0.0.2");
+    literalIp.Close();
+    Assert(resolver.Advance(literalIp) && literalIp.ip == "127.0.0.2");
+    const local = resolver.Begin("LOCALHOST.");
+    Assert(resolver.Advance(local) && local.ip == "127.0.0.1");
+    const malformed = resolver.Begin("bad..name");
+    Assert(resolver.Advance(malformed) && malformed.ip == "");
+    const blocked = New("");
+    const disabled = blocked.Begin("blocked.test");
+    Assert(blocked.Advance(disabled) && disabled.ip == "");
+    const pending = resolver.Begin("host.test");
+    Assert(!pending.done);
+    resolver.Clear();
+    Assert(resolver.Advance(pending) && pending.ip == "");
+    const stopped = resolver.Begin("host.test");
+    stopped.Close();
+    stopped.Close();
+    Assert(resolver.Advance(stopped) && stopped.ip == "");
+    const switched = resolver.Begin("host.test");
+    Assert(New("127.0.0.1:5301").Advance(switched) && switched.ip == "");
+    const now = Time.NowUs();
+    resolver.remember("host.test","192.0.2.1",300,now);
+    const hit = resolver.Begin("HOST.TEST.");
+    Assert(resolver.Advance(hit) && hit.ip == "192.0.2.1");
+    resolver.remember("host.test","192.0.2.2",2,now);
+    AssertEq(resolver.entries.Len(),1);
+    AssertEq(resolver.find("host.test",now+2000000),"");
+    resolver.remember("host.test","192.0.2.3",60,now);
+    resolver.remember("host.test","192.0.2.4",0,now);
     AssertEq(resolver.entries.Len(),0);
 }
