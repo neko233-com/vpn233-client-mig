@@ -129,7 +129,8 @@
       "owns": [
         "src/Input.wang",
         "src/Workspace.wang",
-        "src/Catalog.wang"
+        "src/Catalog.wang",
+        "src/ViewPreferences.wang"
       ],
       "mode": "write"
     },

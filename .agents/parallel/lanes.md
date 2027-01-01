@@ -16,7 +16,7 @@
 | L15 | protocol | src/Protocol.wang、src/Datagram.wang、src/RequestBody.wang |
 | L16 | dns | src/Dns.wang |
 | L17 | profile | src/Profile.wang、src/FlowYaml.wang、src/Policy.wang |
-| L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang |
+| L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang、src/ViewPreferences.wang |
 | L19 | upstream | src/Upstream.wang |
 | L20 | cli | src/Main.wang |
 | L21 | build | Taskfile.yml、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、resources/NotoSansSC-OFL.txt |
