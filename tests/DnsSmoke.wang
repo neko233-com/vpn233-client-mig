@@ -60,6 +60,7 @@ fn positive(query: bytes, ttl: int32) -> bytes {
 }
 
 class Resolver {
+    sender: bytes;
     udp: int64;
     tcp: int64;
 
@@ -70,8 +71,8 @@ class Resolver {
         AssertEq(Net.TcpAccept(self.tcp),-1);
     }
 
-    fn answer(code: int32, ttl: int32) {
-        const sender = Bytes.New(8);
+    fn receive() -> bytes {
+        const sender = self.sender;
         const query = Bytes.New(512);
         const until = Time.NowUs()+2000000;
         var n = Net.TryUdpRecvFrom(self.udp,query,0,512,sender);
@@ -80,6 +81,12 @@ class Resolver {
             n = Net.TryUdpRecvFrom(self.udp,query,0,512,sender);
         }
         checkQuestion(query,n);
+        return query;
+    }
+
+    fn answer(code: int32, ttl: int32) {
+        const query = self.receive();
+        const sender = self.sender;
         if (code == 0 && ttl >= 0) {
             const response = positive(query,ttl);
             AssertEq(Net.TryUdpSendTo(self.udp,response,0,44,sender),44);
@@ -88,6 +95,15 @@ class Resolver {
         query[2] = 129;
         query[3] = 128+code;
         if (code == 0 && ttl == -1) { query[2] = 131; } // TC, matching ID and question.
+        AssertEq(Net.TryUdpSendTo(self.udp,query,0,28,sender),28);
+    }
+
+    fn mismatchedTruncation() {
+        const query = self.receive();
+        const sender = self.sender;
+        query[0] = ((query[0] as int32)+1)%256;
+        query[2] = 131;
+        query[3] = 128;
         AssertEq(Net.TryUdpSendTo(self.udp,query,0,28,sender),28);
     }
 
@@ -122,12 +138,12 @@ fn resolver() -> Resolver {
         const udp = Result.UnwrapOr(Net.TryUdpBind(Net.LocalAddr(tcp)),0 as int64);
         if (udp > 0) {
             Net.UdpSetNonblocking(udp,true);
-            return new Resolver {udp:udp,tcp:tcp};
+            return new Resolver {sender:Bytes.New(8),udp:udp,tcp:tcp};
         }
         Net.Close(tcp);
     }
     Panic("cannot reserve DNS loopback port");
-    return new Resolver {udp:0,tcp:0};
+    return new Resolver {sender:Bytes.New(8),udp:0,tcp:0};
 }
 
 fn headers(fd: int64) -> string {
@@ -172,6 +188,44 @@ fn next(updates: Channel<string>) -> string {
     return packet;
 }
 
+// No DNS peer is servicing requests here: a UDP lookup must reuse the
+// valid answer obtained by the TCP client on this same gateway.
+fn cachedDatagram(proxy: string) {
+    const target = Net.UdpBind("127.0.0.1:0");
+    const client = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(target,true);
+    Net.UdpSetNonblocking(client,true);
+    const control = Net.TryTcpOpen(proxy,1000);
+    Assert(control > 0);
+    Net.SetTimeout(control,2000);
+    Net.TcpSendHex(control,"05010005030001000000000000");
+    const reply = read(control,12);
+    AssertEq(Crypto.HexEncode(reply.Slice(0,10)),"0500050000017f000001");
+    const peer = Bytes.New(8);
+    Assert(Binary.copy(peer,0,reply,6,6));
+    const packet = Bytes.New(18);
+    const host = Bytes.FromString("local.test");
+    packet[3] = 3;
+    packet[4] = host.Len();
+    Assert(Binary.copy(packet,5,host,0,host.Len()));
+    const port = Net.LocalAddr(target).Split(":")[1].ToInt();
+    packet[15] = port/256;
+    packet[16] = port%256;
+    packet[17] = 90;
+    AssertEq(Net.TryUdpSendTo(client,packet,0,packet.Len(),peer),packet.Len());
+    const until = Time.NowUs()+1500000;
+    var n = Net.TryUdpRecvFrom(target,packet,0,18,peer);
+    while (n == -1 && Time.NowUs() < until) {
+        Time.SleepMs(2);
+        n = Net.TryUdpRecvFrom(target,packet,0,18,peer);
+    }
+    AssertEq(n,1);
+    AssertEq(packet[0],90);
+    Net.Close(control);
+    Net.Close(client);
+    Net.Close(target);
+}
+
 fn main() {
     const first = resolver();
     const second = resolver();
@@ -198,6 +252,8 @@ fn main() {
     direct(a,target);
     // A cached positive response needs no mock server to answer this request.
     direct(begin(proxy,"LOCAL.TEST",targetPort),target);
+    cachedDatagram(proxy);
+    Io.Println("DNS: TCP and UDP share one gateway cache");
     first.quiet();
     second.quiet();
 
@@ -209,6 +265,17 @@ fn main() {
         if (next(updates) == "applied") { applied = true; break; }
     }
     Assert(applied);
+    Io.Println("DNS: timeout advances, but a mismatched TC response cannot trigger a TCP retry");
+    const missing = begin(proxy,"local.test",targetPort);
+    second.receive();
+    first.answer(0,0);
+    direct(missing,target);
+    const mismatched = begin(proxy,"local.test",targetPort);
+    second.mismatchedTruncation();
+    Assert(headers(mismatched).StartsWith("HTTP/1.1 502 "));
+    Net.Close(mismatched);
+    first.quiet();
+    second.quiet();
     for code in [3,5,0] {
         const denied = begin(proxy,"local.test",targetPort);
         second.answer(code,-2); // NXDOMAIN, REFUSED, and NOERROR without A data.
@@ -230,6 +297,18 @@ fn main() {
     const after = begin(proxy,"local.test",targetPort);
     second.answer(0,60);
     direct(after,target);
+    // A refused configuration must leave the running resolver and its cache intact.
+    Assert(changes.TrySend(Worker.Pack(profile.Replace("MATCH,DIRECT","UNKNOWN,REJECT"),"",order,0,"rule")));
+    var refused = false;
+    const until = Time.NowUs()+3000000;
+    while (Time.NowUs() < until) {
+        if (updates.Len() == 0) { Time.SleepMs(2); continue; }
+        const message = updates.Receive();
+        Assert(message != "applied" && !message.StartsWith("error:"));
+        if (message.StartsWith("refused:")) { refused = true; break; }
+    }
+    Assert(refused);
+    direct(begin(proxy,"local.test.",targetPort),target);
     first.quiet();
     second.quiet();
 

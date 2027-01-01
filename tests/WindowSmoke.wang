@@ -34,7 +34,9 @@ rules:
   - DOMAIN-WILDCARD,*.test,DIRECT
   - MATCH,Region
 "#;
-        ui.workspace.state.Open("sample.yaml",text,"","");
+        ui.workspace.state.Open("sample.yaml",text,"","127.0.0.1:10005,127.0.0.1:10006,127.0.0.1:10007");
+        ui.Select(7);
+        if (ui.Tick(false) == "error" || ui.workspace.editor.text != ui.workspace.state.book.resolver) { ok = false; }
         ui.Select(1);
         ui.workspace.Choose(1,232,false);
         if (ui.workspace.state.failed || ui.Tick(false) == "error") { ok = false; }
@@ -60,9 +62,9 @@ rules:
         if (ui.Tick(false) == "error") { ok = false; }
         Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 26) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 27) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: ten pages in light and dark, manual and round-robin groups, map rotation, sorted rules and original detail committed");
+    Io.Println("Native window: ten pages in light and dark, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
 }

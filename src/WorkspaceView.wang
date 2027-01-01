@@ -7,6 +7,7 @@ import Controls;
 import "Appearance.wang" as UI;
 import "RuleList.wang" as RuleList;
 import "Workspace.wang" as Workspace;
+import "Dns.wang" as Dns;
 
 pub const Nodes = 1;
 pub const Rules = 2;
@@ -124,7 +125,6 @@ pub fn Notice(message: string) -> string {
     if (message == "Invalid DNS resolver list." || message == "expected an IPv4 DNS resolver list") {
         return "请填写 1 到 3 个不同的 IPv4 地址，用英文逗号分隔。仅 127.0.0.1 可指定端口。";
     }
-    if (message == "Expected IPv4 or 127.0.0.1:port." || message == "expected an IPv4 DNS server") { return "请输入 IPv4 地址或 127.0.0.1:端口。"; }
     if (message == "Invalid port or initial page.") { return "请输入 1 到 65535 的端口号，留空则沿用订阅设置。"; }
     if (message == "Select a proxy node first." || message == "global mode requires a proxy") { return "请先添加可用节点，再切换至全局模式。"; }
     if (message == "Proxy stopped. Change was not applied.") { return "代理已停止，更改未生效。"; }
@@ -270,7 +270,7 @@ pub class Panel {
         self.query.Focus(false);
         self.editor = Controls.NewEditor(256);
         if (page == DNS) {
-            self.editor = Controls.NewEditor(47);
+            self.editor = Controls.NewEditor(Dns.MaxList);
             self.editor.Set(self.state.book.resolver);
         } else if (page == Settings) {
             self.editor = Controls.NewEditor(5);

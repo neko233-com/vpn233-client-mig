@@ -42,7 +42,7 @@ rules:
   - IN-TYPE,HTTP/SOCKS,PROXY
   - MATCH,线路选择
 "#;
-        ui.workspace.state.Open("fixture.yaml",text,"","");
+        ui.workspace.state.Open("fixture.yaml",text,"","127.0.0.1:10005,127.0.0.1:10006,127.0.0.1:10007");
         Assert(ui.workspace.state.Ready());
         ui.monitor.data.Log("Listening on 127.0.0.1:7770");
         ui.monitor.data.Log("Reject ads.blocked.test:443 : DOMAIN-WILDCARD,*.blocked.test,REJECT");

@@ -1,7 +1,7 @@
 #Requires -Version 7.3
 . "$PSScriptRoot/native-fixtures.ps1"
 Invoke-NativeFixtures {
-    foreach ($name in 'Main', 'DnsFixture', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke', 'LatencySmoke', 'UdpSmoke', 'RuleSmoke', 'PoolSmoke') {
+    foreach ($name in 'Main', 'DnsFixture', 'DnsSmoke', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke', 'LatencySmoke', 'UdpSmoke', 'RuleSmoke', 'PoolSmoke') {
         $dir = if ($name -eq 'Main') { 'src' } else { 'tests' }
         wang build-bin "$dir/$name.wang" -o (Join-Path $work $name)
     }
@@ -23,6 +23,9 @@ Invoke-NativeFixtures {
     Assert-Query @('route','example.org','transport.yaml','--network','udp','--port','53','--in-type','socks','--src-port','51823') 'PROXY'
     Assert-Query @('route','example.org','transport.yaml') 'incomplete route context' 2
     Write-Host 'Route CLI: original policy, TCP/UDP split and incomplete context passed'
+    Assert-Query @('route','ads.blocked.test','transport.yaml','--dns','127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347') 'REJECT'
+    Assert-Query @('check','transport.yaml','--dns','127.0.0.1,127.0.0.1:53') 'expected an IPv4 DNS resolver list' 2
+    Assert-Query @('check','transport.yaml','--dns','127.0.0.1,,127.0.0.2') 'expected an IPv4 DNS resolver list' 2
     Copy-Item -LiteralPath (Join-Path $root 'examples/pool.yaml') -Destination $work
     Assert-Query @('explain','example.org','pool.yaml','--network','udp') 'PROXY Pool [round-robin TCP=2 UDP=1] : DOMAIN-SUFFIX,example.org,Browsing'
     Assert-Query @('route','example.org','pool.yaml','--select','Browsing','REJECT') 'REJECT'
@@ -69,6 +72,7 @@ Invoke-NativeFixtures {
     foreach ($server in $profiles) {
         if ($server.HasExited) { throw "Listener PID $($server.Id) terminated prematurely" }
     }
+    Wait-Success (Start-Fixture DnsSmoke) 30
     Wait-Success (Start-Fixture UdpSmoke) 45
     Wait-Success (Start-Fixture PoolSmoke) 30
     Wait-Success (Start-Fixture RuleSmoke) 20
