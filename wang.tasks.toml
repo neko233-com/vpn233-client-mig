@@ -23,6 +23,7 @@ cmds = [
     "wang check tests/LocalProfileSmoke.wang",
     "wang check tests/ProcessSmoke.wang",
     "wang check tests/ProcessWindowSmoke.wang",
+    "wang check tests/TrafficSmoke.wang",
     "wang check tests/DisplaySmoke.wang",
     "wang check tests/DisplayAppSmoke.wang",
     "wang check tests/SwitchSmoke.wang",

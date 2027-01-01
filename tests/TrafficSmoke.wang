@@ -1,0 +1,116 @@
+// Real desktop worker and native non-activating window. No external host.
+import "../src/Desktop.wang" as Desktop;
+import "../src/DesktopRun.wang" as Run;
+import OperatingSystem;
+import FileSystem;
+
+fn exact(fd: int64, value: string) {
+    var actual = "";
+    while (actual.Len() < value.Len()) {
+        const part = Net.TcpRecv(fd,128);
+        Assert(part != "");
+        actual += part;
+    }
+    AssertEq(actual,value);
+}
+
+fn advance(ui: Desktop.Session, cycle: Run.Cycle, total: int64) {
+    const req: Channel<string> = Channel.Create(2);
+    const res: Channel<string> = Channel.Create(1);
+    const end = Time.NowUs()+3500000;
+    while (Time.NowUs() < end) {
+        AssertEq(cycle.Step(ui,req,res),"");
+        if (ui.running && ui.monitor.data.up+ui.monitor.data.down == total) { return; }
+        Time.SleepMs(2);
+    }
+    Panic("Timed out waiting for traffic");
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    const origin = Net.TcpListen("127.0.0.1:0");
+    const dst = Net.LocalAddr(origin);
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const proxy = Net.LocalAddr(guard);
+    const port = proxy.Split(":")[1];
+    const ui = Desktop.Open(false);
+    Assert(ui.Available());
+    ui.workspace.state.Open("trace.yaml","mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n","","");
+    Assert(ui.workspace.state.Ready());
+    ui.Select(4);
+    Net.Close(guard);
+    const cycle = Run.New();
+    const worker = cycle.Launch(ui);
+    advance(ui,cycle,0);
+    const data = ui.monitor.data;
+    const client = Net.TryTcpOpen(proxy,1000);
+    Assert(client > 0);
+    Net.SetTimeout(client,1500);
+    Net.TcpSend(client,"CONNECT {dst} HTTP/1.1\r\n\r\n");
+    exact(client,"HTTP/1.1 200 Connection Established\r\n\r\n");
+    const server = Net.TcpAccept(origin);
+    Assert(server > 0);
+    Net.SetTimeout(server,1500);
+    Net.TcpSend(client,"hello");
+    exact(server,"hello");
+    Net.TcpSend(server,"reply");
+    exact(client,"reply");
+    advance(ui,cycle,10);
+    AssertEq(data.usage.hosts.rows.Get(0).key,"127.0.0.1");
+    AssertEq(data.usage.routes.rows.Get(0).key,"DIRECT");
+    AssertEq(data.usage.routes.rows.Get(0).Total(),10);
+    const id = data.live.Get(0).id;
+    const logs = data.logs.Len();
+    ui.dirty = true;
+    AssertEq(ui.Tick(true),"");
+    ui.Click(810,195);
+    AssertEq(ui.Tick(true),"");
+    ui.Click(45,76);
+    AssertEq(ui.page,4);
+    ui.Click(400,380);
+    AssertEq(data.usage.up,5);
+    ui.Click(810,195);
+    AssertEq(ui.Tick(true),"");
+    ui.Click(570,381);
+    AssertEq(data.usage.up+data.usage.down,0);
+    AssertEq(data.usage.routes.rows.Len(),0);
+    AssertEq(data.up+data.down,10);
+    AssertEq(data.logs.Len(),logs);
+    AssertEq(data.live.Get(0).id,id);
+    AssertEq(ui.monitor.series.Count(),0);
+
+    Net.TcpSend(client,"new");
+    exact(server,"new");
+    Net.TcpSend(server,"same socket");
+    exact(client,"same socket");
+    advance(ui,cycle,24);
+    AssertEq(data.live.Get(0).id,id);
+    AssertEq(data.usage.up,3);
+    AssertEq(data.usage.down,11);
+    AssertEq(data.usage.hosts.rows.Get(0).Total(),14);
+    AssertEq(data.usage.routes.rows.Get(0).Total(),14);
+    ui.Click(918,195);
+    const end = Time.NowUs()+3000000;
+    while (ui.monitor.series.Count() == 0 && Time.NowUs() < end) {
+        advance(ui,cycle,24);
+        Time.SleepMs(5);
+    }
+    Assert(ui.monitor.series.Count() > 0);
+    AssertEq(cycle.Finish(ui,worker,"stop"),"stop");
+    AssertEq(ui.monitor.series.Count(),0);
+    AssertEq(ui.monitor.series.peak,0);
+    AssertEq(data.closed.Get(0).id,id);
+    AssertEq(data.closed.Get(0).up,8);
+    AssertEq(data.closed.Get(0).down,16);
+    AssertEq(data.usage.up+data.usage.down,14);
+    AssertEq(ui.Tick(false),"");
+    ui.Click(918,195);
+    AssertEq(ui.Tick(false),"");
+    ui.Close();
+    Net.Close(server);
+    Net.Close(client);
+    Net.Close(origin);
+    Assert(!FileSystem.exists("vpn233.local.json") && !FileSystem.exists("trace.yaml"));
+    Io.Println("Traffic: confirmed reset with live tunnel, independent lifetime counters, terminal ranking and chart reset passed");
+}

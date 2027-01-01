@@ -13,6 +13,7 @@ import "Monitor.wang" as Monitor;
 import "Version.wang" as Version;
 import "Catalog.wang" as Catalog;
 import "ProcessView.wang" as Process;
+import "TrafficView.wang" as Traffic;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
@@ -32,6 +33,8 @@ fn platformName() -> string {
 
 pub class Session {
     monitor: Views.Panel;
+    private traffic: Traffic.Panel;
+    private pointerX: int32;
     options: Preferences.Preferences;
     private sentLevel: string;
     private appliedLevel: string;
@@ -74,6 +77,7 @@ pub class Session {
         self.starting = false;
         self.failed = false;
         self.monitor = Views.New();
+        self.traffic = Traffic.New();
         self.monitor.Select(self.page == 5);
         self.started = Time.NowUs();
         self.proxyStart = Process.Stamp(Time.NowMs());
@@ -138,6 +142,7 @@ pub class Session {
     }
 
     pub fn Stopped() {
+        self.monitor.series.Reset();
         self.starting = false;
         self.running = false;
         self.seconds = 0;
@@ -194,6 +199,7 @@ pub class Session {
         self.pointer.Cancel();
         self.hover = 0;
         self.page = page;
+        self.traffic = Traffic.New();
         self.monitor.Select(page == 5);
         self.workspace.Enter(page);
         self.dirty = true;
@@ -212,6 +218,7 @@ pub class Session {
         }
         if (self.starting) { return 0; }
         if (self.workspace.Modal()) { return self.workspace.Hit(self.page,x,y); }
+        if (self.page == 4 && self.traffic.Modal()) { return self.traffic.Hit(x,y); }
         if ((self.page == 3 || self.page == 5) && self.monitor.Modal()) { return self.monitor.Hit(x,y); }
         for i in 0..Catalog.PageCount {
             if (nav(i).Contains(x,y)) { return Pages.NavPage(i)+Home.Navigate; }
@@ -219,6 +226,7 @@ pub class Session {
         const actionId = Home.Hit(x,y,self.page == 0);
         if (actionId != 0) { return actionId; }
         if (self.page == Pages.Processes) { return Process.Hit(self.ProcessInfo(),x,y); }
+        if (self.page == 4) { return self.traffic.Hit(x,y); }
         if (self.workspacePage()) { return self.workspace.Hit(self.page,x,y); }
         if (self.page == 3 || self.page == 5) { return self.monitor.Hit(x,y); }
         return 0;
@@ -232,6 +240,19 @@ pub class Session {
     }
 
     pub fn Click(x: int32,y: int32) -> string { return self.choose(self.hit(x,y)); }
+
+    fn trafficAction(action: string) {
+        if (action == "reset") {
+            // Only the rankings and plot restart. The worker, per-stream
+            // counters and lifetime totals on the dashboard do not change.
+            const data = self.monitor.data;
+            data.usage.Clear();
+            self.monitor.series.Reset();
+            if (self.running) { self.monitor.series.Sample(data.now,data.up,data.down); }
+        }
+        self.pointer.Cancel();
+        self.dirty = true;
+    }
 
     fn choose(id: int32) -> string {
         if (id == 0) { return ""; }
@@ -256,6 +277,10 @@ pub class Session {
         }
         if (self.page == 5 && id >= Views.FirstLevel && id < Views.FirstLevel+Monitor.LevelCount) {
             self.options.Set(self.options.dark,Monitor.LevelName(id-Views.FirstLevel));
+            return "";
+        }
+        if (self.page == 4 && id >= 170 && id < 200) {
+            self.trafficAction(self.traffic.Choose(id,self.monitor.data.usage));
             return "";
         }
         if (id >= 200) { self.workspace.Choose(self.page,id,self.running); return ""; }
@@ -285,6 +310,10 @@ pub class Session {
             self.dirty = true;
             return "";
         }
+        if (self.pending == "" && self.page == 4) {
+            const action = self.traffic.Key(vk,self.monitor.data.usage);
+            if (action != "") { self.trafficAction(action); return ""; }
+        }
         if (vk == 27) { return self.choose(8); }
         if (self.pending != "") {
             if (vk == 13) { return self.choose(9); }
@@ -304,6 +333,7 @@ pub class Session {
         const x = Binary.read_signed_le(frame.packet,base+24,4) * WIDTH / 256 / frame.width;
         const y = Binary.read_signed_le(frame.packet,base+28,4) * HEIGHT / 256 / frame.height;
         if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) { return; }
+        self.pointerX = x as int32;
         var hover = 0;
         if (x < 204 || y < 70 || self.page == 0 || self.page == Pages.Processes) { hover = self.hit(x as int32,y as int32); }
         if (self.hover != hover) { self.hover = hover; self.dirty = true; }
@@ -318,7 +348,7 @@ pub class Session {
             // Only allow closing while waiting for the initial snapshot.
             // A profile edit here would be staged against an idle session.
             if (self.starting && self.pending == "" && event.kind != NativeWindow.CloseRequest) { continue; }
-            const blocked = self.pending != "" || self.workspace.Modal() || self.monitor.Modal();
+            const blocked = self.pending != "" || self.workspace.Modal() || self.monitor.Modal() || self.traffic.Modal();
             if (!blocked && event.kind == 1) { self.motion(frame,i); continue; }
             if (!blocked && self.page == Pages.World) {
                 if (event.primary && event.kind == NativeWindow.Down && Atlas.Inside(event.x,event.y)) {
@@ -347,6 +377,14 @@ pub class Session {
                 if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
             } else if (event.kind == NativeWindow.Scroll && self.page != 0 &&
             (!blocked || (self.pending == "" && self.workspace.EditingFile()))) {
+                if (self.page == 4 && event.scrollY != 0) {
+                    var direction = 1;
+                    if (event.scrollY < 0) { direction = -1; }
+                    self.traffic.Page(self.pointerX,direction,self.monitor.data.usage);
+                    self.pointer.Cancel();
+                    self.dirty = true;
+                    continue;
+                }
                 if (self.page == 3 || self.page == 5) {
                     if (event.scrollY != 0) {
                         var direction = 1;
@@ -363,6 +401,7 @@ pub class Session {
                     self.dirty = true;
                 }
             } else if ((event.kind == NativeWindow.Down || event.kind == NativeWindow.Up) && event.primary) {
+                self.pointerX = event.x;
                 const id = self.hit(event.x, event.y);
                 if (event.kind == NativeWindow.Down) {
                     self.monitor.Capture(id);
@@ -373,7 +412,7 @@ pub class Session {
             }
             // A new confirmation has to be presented before another event
             // can accept it, even when the window delivered a batch of keys.
-            if (!blocked && self.pending != "") { break; }
+            if (!blocked && (self.pending != "" || self.traffic.Modal())) { break; }
         }
         return command;
     }
@@ -432,7 +471,10 @@ pub class Session {
             Home.Draw(c,self.workspace.state,self.monitor,self.running,self.failed,self.seconds,self.hover);
         }
         else if (self.page == Pages.Processes) { Process.Draw(c,self.ProcessInfo(),self.hover); }
-        else if (self.page == 4) { self.monitor.Traffic(c); }
+        else if (self.page == 4) {
+            if (self.traffic.live) { self.traffic.Realtime(c,self.monitor.series); }
+            else { self.traffic.Draw(c,self.monitor.data.usage); }
+        }
         else if (self.page == 3 || self.page == 5) {
             self.monitor.DrawWithLevel(c,self.options.level,self.pendingLevel(),self.options.failed);
         }
@@ -489,7 +531,7 @@ pub class Session {
 pub fn Model() -> Session {
     return new Session {
         options:Preferences.New(), sentLevel:"", appliedLevel:"",
-        monitor:Views.New(), workspace:Pages.New(), handle:0, cursor:0, page:0,
+        monitor:Views.New(), traffic:Traffic.New(), pointerX:-1,workspace:Pages.New(), handle:0, cursor:0, page:0,
         dirty:true, pending:"", pointer:Controls.NewPointer(), active:0, sent:0,
         starting:false,platform:platformName(),boot:Time.NowUs(),uptime:0,
         appStart:Process.Stamp(Time.NowMs()),proxyStart:"",

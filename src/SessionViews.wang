@@ -513,94 +513,6 @@ pub class Panel {
     }
 
     pub fn Draw(c: Canvas.Canvas) { self.DrawWithLevel(c,"info",false,false); }
-
-    pub fn Traffic(c: Canvas.Canvas) {
-        const usage = aggregate(self.data);
-        tile(c,224,"down",UI.Download,"本次下载",Amount(self.data.down));
-        tile(c,415,"up",UI.Upload,"本次上传",Amount(self.data.up));
-        tile(c,606,"chart",UI.Muted,"合计",Amount(self.data.up+self.data.down));
-        tile(c,797,"globe",UI.Accent,"最近目标",ToString(usage.Len()));
-
-        UI.Bounds(224,166,372,474).Card(c);
-        UI.Section(c,240,182,"chart","实时流量",UI.Muted,UI.Highlight);
-        UI.Text(c,504,189,"最近两分钟",UI.Muted,12,false);
-        c.Rect(240,222,340,1,UI.Border,0);
-        if (self.series.Count() == 0) {
-            empty(c,410,358,"chart","等待流量采样","启动本地代理后，这里会显示实时速率。");
-        } else {
-            rate(c,240,240,"down",self.series.downRate,UI.Download);
-            rate(c,412,240,"up",self.series.upRate,UI.Upload);
-            self.series.Draw(c,240,276,340,268);
-            UI.Text(c,240,556,ToString(self.series.SpanMs()/1000)+" 秒前",UI.Muted,12,false);
-            UI.Text(c,556,556,"现在",UI.Muted,12,false);
-            UI.Text(c,240,602,"峰值  "+Amount(self.series.peak)+"/s",UI.Ink,13,true);
-        }
-        UI.Bounds(606,166,372,474).Card(c);
-        UI.Section(c,622,182,"globe","目标",UI.Muted,UI.Highlight);
-        UI.Text(c,826,189,"按主机和端口统计",UI.Muted,12,false);
-        c.Rect(622,222,340,1,UI.Border,0);
-        if (usage.Len() == 0) {
-            empty(c,792,358,"globe","还没有访问记录","有连接后，这里会按流量显示访问目标。");
-            return;
-        }
-        var largest: int64 = 0;
-        for i in 0..8 {
-            if (i >= usage.Len()) { break; }
-            var best = i;
-            for j in (i+1)..usage.Len() {
-                if (usage.Get(j).bytesUsed > usage.Get(best).bytesUsed) { best = j; }
-            }
-            const item = usage.Get(best);
-            usage.Set(best,usage.Get(i));
-            usage.Set(i,item);
-            if (i == 0) { largest = item.bytesUsed; }
-            const y = 238+i*44;
-            c.Rect(622,y,20,18,UI.Highlight,4);
-            centered(c,UI.Bounds(622,y,20,18),ToString(i+1),UI.Muted,11,true);
-            UI.Text(c,650,y+3,UI.Clip(item.target,210,12,false),UI.Ink,12,false);
-            const label = Amount(item.bytesUsed);
-            UI.Text(c,962-UI.Width(label,12,false),y+3,label,UI.Muted,12,false);
-            c.Rect(622,y+26,340,5,UI.Highlight,2);
-            if (item.bytesUsed > 0) {
-                const fraction = (item.bytesUsed as float64)/(largest as float64);
-                c.Rect(622,y+26,1+((339.0*fraction) as int32),5,UI.Accent,2);
-            }
-        }
-        UI.Text(c,622,603,"仅统计活跃和保留的已关闭连接，最多显示 8 项。",UI.Muted,12,false);
-    }
-}
-
-fn tile(c: Canvas.Canvas, x: int32, icon: string, ink: int32, title: string, value: string) {
-    c.Rect(x,88,181,66,UI.Border,9);
-    c.Rect(x+1,89,179,64,UI.Highlight,8);
-    UI.Icon(c,x+12,98,icon,ink);
-    UI.Text(c,x+34,100,title,UI.Muted,12,false);
-    UI.Text(c,x+13,122,value,UI.Ink,18,true);
-}
-
-class Usage {
-    target: string;
-    bytesUsed: int64;
-}
-
-// Never retain a second history; clearing records also removes them here.
-fn aggregate(data: Monitor.Tracker) -> List<Usage> {
-    const items: List<Usage> = List.New();
-    const index: Map<string,int32> = Map.New();
-    for i in 0..2 {
-        var records = data.live;
-        if (i == 1) { records = data.closed; }
-        for j in 0..records.Len() {
-            const item = records.Get(j);
-            if (!index.Has(item.target)) {
-                index.Set(item.target,items.Len() as int32);
-                items.Push(new Usage {target:item.target,bytesUsed:0});
-            }
-            const row = items.Get(index.Get(item.target));
-            row.bytesUsed += item.up + item.down;
-        }
-    }
-    return items;
 }
 
 pub fn New() -> Panel {
@@ -733,23 +645,20 @@ fn LogPageAndCategory() {
 }
 
 @Test
-fn RetainedTargetsOnly() {
+fn TrafficRetainsTargetsAcrossHistoryClear() {
     const p = New();
-    const c = UI.New(1000,660);
-    p.Traffic(c);
-    p.data.Open("same.test:443","http","DIRECT","MATCH",10);
-    p.data.Transfer(0,1024,256);
-    p.data.Close(0,100);
-    p.data.Open("same.test:443","http","DIRECT","MATCH",200);
-    p.data.Transfer(0,64,192);
-    p.data.Open("same.test:80","http","DIRECT","MATCH",400);
-    p.data.Transfer(1,1234,9876);
-    const usage = aggregate(p.data);
-    AssertEq(usage.Len(),2);
-    AssertEq(Amount(usage.Get(0).bytesUsed),"1.5 KiB");
-    p.series.Sample(0,0,0);
-    p.series.Sample(1000,p.data.up,p.data.down);
-    p.Traffic(c);
+    const source = Monitor.New();
+    source.Open("SAME.test:443","http","DIRECT","MATCH",10);
+    source.Transfer(0,1024,256);
+    source.Close(0,100);
+    p.Apply(source.Take(150));
+    source.Open("same.test:80","http","DIRECT","MATCH",200);
+    source.Transfer(0,64,192);
+    p.Apply(source.Take(1150));
+    AssertEq(p.series.Count(),1);
+    AssertEq(p.data.usage.hosts.rows.Len(),1);
+    AssertEq(Amount(p.data.usage.hosts.rows.Get(0).Total()),"1.5 KiB");
     p.data.closed.Clear();
-    AssertEq(aggregate(p.data).Get(0).bytesUsed,256);
+    AssertEq(p.data.usage.hosts.rows.Get(0).Total(),1536);
+    AssertEq(p.data.usage.routes.rows.Get(0).Total(),1536);
 }

@@ -5,6 +5,25 @@ import OperatingSystem;
 import FileSystem;
 import Png;
 import Checksum;
+import "../src/Monitor.wang" as Monitor;
+
+// Deterministic local samples for offline review of the rendering only.
+fn traffic(ui: Desktop.Session) {
+    ui.Begin();
+    const sender = Monitor.New();
+    const targets = ["video.example","media.example","cdn.example","docs.example","images.example","news.example","api.example","mail.example","assets.example","other.example"];
+    const routes = ["socks5 / Tokyo B","http / Sydney","DIRECT","http / London","http / Seoul"];
+    for i in 0..targets.Len() {
+        sender.Open(targets[i]+":443","http",routes[i%5],"MATCH",1000);
+    }
+    ui.Update(sender.Take(1000));
+    for i in 1..91 {
+        const n = i%10;
+        const k = (i*23+i/7*5)%97;
+        sender.Transfer(n,(3500+k*k*31)*(11-n),(22100+k*9150)*(10-n));
+        ui.Update(sender.Take((i+1)*1000));
+    }
+}
 
 fn main() {
     const args = OperatingSystem.args();
@@ -17,7 +36,7 @@ fn main() {
     for i in 2..args.Len() {
         const flag = args.Get(i);
         if (flag == "--dark" && !dark) { dark = true; }
-        else if ((flag == "--node-form" || flag == "--picker" || flag == "--restart") && panel == "") { panel = flag; }
+        else if ((flag == "--node-form" || flag == "--picker" || flag == "--restart" || flag == "--chart") && panel == "") { panel = flag; }
         else if (flag == "--fixture" && !populated) { populated = true; }
         else if (flag == "--pool" && !populated) { populated = true; pool = true; }
         else { Assert(false); }
@@ -54,6 +73,11 @@ rules:
         const page = args.Get(1).ToInt();
         Assert(page > 0 && page <= Catalog.PageCount);
         ui.Select(page - 1);
+        if (page == 5 && (populated || panel == "--chart")) {
+            traffic(ui);
+            ui.running = true;
+            if (panel == "--chart") { ui.Click(918,195); panel = ""; }
+        }
         if (page == 11 && populated) {
             ui.Begin();
             ui.running = true;
@@ -71,7 +95,7 @@ rules:
         }
     }
     if (panel != "") {
-        Assert(ui.page == 6 && !populated && panel != "--restart");
+        Assert(ui.page == 6 && !populated && (panel == "--node-form" || panel == "--picker"));
         const p = ui.workspace;
         if (panel == "--node-form") {
             p.Choose(6,p.Hit(6,720,105),false);

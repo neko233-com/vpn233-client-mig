@@ -1,4 +1,5 @@
 import Canvas;
+import Charts;
 import "Appearance.wang" as UI;
 import "SessionViews.wang" as Views;
 import "TrafficLedger.wang" as Ledger;
@@ -10,6 +11,7 @@ const CANCEL = 175;
 const CONFIRM = 176;
 const ROUTES = 177;
 const HOSTS = 179;
+const BACK = 181;
 const PAGE = 8;
 
 fn sortButton(i: int32) -> UI.Box { return UI.Bounds(409+i*54,181,54,28); }
@@ -147,6 +149,7 @@ fn column(c: Canvas.Canvas, x: int32, table: Ledger.Table, page: int32, mode: in
 }
 
 pub class Panel {
+    live: bool;
     private asking: bool;
     private mode: int32;
     private routePage: int32;
@@ -157,6 +160,10 @@ pub class Panel {
     pub fn Modal() -> bool { return self.asking; }
 
     pub fn Hit(x: int32, y: int32) -> int32 {
+        if (self.live) {
+            if (chart().Contains(x,y)) { return BACK; }
+            return 0;
+        }
         if (self.asking) {
             const d = dialog();
             if (d.cancel.Contains(x,y)) { return CANCEL; }
@@ -174,7 +181,7 @@ pub class Panel {
     }
 
     pub fn Page(x: int32, delta: int32, book: Ledger.Book) {
-        if (self.asking) { return; }
+        if (self.asking || self.live) { return; }
         if (x >= 224 && x < 596) { self.routePage = pageAt(self.routePage,delta,book.routes.rows.Len() as int32); }
         if (x >= 606 && x < 978) { self.hostPage = pageAt(self.hostPage,delta,book.hosts.rows.Len() as int32); }
     }
@@ -192,7 +199,9 @@ pub class Panel {
             }
             return "";
         }
-        if (id == CHART) { return "chart"; }
+        if (id == BACK) { self.live = false; return "handled"; }
+        if (self.live) { return ""; }
+        if (id == CHART) { self.live = true; return "chart"; }
         if (id == CLEAR && book.routes.rows.Len() > 0) { self.asking = true; }
         if (id >= SORT && id < SORT+3 && self.mode != id-SORT) {
             self.mode = id-SORT;
@@ -207,6 +216,10 @@ pub class Panel {
     }
 
     pub fn Key(vk: int32, book: Ledger.Book) -> string {
+        if (self.live) {
+            if (vk == 27) { return self.Choose(BACK,book); }
+            return "";
+        }
         if (self.asking) {
             if (vk == 13) { return self.Choose(CONFIRM,book); }
             if (vk == 27) { self.Choose(CANCEL,book); }
@@ -226,6 +239,31 @@ pub class Panel {
             return "handled";
         }
         return "";
+    }
+
+    pub fn Realtime(c: Canvas.Canvas, series: Charts.Series) {
+        tile(c,224,"down",UI.Download,"下载速度",Views.Amount(series.downRate)+"/s");
+        tile(c,415,"up",UI.Upload,"上传速度",Views.Amount(series.upRate)+"/s");
+        tile(c,606,"chart",UI.Muted,"单向峰值",Views.Amount(series.peak)+"/s");
+        tile(c,797,"clock",UI.Accent,"采样时长",ToString(series.SpanMs()/1000)+" 秒");
+        UI.Bounds(224,166,754,474).Card(c);
+        UI.Section(c,240,182,"chart","实时流量",UI.Muted,UI.Highlight);
+        chart().Button(c,"流量排行",false);
+        c.Rect(240,222,722,1,UI.Border,0);
+        if (series.Count() == 0) {
+            center(c,UI.Bounds(224,394,754,24),"等待流量采样",UI.Ink,15,true);
+            center(c,UI.Bounds(224,428,754,20),"代理运行时，这里会显示最近两分钟的实时速率。",UI.Muted,12,false);
+            return;
+        }
+        UI.Icon(c,240,244,"down",UI.Download);
+        UI.Text(c,263,245,"下载",UI.Download,13,false);
+        UI.Icon(c,326,244,"up",UI.Upload);
+        UI.Text(c,349,245,"上传",UI.Upload,13,false);
+        const peak = Views.Amount(series.peak)+"/s";
+        UI.Text(c,962-UI.Width(peak,12,false),245,peak,UI.Muted,12,false);
+        series.Draw(c,240,278,722,303);
+        UI.Text(c,240,603,ToString(series.SpanMs()/1000)+" 秒前",UI.Muted,12,false);
+        UI.Text(c,938,603,"现在",UI.Muted,12,false);
     }
 
     pub fn Draw(c: Canvas.Canvas, book: Ledger.Book) {
@@ -261,7 +299,7 @@ pub class Panel {
 }
 
 pub fn New() -> Panel {
-    return new Panel {asking:false,mode:0,routePage:0,hostPage:0,routeCount:0,hostCount:0};
+    return new Panel {live:false,asking:false,mode:0,routePage:0,hostPage:0,routeCount:0,hostCount:0};
 }
 
 @Test
@@ -290,6 +328,10 @@ fn IndependentPagesAndResetIntent() {
     AssertEq(p.Hit(810,195),0);
     AssertEq(p.Hit(547,611),0);
     AssertEq(p.Choose(p.Hit(918,195),book),"chart");
+    Assert(p.live);
+    AssertEq(p.Hit(810,195),0);
+    AssertEq(p.Key(27,book),"handled");
+    Assert(!p.live);
     for i in 0..17 { book.Add("host"+ToString(i),"via"+ToString(i%9),i,10); }
     p.Draw(c,book);
     p.Choose(p.Hit(547,611),book);
