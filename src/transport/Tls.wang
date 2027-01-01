@@ -164,24 +164,35 @@ pub class Stream {
         return true;
     }
 
-    fn handshake(deadline: int64) -> bool {
+    fn prepare() {
         self.plain = Bytes.New(WINDOW);
         self.input = Bytes.New(WINDOW);
         self.output = Bytes.New(WINDOW);
         self.poll = Bytes.New(16);
         Binary.write_le(self.poll, 0, 8, self.fd);
         Net.TcpSetNonblocking(self.fd, true);
-        while (remaining(deadline) > 0) {
-            if (!self.Pump()) { return false; }
-            const state = Net.TlsStatus(self.session);
-            if (failed(state)) { return self.fail("tls handshake failed"); }
-            if (established(state) && self.Flushed() && remaining(deadline) > 0) {
-                self.ok = true;
-                return true;
-            }
-            if (!self.wait(deadline)) { return false; }
+    }
+
+    // One bounded round. The synchronous wrapper alone may poll for progress.
+    pub fn AdvanceHandshake(deadlineMs: int64) -> int32 {
+        if (self.session <= 0) { return -1; }
+        if (self.ok) { return 1; }
+        if (remaining(deadlineMs) == 0) { self.fail("tls timeout"); return -1; }
+        if (!self.Pump()) { return -1; }
+        const state = Net.TlsStatus(self.session);
+        if (failed(state)) { self.fail("tls handshake failed"); return -1; }
+        if (remaining(deadlineMs) == 0) { self.fail("tls timeout"); return -1; }
+        if (established(state) && self.Flushed()) {
+            self.ok = true;
+            return 1;
         }
-        return self.fail("tls timeout");
+        return 0;
+    }
+
+    fn handshake(deadline: int64) {
+        while (self.AdvanceHandshake(deadline) == 0) {
+            if (!self.wait(deadline)) { return; }
+        }
     }
 
     // -1: backpressure, -2: error. Zero is only an authenticated read EOF.
@@ -260,7 +271,7 @@ pub fn Empty() -> Stream {
 // Wang 1.1.0 registers the ALPN HTTP/1.1 CA constructor on native AOT only.
 // The application supplies and owns the result of Net.TlsClientConfig(der).
 // This stream owns its TLS session, never the config or the socket.
-pub fn Open(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream {
+pub fn Begin(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream {
     const s = Empty();
     s.fd = fd;
     if (fd <= 0 || !ValidName(name) || config <= 0 || remaining(deadlineMs) == 0) {
@@ -269,6 +280,12 @@ pub fn Open(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream
     }
     s.session = Net.TlsOpenClient(config, name);
     if (s.session <= 0) { s.fail("tls session unavailable"); return s; }
-    s.handshake(deadlineMs);
+    s.prepare();
+    return s;
+}
+
+pub fn Open(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream {
+    const s = Begin(fd,name,config,deadlineMs);
+    if (s.error == "") { s.handshake(deadlineMs); }
     return s;
 }

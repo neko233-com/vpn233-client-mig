@@ -1,6 +1,5 @@
 import "transport/Tls.wang" as Tls;
 import "Relay.wang" as Relay;
-import "Upstream.wang" as Upstream;
 import "transport/Http1.wang" as Http1;
 import Utf8;
 import "Dns.wang" as Dns;
@@ -58,16 +57,22 @@ pub fn At(source: Subscription.Source, ip: string, trust: int64) -> Download {
     return result;
 }
 
-// Stop at the header boundary even if TLS coalesces early tunnel data.
-pub fn ConnectRequest(stream: Tls.Stream, host: string, port: int64, deadline: int64) -> bool {
-    if (!stream.ok || host == "" || port < 1 || port > 65535) { return false; }
+fn connectHeader(host: string, port: int64) -> bytes {
+    if (host == "" || host.Len() > 254 || port < 1 || port > 65535) { return b""; }
     const name = Bytes.FromString(host);
     for i in 0..name.Len() {
-        if (name[i] < 33 || name[i] > 126) { return false; }
+        if (name[i] < 33 || name[i] > 126) { return b""; }
     }
     var target = host + ":" + ToString(port);
     if (host.Contains(":")) { target = "[" + host + "]:" + ToString(port); }
-    const request = Bytes.FromString("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    return Bytes.FromString("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+}
+
+// Stop at the header boundary even if TLS coalesces early tunnel data.
+pub fn ConnectRequest(stream: Tls.Stream, host: string, port: int64, deadline: int64) -> bool {
+    if (!stream.ok) { return false; }
+    const request = connectHeader(host,port);
+    if (request.Len() == 0) { return false; }
     if (!stream.WriteAll(request, deadline)) { return false; }
     const response = Http1.New(0, true);
     const one = Bytes.New(1);
@@ -80,43 +85,93 @@ pub fn ConnectRequest(stream: Tls.Stream, host: string, port: int64, deadline: i
 
 // The socket descriptor is used for readiness only. No application data is
 // ever passed directly to that descriptor once authentication has started.
-class Protected implements Relay.Endpoint {
-    stream: Tls.Stream;
+pub class Protected implements Relay.Endpoint {
+    private stream: Tls.Stream;
+    private deadline: int64;
+    private request: bytes;
+    private sent: int32;
+    private response: Http1.Response;
+    private one: bytes;
+    private ready: bool;
 
-    fn Handle() -> int64 { return self.stream.fd; }
+    pub fn Handle() -> int64 { return self.stream.fd; }
+
+    // The handshake and CONNECT share one absolute deadline. Send at most
+    // one plaintext window and process at most 256 header bytes per turn.
+    pub fn AdvanceOpen() -> int32 {
+        if (self.ready) { return 1; }
+        if (self.request.Len() == 0 || Tls.NowMs() >= self.deadline) { return self.abort(); }
+        if (!self.stream.ok) {
+            const state = self.stream.AdvanceHandshake(self.deadline);
+            if (state < 0) { return self.abort(); }
+            if (state == 0) { return 0; }
+        }
+        if (self.sent < self.request.Len()) {
+            const n = self.stream.TryWrite(self.request,self.sent,self.request.Len()-self.sent);
+            if (n < -1 || n == 0) { return self.abort(); }
+            if (n > 0) { self.sent += n; }
+        }
+        if (!self.stream.Pump()) { return self.abort(); }
+        if (self.sent != self.request.Len() || !self.stream.Flushed()) { return 0; }
+        for i in 0..256 {
+            const n = self.stream.TryRead(self.one,0,1);
+            if (n == -1) { return 0; }
+            if (n != 1) { return self.abort(); }
+            self.response.Feed(self.one,1);
+            if (self.response.error != "") { return self.abort(); }
+            if (self.response.done) {
+                if (self.response.status < 200 || self.response.status >= 300 ||
+                Tls.NowMs() >= self.deadline) { return self.abort(); }
+                self.request = b"";
+                self.ready = true;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    fn abort() -> int32 { self.Release(); return -1; }
+
     fn Interest(read: int32, write: int32) -> int32 {
         const interest = self.stream.Interest();
         if (read == 0 && interest % 2 == 1) { return interest - 1; }
         return interest;
     }
-    fn Pump() -> bool { return self.stream.Pump(); }
-    fn Read(data: bytes, ready: int32) -> int32 {
+    pub fn Pump() -> bool { return self.ready && self.stream.Pump(); }
+    pub fn Read(data: bytes, ready: int32) -> int32 {
+        if (!self.ready) { return -2; }
         return self.stream.TryRead(data, 0, data.Len());
     }
     fn Write(data: bytes, offset: int32, size: int32, ready: int32) -> int32 {
+        if (!self.ready) { return -2; }
         return self.stream.TryWrite(data, offset, size);
     }
-    fn Shutdown() -> bool { return self.stream.ShutdownWrite(); }
-    fn Flushed() -> bool { return self.stream.Flushed(); }
-    fn Release() { self.stream.Close(); }
+    fn Shutdown() -> bool { return self.ready && self.stream.ShutdownWrite(); }
+    fn Flushed() -> bool { return self.ready && self.stream.Flushed(); }
+    pub fn Release() {
+        self.request = b"";
+        self.ready = false;
+        self.stream.Close();
+    }
+}
+
+// The caller retains the descriptor and the trust config in every state.
+pub fn BeginTunnel(fd: int64, name: string, trust: int64, host: string, port: int64) -> Protected {
+    const deadline = Tls.NowMs()+8000;
+    const header = connectHeader(host,port);
+    var config = trust;
+    if (header.Len() == 0) { config = 0; }
+    return new Protected {
+        stream:Tls.Begin(fd,name,config,deadline),deadline:deadline,request:header,sent:0,
+        response:Http1.New(0,true),one:Bytes.New(1),ready:false
+    };
 }
 
 class Verified implements Relay.Connector {
     trust: int64;
 
-    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Relay.Endpoint {
-        if (kind != "https") { return Relay.Socket(Upstream.Dial(kind, ip, serverPort, host, targetPort)); }
-        if (self.trust <= 0) { return Relay.Socket(-1); }
-        const fd = Net.TryTcpOpen(ip + ":" + ToString(serverPort), 5000);
-        if (fd <= 0) { return Relay.Socket(-1); }
-        const deadline = Tls.NowMs() + 8000;
-        const stream = Tls.Open(fd, name, self.trust, deadline);
-        if (stream.ok && ConnectRequest(stream, host, targetPort, deadline)) {
-            return new Protected {stream:stream};
-        }
-        stream.Close();
-        Net.Close(fd);
-        return Relay.Socket(-1);
+    fn Protect(fd: int64, name: string, host: string, targetPort: int64) -> Relay.Endpoint {
+        return BeginTunnel(fd,name,self.trust,host,targetPort);
     }
 }
 

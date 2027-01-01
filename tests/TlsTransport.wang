@@ -3,6 +3,65 @@ import "../src/transport/Tls.wang" as Tls;
 import OperatingSystem;
 import "../src/Https.wang" as Https;
 
+fn pendingCancel(trust: int64) {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const fd = Net.TryTcpOpen(Net.LocalAddr(listener),1000);
+    Assert(fd > 0);
+    const server = Net.TcpAccept(listener);
+    const tunnel = Https.BeginTunnel(fd,"localhost",trust,"echo.test",443);
+    const until = Tls.NowMs()+1000;
+    for i in 0..8 {
+        // No server flight. Every step must return before its deadline.
+        AssertEq(tunnel.AdvanceOpen(),0);
+        AssertEq(tunnel.Read(Bytes.New(1),1),-2);
+    }
+    Assert(Tls.NowMs() < until);
+    tunnel.Release();
+    tunnel.Release();
+    AssertEq(tunnel.AdvanceOpen(),-1);
+    AssertEq(Net.PeerAddr(fd),Net.LocalAddr(listener));
+    Net.Close(fd);
+    Net.Close(server);
+    const another = Net.TryTcpOpen(Net.LocalAddr(listener),1000);
+    Assert(another > 0);
+    const other = Net.TcpAccept(listener);
+    const stream = Tls.Begin(another,"localhost",trust,Tls.NowMs()+2000);
+    AssertEq(stream.error,"");
+    AssertEq(stream.AdvanceHandshake(Tls.NowMs()),-1);
+    Assert(!stream.ok && stream.error == "tls timeout");
+    stream.Close();
+    AssertEq(Net.PeerAddr(another),Net.LocalAddr(listener));
+    Net.Close(another);
+    Net.Close(other);
+    Net.Close(listener);
+}
+
+fn advance(port: string, name: string, host: string, trust: int64, allow: bool) {
+    const fd = Net.TryTcpOpen("127.0.0.1:"+port,2000);
+    Assert(fd > 0);
+    const tunnel = Https.BeginTunnel(fd,name,trust,host,443);
+    const deadline = Tls.NowMs()+8000;
+    var outcome = 0;
+    while (outcome == 0 && Tls.NowMs() < deadline) {
+        outcome = tunnel.AdvanceOpen();
+        if (outcome == 0) { Time.SleepMs(1); }
+    }
+    if (allow) {
+        AssertEq(outcome,1);
+        AssertEq(tunnel.Handle(),fd);
+        AssertEq(tunnel.AdvanceOpen(),1);
+        const data = Bytes.New(1);
+        AssertEq(tunnel.Read(data,1),1);
+        AssertEq(data[0],33);
+    } else {
+        AssertEq(outcome,-1);
+        AssertEq(tunnel.AdvanceOpen(),-1);
+    }
+    tunnel.Release();
+    AssertEq(tunnel.AdvanceOpen(),-1);
+    Net.Close(fd);
+}
+
 fn main() {
     const args = OperatingSystem.args();
     AssertEq(args.Len(), 1);
@@ -29,6 +88,16 @@ fn main() {
     AssertEq(stream.ReadSome(received, 0, 1, deadline), 0);
     stream.Close();
     Net.Close(fd);
+    pendingCancel(root);
+    advance(args.Get(0),"localhost","early.test",root,true);
+    advance(args.Get(0),"localhost","reject.test",root,false);
+    advance(args.Get(0),"localhost","short.test",root,false);
+    advance(args.Get(0),"127.0.0.1","early.test",root,false);
+    const other = Net.TlsClientConfig(Sys.FsReadByteBuf("cert/other.der"));
+    Assert(other > 0);
+    advance(args.Get(0),"localhost","early.test",other,false);
+    Net.TlsCloseConfig(other);
     Net.TlsCloseConfig(root);
+    Io.Println("Nonblocking TLS: cancel, deadline, early byte, refusal, incomplete header, name and trust failures passed");
     Io.Println("Verified CONNECT: 65537 bytes and authenticated EOF");
 }

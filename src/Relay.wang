@@ -2,13 +2,14 @@
 // protocol-specific state (for example a verified TLS record session).
 import Binary;
 import "RequestBody.wang" as RequestBody;
-import "Upstream.wang" as Upstream;
 
 const WINDOW = 32768;
 const IDLE_US = 120000000;
 
 pub interface Endpoint {
     fn Handle() -> int64;
+    // -1 failed, 0 pending, 1 ready. Never wait for I/O here.
+    fn AdvanceOpen() -> int32;
     fn Interest(read: int32, write: int32) -> int32;
     fn Pump() -> bool;
     fn Read(data: bytes, ready: int32) -> int32;
@@ -19,12 +20,14 @@ pub interface Endpoint {
 }
 
 pub interface Connector {
-    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Endpoint;
+    // The gateway owns the already-connected nonblocking fd, even on error.
+    fn Protect(fd: int64, name: string, host: string, targetPort: int64) -> Endpoint;
 }
 
 class TcpConnector implements Connector {
-    fn Connect(ip: string, kind: string, serverPort: int64, name: string, host: string, targetPort: int64) -> Endpoint {
-        return Socket(Upstream.Dial(kind, ip, serverPort, host, targetPort));
+    fn Protect(fd: int64, name: string, host: string, targetPort: int64) -> Endpoint {
+        // The ordinary desktop has no TLS provider. Never expose plaintext.
+        return Socket(-1);
     }
 }
 
@@ -33,6 +36,10 @@ pub fn PlainConnector() -> Connector { return new TcpConnector {}; }
 class Plain implements Endpoint {
     fd: int64;
     fn Handle() -> int64 { return self.fd; }
+    fn AdvanceOpen() -> int32 {
+        if (self.fd > 0) { return 1; }
+        return -1;
+    }
     fn Interest(read: int32, write: int32) -> int32 { return read + write; }
     fn Pump() -> bool { return true; }
     fn Read(data: bytes, ready: int32) -> int32 {
@@ -188,6 +195,16 @@ fn readExact(socket: int64, size: int64) -> bytes {
         offset += n as int64;
     }
     return buf;
+}
+
+@Test
+fn NoPlaintextProtectionFallback() {
+    AssertEq(Socket(42).AdvanceOpen(),1);
+    AssertEq(Socket(0).AdvanceOpen(),-1);
+    const refused = PlainConnector().Protect(42,"localhost","echo.test",443);
+    AssertEq(refused.Handle(),-1);
+    AssertEq(refused.AdvanceOpen(),-1);
+    refused.Release();
 }
 
 @Test

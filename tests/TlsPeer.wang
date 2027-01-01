@@ -114,6 +114,18 @@ class Peer {
         if (request == "") { return false; }
         const line = request.Split("\r\n")[0];
         if (line == "CONNECT echo.test:443 HTTP/1.1") { return self.echo(); }
+        if (line == "CONNECT early.test:443 HTTP/1.1") {
+            var padding = "";
+            for i in 0..24 { padding += "0123456789abcdef"; }
+            // A multi-turn header and the first byte in one TLS write.
+            return self.send("HTTP/1.1 200 OK\r\nX-Padding: {padding}\r\n\r\n!");
+        }
+        if (line == "CONNECT reject.test:443 HTTP/1.1") {
+            return self.send("HTTP/1.1 403 Forbidden\r\n\r\n");
+        }
+        if (line == "CONNECT short.test:443 HTTP/1.1") {
+            return self.send("HTTP/1.1 200 OK\r\n");
+        }
         if (line == "GET /config HTTP/1.1") {
             // Fragment a chunk boundary across separate application writes.
             const prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" +
