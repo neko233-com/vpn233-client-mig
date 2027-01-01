@@ -166,6 +166,7 @@ pub class Panel {
     private items: [string];
     private group: int32;
     private groupName: string;
+    private pools: Set<string>;
     private railOffset: int32;
     private requested: string;
     private picked: string;
@@ -195,6 +196,8 @@ pub class Panel {
         if (self.state.groups == "") { return 1; }
         return 1 + self.state.groups.Split("\n").Len();
     }
+
+    fn rotating() -> bool { return self.group > 0 && self.pools.Has(self.groupName); }
 
     fn rebuild(page: int32) {
         if (page == Rules) {
@@ -231,6 +234,13 @@ pub class Panel {
 
     fn bind() {
         self.revision = self.state.revision;
+        // Only a named pool has an empty selection field. The default
+        // node list is still manual even before any profile is loaded.
+        self.pools = Set.New();
+        for row in self.state.groups.Split("\n") {
+            const fields = row.Split("\t");
+            if (fields.Len() >= 3 && fields[1] == "") { self.pools.Add(fields[0]); }
+        }
         if (self.samples.Bind(self.state.text, self.state.ActivePath(), self.state.book.resolver, self.state.listen, self.state.names)) {
             self.group = 0;
             self.railOffset = 0;
@@ -291,7 +301,14 @@ pub class Panel {
         if (page == Nodes && !self.samples.busy) { self.rebuild(page); }
     }
 
+    fn mapHint() -> string {
+        if (!self.rotating()) { return self.atlas.Hint(); }
+        if (self.atlas.Count() == 0) { return "轮询组自动分配节点，暂无可定位的成员。"; }
+        return "轮询组自动分配节点，选择地区仅预览，不会切换出口。";
+    }
+
     fn applyMap(name: string, running: bool) {
+        if (self.rotating()) { self.atlas.message = self.mapHint(); return; }
         if (self.state.Busy() || self.samples.busy || name == "") { return; }
         if (self.picked == name) { self.atlas.message = "当前已选择该节点"; return; }
         self.state.ChooseIn(self.groupName, name, running);
@@ -382,6 +399,7 @@ pub class Panel {
                 for i in 0..groupCount {
                     if (self.railOffset+i < groups && groupRow(i).Contains(x,y)) { return 400+i; }
                 }
+                if (self.rotating()) { return 0; }
                 for i in 0..nodeCount {
                     if (self.offset+i < self.index.Len() && nodeBox(i).Contains(x,y)) { return 420+i; }
                 }
@@ -467,6 +485,7 @@ pub class Panel {
         }
         if (id == 231 || id == 232) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
         if (page == Nodes && id >= 420 && id < 420+nodeCount && self.offset + id-420 < self.index.Len()) {
+            if (self.rotating()) { return; }
             const name = self.items[self.index.Get(self.offset+id-420)];
             if (self.picked != name) { self.state.ChooseIn(self.groupName, name, running); }
         }
@@ -579,7 +598,9 @@ pub class Panel {
             UI.Icon(c,row.x+7,row.y+5,"nodes",ink);
             UI.Text(c,row.x+29,row.y+6,UI.Clip(name,98,13,true),UI.Ink,13,true);
             right(c,row.x+row.w-8,row.y+7,ToString(total),ink);
-            UI.Text(c,row.x+9,row.y+26,UI.Clip("手动 · "+value,149,12,false),UI.Muted,12,false);
+            var summary = "手动 · "+value;
+            if (index > 0 && self.pools.Has(name)) { summary = "轮询 · 自动分配"; }
+            UI.Text(c,row.x+9,row.y+26,UI.Clip(summary,149,12,false),UI.Muted,12,false);
         }
         if (self.railOffset > 0) { prevGroup().Button(c,"上一组",false); }
         if (self.railOffset+groupCount < count) { nextGroup().Button(c,"下一组",false); }
@@ -602,7 +623,8 @@ pub class Panel {
             else if (ms == -2) { label = "不支持"; }
             else if (ms < 0) { label = "失败"; color = UI.Danger; }
             else if (self.samples.busy) { label = "测试中"; }
-        } else if (title.ToUpper() == "DIRECT" || title.ToUpper() == "REJECT") { kind = "策略"; }
+        } else if (self.pools.Has(title)) { kind = "轮询组"; }
+        else if (title.ToUpper() == "DIRECT" || title.ToUpper() == "REJECT") { kind = "策略"; }
         UI.Bounds(card.x+10,card.y+13,6,6).Dot(c,color);
         UI.Text(c,card.x+23,card.y+9,UI.Clip(title,161,13,true),UI.Ink,13,true);
         right(c,card.x+card.w-12,card.y+10,label,color);
@@ -617,7 +639,9 @@ pub class Panel {
         var title = self.groupName;
         if (title == "") { title = "默认节点"; }
         UI.Text(c,436,100,UI.Clip(title,127,14,true),UI.Ink,14,true);
-        UI.Text(c,436,122,ToString(self.index.Len())+" 个成员",UI.Muted,12,false);
+        var count = ToString(self.index.Len())+" 个成员";
+        if (self.rotating()) { count = "轮询 · "+count; }
+        UI.Text(c,436,122,count,UI.Muted,12,false);
         groupSearch().Field(c,self.query.text,"搜索节点",self.query.focused);
         groupClear().Button(c,"清空",false);
         if (self.samples.total > 0) { testButton().Button(c,self.testLabel(),false); }
@@ -647,7 +671,9 @@ pub class Panel {
         } else {
             var name = self.groupName;
             if (name == "") { name = "默认节点"; }
-            mapGroup().Button(c,"策略组 · "+UI.Clip(name,208,14,true)+"  >",false);
+            var kind = "策略组";
+            if (self.rotating()) { kind = "轮询组"; }
+            mapGroup().Button(c,kind+" · "+UI.Clip(name,208,14,true)+"  >",false);
         }
         if (self.samples.total == 0) { mapTest().Button(c,"去添加订阅",false); }
         else { mapTest().Button(c,self.testLabel(),false); }
@@ -870,9 +896,10 @@ pub class Panel {
             if (page == Nodes) {
                 hint = "";
                 if (self.samples.total > 0) { hint = self.samples.Summary(); }
+                if (self.rotating()) { hint = "轮询组自动分配节点，排序仅影响显示。  "+hint; }
             }
             if (page == World) {
-                hint = self.atlas.Hint();
+                hint = self.mapHint();
                 if (self.samples.busy) { hint = self.samples.Summary(); }
             }
             if (page == Rules && self.state.Ready()) {
@@ -889,7 +916,7 @@ pub class Panel {
 pub fn New() -> Panel {
     return new Panel {
         state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
-        table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
+        table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", pools:Set.New(), railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
 }
 
@@ -936,6 +963,86 @@ fn WorkspaceEmptyActionsAndProfileCardBounds() {
     Assert(panel.Modal());
     panel.Key(Profiles,27,false);
     AssertEq(panel.state.ActivePath(),"本地.yml");
+}
+
+@Test
+fn PoolNavigationIsReadOnlyButMeasurable() {
+    const p = New();
+    // Use a selectable backing group to ensure a leaked click really
+    // would submit a change. The display frame marks Pool as rotating.
+    const source = r#"proxies:
+  - {name: Tokyo A, type: http, server: localhost, port: 8100}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8101}
+proxy-groups:
+  - {name: Pool, type: select, proxies: [Tokyo A, Tokyo B]}
+  - {name: Manual, type: select, proxies: [Tokyo A, Pool]}
+rules:
+  - MATCH,Manual
+"#;
+    p.state.Open("local.yaml",source,"","");
+    Assert(p.state.Ready());
+    p.state.groups = "Pool\t\tTokyo A\tTokyo B\nManual\tTokyo A\tTokyo A\tPool";
+    const original = p.state.groups;
+    p.Enter(Nodes);
+    Assert(!p.rotating());
+    AssertEq(p.Hit(Nodes,793,183),421);
+    p.Choose(Nodes,p.Hit(Nodes,307,201),true);
+    Assert(p.rotating() && p.picked == "" && p.index.Len() == 2);
+    AssertEq(p.Hit(Nodes,793,183),0);
+    p.Choose(Nodes,421,true);
+    Assert(!p.state.Busy() && !p.state.failed);
+    p.Choose(Nodes,p.Hit(Nodes,617,116),true);
+    Assert(p.Input(Nodes,"absent"));
+    AssertEq(p.index.Len(),0);
+    AssertEq(p.Hit(Nodes,697,385),231);
+    p.Choose(Nodes,231,true);
+    Assert(p.rotating() && p.index.Len() == 2);
+    p.Choose(Nodes,p.Hit(Nodes,916,111),true);
+    Assert(p.samples.busy && p.samples.requests.Len() == 1);
+    p.samples.requests.Receive();
+    const prefix = ToString(p.samples.generation)+"\t";
+    p.samples.results.Send(prefix+"Tokyo A\t50");
+    p.samples.results.Send(prefix+"Tokyo B\t20");
+    p.samples.results.Send(prefix+"done");
+    Assert(p.Measurements(Nodes));
+    AssertEq(p.index.Get(0),1);
+    p.Choose(Nodes,p.Hit(Nodes,499,556),true);
+    AssertEq(p.index.Get(0),0);
+    AssertEq(p.Hit(Nodes,493,174),0);
+    p.Enter(World);
+    Assert(p.rotating() && p.mapHint().Contains("轮询"));
+    const region = p.Hit(World,800,193);
+    Assert(region >= 310);
+    p.Choose(World,region,true);
+    Assert(p.atlas.yaw > 139.0 && p.atlas.yaw < 141.0);
+    p.Choose(World,region,true);
+    Assert(p.atlas.message.Contains("轮询"));
+    Assert(!p.state.Busy() && !p.state.failed && p.state.groups == original);
+    p.Choose(World,p.Hit(World,330,104),true);
+    Assert(!p.rotating() && !p.mapHint().Contains("轮询"));
+    p.Enter(Nodes);
+    AssertEq(p.groupName,"Manual");
+    AssertEq(p.Hit(Nodes,793,183),421);
+    p.Choose(Nodes,421,true);
+    Assert(p.state.Busy() && p.state.groups == original);
+}
+
+@Test
+fn PoolFlagsFollowCommittedGroupRows() {
+    const p = New();
+    p.state.text = "test";
+    p.state.names = "Custom";
+    p.state.groups = "Switch\t\tCustom";
+    p.Enter(World);
+    p.Choose(World,232,false);
+    Assert(p.rotating() && p.atlas.Count() == 0);
+    Assert(p.mapHint().Contains("暂无"));
+    p.state.groups = "Switch\tCustom\tCustom";
+    p.state.revision += 1;
+    Assert(p.Sync(World));
+    Assert(!p.rotating() && p.picked == "Custom");
+    p.Enter(Nodes);
+    AssertEq(p.Hit(Nodes,480,173),420);
 }
 
 @Test
