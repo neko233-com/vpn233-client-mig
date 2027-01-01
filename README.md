@@ -20,13 +20,14 @@ wang run . -- explain example.org examples/groups.yaml --select Regional East
 wang run . -- route example.org examples/chain.yaml --node local-http
 wang task build
 wang task desktop          # Windows x64
-wang task retro            # Windows x64 复古版
-wang task macos            # macOS arm64 两个 .app、ZIP 和 CLI
+wang task macos            # macOS arm64 .app、ZIP 和 CLI
 ```
 
-Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。[Windows x64 与 macOS arm64 原生门禁](https://github.com/neko233-com/vpn233-client-mig/actions/runs/53090533093)均已验证两套窗口、回环网络及工作区。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
+Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，只生成 arm64 的 `VPN233.app`。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
 
-按 1–9 查看概览、节点、规则、连接、流量、日志、本地配置、DNS 和设置，按 0 进入地图。首次打开不创建演示配置也不监听。首页 Enter 导入或启停，退出需确认。点击概览统计卡可进入连接和流量页。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
+桌面沿用旧版 VPN233 的中文布局，参考 Clash Verge Rev。按 1–9 查看首页、节点、规则、连接、流量、日志、订阅、DNS 和设置，按 0 进入地图。首次打开不创建演示配置也不监听。首页 Enter 进入订阅或启停本地代理，退出需确认。点击活跃连接进入连接页，点击其他统计卡进入流量页。顶部和首页的模式切换共用确认和生效逻辑。
+
+普通构建不需要安装字体。界面内嵌 Noto Sans SC 的抗锯齿字形子集，随程序附上 [SIL OFL 许可](resources/NotoSansSC-OFL.txt)。修改中文文案后，在有匹配字体版本的 Windows 上运行 `pwsh -File scripts/bake-font.ps1` 更新字形。可用 `wang run tests/Preview.wang -- build/home.png 1` 渲染空首页，或将末尾参数换成 `2 --fixture` 查看测试节点。请指定未占用的文件名。
 
 普通命令行程序在 `build/cli/`。例如，开两个终端运行以下命令，第二个代理经第一个代理转发，两者都只监听本机：
 
@@ -39,18 +40,18 @@ wang run . -- serve examples/chain.yaml --node local-socks
 
 ## 桌面工作区
 
-- 首次打开点 **Import YAML**，或按 7，在输入框填写当前工作目录下的相对路径（如 `profiles/home.yaml`），按 Enter 导入。支持最多 64 个本地 YAML 引用。选一行切换，Reload active 重读文件，Forget 二次确认后只忘记引用，原件不动。移除活动配置前需要停止代理。
-- 节点和规则页可搜索。含策略组时点击节点页的 Group 按钮轮换组，再点成员切换。Default 是全局默认节点，其他组独立记忆选择；某条规则固定指定节点时不会被默认选择替换。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
+- 首次打开点 **添加订阅**，或按 7，在输入框填写当前工作目录下的相对路径（如 `profiles/home.yaml`），按 Enter 导入。支持最多 64 个本地 YAML 引用。选卡片切换，「载入当前」重读文件，「移除」二次确认后只忘记引用，原件不动。移除活动配置前需要停止代理。
+- 节点和规则页可搜索。点击节点页左侧的策略组，再点成员切换。默认节点和其他组独立记忆选择；某条规则固定指定节点时不会被默认选择替换。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
 - DNS 只支持显式 IPv4 解析器和本地转发器。设置页支持端口覆盖、启动页和 Rule / Global / Direct 模式。**Global 和 Direct 会忽略全部规则，包括 REJECT**，切换前需确认。Global 必须有节点。
 - 工作区在 Wang 文件沙箱根目录的 `vpn233.local.json` 中保存相对路径、每个配置的选中节点、DNS、端口、模式和启动页。请使用可写且可信的私有工作目录，避免多个实例共用。损坏、不可写或被修改的工作区不会用默认值主动覆盖；保存失败时界面标明只在本次会话生效。启动时不会自动接管网络。
-- Tab 聚焦输入，方向键、Home / End、退格和 Delete 编辑，Esc 撤销编辑，PgUp / PgDn 翻页。非 ASCII 显示为码位，不改变原文件名或节点名。
+- Tab 聚焦输入，方向键、Home / End、退格和 Delete 编辑，Esc 撤销编辑，PgUp / PgDn 翻页。未收录的字符显示为方框，不改变原文件名或节点名。
 
 ## 地图与节点测试
 
 - 地图使用离线海岸线（源自本项目原有的 Natural Earth 110m 公共领域数据）和 79 个地点、370 条别名。地区由**节点名称**推断，并非真实 IP、GPS 或 GeoIP 定位。未识别的节点只计入未知数。地图不加载在线瓦片，不自动联网。
-- 向左右拖动地球或使用左右方向键旋转；双击、Home 或 Reset 复位。右侧列表可按当前选择、延迟、名称或节点数排序，支持 PgUp / PgDn。第一次选地区仅预览，第二次选相同地区才申请切换至其中实测最快的节点。无成功测量时不会盲选。
-- Nodes 与 Map 共享 Group 选择。地图只显示当前组直接包含的具体节点；嵌套组、DIRECT、REJECT 不是地理节点。切换仍由运行中的代理确认，已打开的连接不受影响。
-- **Test all 会主动联网**，最多 4 个并发，经配置中的 HTTP / SOCKS5 节点请求建立到固定 `www.gstatic.com:443` 的隧道。显示的毫秒数包含解析上游、连接和代理协商，不含目标 TLS 握手、HTTP 请求，不代表网站可用或下载速度。只有手动点击才开始。取消会停止派发并丢弃迟到结果；已拨出的任务在超时内结束。结果仅驻留内存，配置来源、解析器或监听端口变化时清空。
+- 向左右拖动地球或使用左右方向键旋转；双击、Home 或「重置视角」复位。右侧列表可按当前选择、延迟、名称或节点数排序，支持 PgUp / PgDn。第一次选地区仅预览，第二次选相同地区才申请切换至其中实测最快的节点。无成功测量时不会盲选。
+- 节点与地图共享策略组选择。地图只显示当前组直接包含的具体节点；嵌套组、DIRECT、REJECT 不是地理节点。切换仍由运行中的代理确认，已打开的连接不受影响。
+- **「测试全部」会主动联网**，最多 4 个并发，经配置中的 HTTP / SOCKS5 节点请求建立到固定 `www.gstatic.com:443` 的隧道。显示的毫秒数包含解析上游、连接和代理协商，不含目标 TLS 握手、HTTP 请求，不代表网站可用或下载速度。只有手动点击才开始。取消会停止派发并丢弃迟到结果；已拨出的任务在超时内结束。结果仅驻留内存，配置来源、解析器或监听端口变化时清空。
 
 ## 配置和边界
 
@@ -86,12 +87,12 @@ TLS 使用 Wang 内建 `Net.Tls*`。HTTP 生态库是 [wang-http](https://github
 
 ## WangGUI：一种风格一个框架
 
-参考 [Awesome MyGo UI 目录](https://awesomemygo.dev/ui) 的组件库组织方式。这里的框架使用独立 Wang 源码，不加载 MyGo、Go 或第三方界面库。两个版本共用业务入口，按清单中的 `Style` 依赖选择一个框架，另一个框架不会被链接。命令行版不引入任何 UI 包。
+参考 [Awesome MyGo UI 目录](https://awesomemygo.dev/ui) 的组件库组织方式。这里的框架使用独立 Wang 源码，不加载 MyGo、Go 或第三方界面库。VPN233 只使用 WangGUI-Mono，复古框架仅供独立示例使用。命令行版不引入任何 UI 包。
 
-| 风格框架 | 独立绘制 | Windows x64 构建 |
+| 风格框架 | 独立绘制 | 使用方式 |
 | --- | --- | --- |
 | [WangGUI-Mono](https://github.com/neko233-com/WangGUI-Mono/releases/tag/v0.1.0) | 圆角卡片、蓝色选中边、主次按钮 | `wang task desktop` → `build/desktop/vpn233.exe` |
-| [WangGUI-Retro](https://github.com/neko233-com/WangGUI-Retro/releases/tag/v0.1.0) | 双层浮雕边、内凹仪表、方形状态灯、条纹页头 | `wang task retro` → `build/retro/vpn233-retro.exe` |
+| [WangGUI-Retro](https://github.com/neko233-com/WangGUI-Retro/releases/tag/v0.1.0) | 双层浮雕边、内凹仪表、方形状态灯、条纹页头 | `wang run examples/WidgetGallery/Retro`（非客户端） |
 
 共用底层包：[Canvas](https://github.com/neko233-com/WangGUI-Canvas/releases/tag/v0.1.0) 画布和字形、[Controls](https://github.com/neko233-com/WangGUI-Controls/releases/tag/v0.2.0) 命中与输入、[Window](https://github.com/neko233-com/WangGUI-Window/releases/tag/v0.1.0) 原生事件和提交、[Charts](https://github.com/neko233-com/WangGUI-Charts/releases/tag/v0.1.0) 速率采样与曲线。每个框架在自己的仓库开发、测试、打标签，只发布源码 ZIP。本仓库只消费 [frameworks.lock.json](frameworks.lock.json) 固定的版本。原 Controls 0.1 的绘图 API 已迁移至 Mono。
 
@@ -111,6 +112,6 @@ wang task native
 openspec validate --all --strict --concurrency 32
 ```
 
-在 Windows x64 或 macOS arm64 主机上直接运行原生门禁，不依赖容器。包括格式、类型、所有权、VM/WBC/原生测试、两套窗口十页及地图交互帧提交和风格依赖隔离检查。代理测试在独立临时目录使用随机回环端口；HTTPS 测试只用一次性本地证书，覆盖错误根、名称不符、302、截断和二进制回显，不安装根证书，不改系统网络设置。
+在 Windows x64 或 macOS arm64 主机上直接运行原生门禁，不依赖容器。包括格式、类型、所有权、VM/WBC/原生测试、首页空态与已载入帧差异、十页窗口及地图交互帧提交和风格依赖隔离检查。代理测试在独立临时目录使用随机回环端口；HTTPS 测试只用一次性本地证书，覆盖错误根、名称不符、302、截断和二进制回显，不安装根证书，不改系统网络设置。
 
 CI 只配置 Windows x64 和 macOS arm64 两个原生任务，不发布。跨编译生成的 ZIP 会检查 Mach-O 架构、AppKit、应用元数据、资源和可执行权限；macOS 本机打包另做临时签名校验。无开发者签名和公证。迁移待办见 [OpenSpec](openspec/changes/rewrite-wang-native/tasks.md)。

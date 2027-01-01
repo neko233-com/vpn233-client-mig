@@ -16,4 +16,4 @@
 
 - 一个风格一个独立框架仓库（WangGUI-Mono、WangGUI-Retro）；基础包 Canvas、Controls、Charts、Window 也单独维护。只发布带版本标签的源码 ZIP，不发布框架 EXE。
 - VPN233 不在本仓修改或发版框架，不把 .packages 目录提交到 Git。首次使用执行 `wang task restore`，只通过校验过的 `frameworks.lock.json` 升级消费版本。
-- 保持 `examples/WidgetGallery` 可独立运行。调整 UI 依赖后验证两套风格和客户端原生门禁。
+- 保持 `examples/WidgetGallery` 可独立运行。调整 UI 依赖后验证两套 Gallery 示例和单一中文客户端原生门禁。客户端不构建 Retro。新增文字后用 scripts/bake-font.ps1 更新字形，检查空态与已载入帧。

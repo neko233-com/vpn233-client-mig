@@ -15,6 +15,11 @@
       "name": "desktop",
       "owns": [
         "src/Desktop.wang",
+        "src/Dashboard.wang",
+        "src/Appearance.wang",
+        "src/Icons.wang",
+        "src/Typography.wang",
+        "src/FontData.wang",
         "src/SessionViews.wang",
         "src/WorkspaceView.wang"
       ],
@@ -148,7 +153,7 @@
         "wang.toml",
         "wang.tasks.toml",
         "scripts/",
-        "editions/",
+        "resources/NotoSansSC-OFL.txt",
         "frameworks.lock.json"
       ],
       "mode": "write"

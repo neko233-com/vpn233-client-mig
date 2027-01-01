@@ -28,11 +28,15 @@ The client SHALL preserve navigation, selection restrictions, paging and exit co
 - **THEN** clicking another node does not change the selection
 
 ### Requirement: Independent style packages
-Each supported visual style SHALL have its own WangGUI package, control rendering, palette, metadata, documentation and tests. Applications SHALL be able to use one style without including another.
+Each supported visual style SHALL have its own WangGUI package, control rendering, palette, metadata, documentation and tests. The VPN233 desktop SHALL use only Mono with the legacy Chinese application layout.
 
 #### Scenario: Alternate desktop build
-- **WHEN** the same desktop selects Retro instead of Mono
-- **THEN** it retains the same behavior, and native control geometry and decoration change independently of palette
+- **WHEN** building the desktop
+- **THEN** only the legacy-style client is built; alternate themes are confined to gallery examples
+
+#### Scenario: Alternate gallery build
+- **WHEN** the independent gallery selects Retro instead of Mono
+- **THEN** it demonstrates the alternate controls without changing the VPN233 desktop or producing a Retro client
 
 #### Scenario: No style in the CLI
 - **WHEN** the headless proxy is checked

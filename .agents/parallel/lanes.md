@@ -5,7 +5,7 @@
 | ID | 模块 | 可写路径 |
 | --- | --- | --- |
 | L00 | integration | * |
-| L01 | desktop | src/Desktop.wang、src/SessionViews.wang、src/WorkspaceView.wang |
+| L01 | desktop | src/Desktop.wang、src/Dashboard.wang、src/Appearance.wang、src/Typography.wang、src/FontData.wang、src/Icons.wang、src/SessionViews.wang、src/WorkspaceView.wang |
 | L02 | offline geography | src/Geo.wang、src/Coast.wang |
 | L03 | map | src/Globe.wang、src/Atlas.wang |
 | L04 | node timing | src/Latency.wang、src/DelayBoard.wang |
@@ -19,7 +19,7 @@
 | L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang |
 | L19 | upstream | src/Upstream.wang |
 | L20 | cli | src/Main.wang |
-| L21 | build | Taskfile.yml、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、editions/ |
+| L21 | build | Taskfile.yml、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、resources/NotoSansSC-OFL.txt |
 | L22 | ci | .github/workflows/ |
 | L23 | openspec | openspec/ |
 | L24 | design | DESIGN.md、docs/design/ |
