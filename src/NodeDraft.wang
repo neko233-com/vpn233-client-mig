@@ -1,0 +1,137 @@
+import Uri;
+import Utf8;
+import "Catalog.wang" as Catalog;
+import "Profile.wang" as Profile;
+import "RuleFields.wang" as Fields;
+
+pub class Draft {
+    path: string;
+    text: string;
+    error: string;
+}
+
+fn reject(message: string) -> Draft {
+    return new Draft {path:"",text:"",error:message};
+}
+
+// The label is also the filename stem. Do not trim, substitute or normalize
+// characters: the confirmed name must be identical in both places.
+fn validName(name: string) -> bool {
+    if (name == "" || name.Len() > 48 || name != name.Trim()) { return false; }
+    const key = name.ToUpper();
+    if (key == "DIRECT" || key == "REJECT" || key == "PROXY" || key == "NO-RESOLVE" || key == "RUNTIME") { return false; }
+    const raw = name.AsBytes();
+    var pos = 0;
+    var hasLetterOrDigit = false;
+    while (pos < raw.Len()) {
+        const rune = Utf8.read(raw,pos);
+        if (rune.size <= 0) { return false; }
+        pos += rune.size;
+        const c = rune.point;
+        if (c == 32 || c == 45 || c == 95) { continue; }
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)) {
+            hasLetterOrDigit = true;
+        } else { return false; }
+    }
+    return hasLetterOrDigit;
+}
+
+// A bare host only. Never feed userinfo, ports, paths or escaped URL
+// components into the generated profile. No DNS query is made here.
+fn validHost(host: string) -> bool {
+    if (host == "" || host.Len() > 254) { return false; }
+    const raw = host.AsBytes();
+    for i in 0..raw.Len() {
+        const c = raw[i];
+        if (c != 45 && c != 46 && !(c >= 48 && c <= 57) &&
+        !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)) { return false; }
+    }
+    const endpoint = Uri.origin("http://"+host,261);
+    return endpoint.ok && endpoint.host == host.ToLower();
+}
+
+pub fn Build(name: string,kind: string,host: string,port: string,udp: bool) -> Draft {
+    if (!validName(name)) { return reject("名称限 1 至 48 个汉字、字母、数字、空格、短横线或下划线，不能使用保留名。"); }
+    const path = "vpn233-profiles/"+name+".yaml";
+    if (!Catalog.ValidPath(path)) { return reject("该名称不能用作文件名，请更换名称。"); }
+    if (kind != "http" && kind != "socks5") { return reject("请选择 HTTP 或 SOCKS5。"); }
+    if (udp && kind != "socks5") { return reject("只有 SOCKS5 支持 UDP。"); }
+    if (!validHost(host)) { return reject("请填写 IPv4 地址或域名，不含协议、端口或路径。"); }
+    const number = Fields.Port(port);
+    if (number == 0) { return reject("端口须为 1 至 65535 的整数，不含前导零。"); }
+
+    // Quote text even when it resembles a boolean, null or a number.
+    var yaml = "proxies:\n  - name: \"" + name + "\"\n    type: " + kind +
+    "\n    server: \"" + host + "\"\n    port: " + port + "\n";
+    if (udp) { yaml += "    udp: true\n"; }
+    yaml += "rules:\n  - MATCH,PROXY\n";
+    const cfg = Profile.Parse(yaml,"");
+    if (cfg.error != "" || cfg.nodes.Len() != 1 || cfg.name != name || cfg.kind != kind ||
+    cfg.server != host || cfg.port != number || cfg.nodes.Get(0).udp != udp ||
+    cfg.originalRules != "MATCH,PROXY" || cfg.targets.Len() != 1 || cfg.targets.Get(0) != 0) {
+        return reject("生成配置失败，请检查名称和服务器地址。");
+    }
+    return new Draft {path:path,text:yaml,error:""};
+}
+
+fn rejected(draft: Draft) {
+    Assert(draft.error != "");
+    AssertEq(draft.path,"");
+    AssertEq(draft.text,"");
+    Assert(!draft.error.Contains("private-marker"));
+}
+
+@Test
+fn SingleNodeDraftRoundTrip() {
+    const local = Build("东京 01_A-B","socks5","127.0.0.1","65535",true);
+    AssertEq(local.error,"");
+    AssertEq(local.path,"vpn233-profiles/东京 01_A-B.yaml");
+    Assert(!local.text.Contains("mixed-port"));
+    const cfg = Profile.Parse(local.text,"东京 01_A-B");
+    AssertEq(cfg.error,"");
+    AssertEq(cfg.nodes.Len(),1);
+    AssertEq(cfg.server,"127.0.0.1");
+    AssertEq(cfg.kind,"socks5");
+    AssertEq(cfg.port,65535);
+    Assert(cfg.nodes.Get(0).udp);
+    AssertEq(cfg.originalRules,"MATCH,PROXY");
+    AssertEq(cfg.targets.Get(0),0);
+    const http = Build("true","http","localhost","1",false);
+    AssertEq(http.error,"");
+    AssertEq(http.path,"vpn233-profiles/true.yaml");
+    Assert(!http.text.Contains("udp:"));
+    AssertEq(Build("123","socks5","relay2.example.org","1080",false).error,"");
+    AssertEq(Build("null","http","192.0.2.1","8080",false).error,"");
+    AssertEq(Build("a","http","RELAY.Example.org","80",false).error,"");
+    var long = "";
+    for i in 0..48 { long += "中"; }
+    AssertEq(Build(long,"http","localhost","80",false).error,"");
+    rejected(Build(long+"A","http","localhost","80",false));
+}
+
+@Test
+fn RejectDraftFilenameAndRuleInjection() {
+    for name in [""," a","a ","_","--","CON","com1","NUL","PrN","LPT9","direct","REJECT","proxy","NO-resolve",
+    "runtime","a.yaml","../a","a/b","c:\\file","a\tnew","a\r","a\n","\u{202e}test","a\u{0000}x",
+    "a # b","a,b","private-marker:bad","a\"\nrules:\n  - MATCH,DIRECT","a😀"] {
+        rejected(Build(name,"http","localhost","8080",false));
+    }
+}
+
+@Test
+fn RejectDraftEndpointAndProtocol() {
+    for host in [""," bad","host ","localhost:80","127.1","0x7f000001","127.00.0.1","300.0.0.1","-bad.host","bad-.host",
+    ".test","a..test","::1","[::1]","a_b.test","http://example.org","private-marker@localhost","a?b",
+    "a#b","a%2fb","a/b","a\\b","host\n","localhost\u{0000}","host\"\n    udp: true",
+    "0123456789012345678901234567890123456789012345678901234567890123.test"] {
+        rejected(Build("ok","http",host,"80",false));
+    }
+    for port in ["","00","0","01","-1","+1","65536"," 80","80 ","80\n","443.0","1e2","12345678901234567890"] {
+        rejected(Build("ok","socks5","localhost",port,false));
+    }
+    for kind in ["","http ","HTTP","https","socks","private-marker","http\n    udp: true"] {
+        rejected(Build("ok",kind,"localhost","80",false));
+    }
+    rejected(Build("ok","http","localhost","80",true));
+}
