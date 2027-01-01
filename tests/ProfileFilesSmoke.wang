@@ -1,0 +1,65 @@
+// The native harness must supply a new empty working directory.
+import OperatingSystem;
+import FileSystem;
+import "../src/ProfileFiles.wang" as Files;
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    const folder = "vpn233-profiles";
+    const prefix = folder+"/";
+    Assert(!FileSystem.exists(folder));
+    AssertEq(Files.Inventory(),"");
+    Assert(!Files.Eligible(prefix+"one.yaml"));
+    const config = "rules:\n  - MATCH,REJECT\n";
+    var large = "界";
+    for i in 0..11 { large += large; }
+    Assert(large.Len() < 4096 && large.AsBytes().Len() > 4096);
+    AssertEq(Files.Create(prefix+"too-large.yaml",large),"!unavailable");
+    AssertEq(Files.Create(prefix+"empty.yaml",""),"!unavailable");
+    AssertEq(Files.Create(prefix+"nested/one.yaml",config),"!unavailable");
+    AssertEq(Files.Create(prefix+"../outside.yaml",config),"!unavailable");
+    AssertEq(Files.Create(prefix+".hidden.yaml",config),"!unavailable");
+    Assert(!FileSystem.exists(folder) && !FileSystem.exists("outside.yaml"));
+
+    const one = prefix+"one.yaml";
+    AssertEq(Files.Create(one,config),"");
+    AssertEq(Files.Create(one,"different"),"!exists");
+    AssertEq(FileSystem.read_text(one),config);
+    Assert(Files.Eligible(one));
+    AssertEq(Files.Inventory(),one);
+
+    FileSystem.mkdir(prefix+"nested");
+    FileSystem.mkdir(prefix+"folder.yaml");
+    FileSystem.mkdir(prefix+".ignored");
+    FileSystem.write_text(prefix+"nested/two.YML","not a profile");
+    FileSystem.write_text(prefix+"empty.yaml","");
+    FileSystem.write_text(prefix+"other.txt","not a profile");
+    FileSystem.write_text(prefix+".ignored/skip.yaml",config);
+    FileSystem.write_text(prefix+".hidden.yaml",config);
+    FileSystem.write_text("outside.yaml",config);
+    Assert(!Files.Eligible("outside.yaml") && !Files.Eligible(prefix+"folder.yaml"));
+    Assert(!Files.Eligible(prefix+"empty.yaml") && Files.Eligible(prefix+"nested/two.YML"));
+    const listed = Files.Inventory().Split("\n");
+    AssertEq(listed.Len(),2);
+    Assert(listed[0] != listed[1]);
+    for path in listed { Assert(path == one || path == prefix+"nested/two.YML"); }
+    FileSystem.write_text(prefix+"nested/two.YML","");
+    Assert(!Files.Eligible(prefix+"nested/two.YML"));
+
+    const huge = prefix+"size.yml";
+    var payload = "a";
+    for i in 0..18 { payload += payload; }
+    FileSystem.write_text(huge,payload);
+    Assert(Files.Eligible(huge));
+    FileSystem.write_text(huge,payload+"b");
+    Assert(!Files.Eligible(huge));
+    AssertEq(Files.Inventory(),one);
+    for i in 0..255 { FileSystem.write_text(prefix+"entry"+ToString(i)+".yaml","x"); }
+    AssertEq(Files.Inventory().Split("\n").Len(),256);
+    FileSystem.write_text(prefix+"overflow.yaml","x");
+    AssertEq(Files.Inventory(),"!limit");
+    AssertEq(FileSystem.read_text(one),config);
+    Assert(!FileSystem.exists("vpn233.local.json"));
+    Io.Println("Local profiles: explicit inventory, filters, atomic creation, refusal, limits and recheck passed");
+}

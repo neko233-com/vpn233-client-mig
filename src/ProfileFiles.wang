@@ -1,0 +1,121 @@
+// Called by the file worker only, and only on a user request. This directory
+// is independent from both the workspace catalog and any installed client.
+import "Catalog.wang" as Catalog;
+import Utf8;
+
+const ROOT = "vpn233-profiles";
+const PREFIX = "vpn233-profiles/";
+const MAX_ITEMS = 256;
+const MAX_TREE = 1024;
+const MAX_FRAME = 65536;
+
+fn safe(path: string, creating: bool) -> bool {
+    if (!path.StartsWith(PREFIX) || path.Contains("\\") || !Catalog.ValidPath(path)) { return false; }
+    const parts = path.Split("/");
+    if (creating && parts.Len() != 2) { return false; }
+    for i in 1..parts.Len() {
+        const part = parts[i];
+        if (part.StartsWith(".") || part != part.Trim()) { return false; }
+    }
+    // Reject direction-changing controls that could disguise the filename
+    // in a picker. Catalog.ValidPath already rejects record separators.
+    const data = path.AsBytes();
+    var at = 0;
+    while (at < data.Len()) {
+        const rune = Utf8.read(data,at);
+        const cp = rune.point;
+        if (rune.size <= 0 || cp == 0xfffd || cp == 0xfeff || cp == 0x061c ||
+        cp == 0x200e || cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) ||
+        (cp >= 0x2066 && cp <= 0x2069)) { return false; }
+        at += rune.size;
+    }
+    return true;
+}
+
+fn ok(result: json) -> bool { return Json.AsBool(Json.Get(result,"ok")); }
+
+fn ordinary(result: json, key: string) -> bool {
+    if (!ok(result)) { return false; }
+    const meta = Json.Get(result,"value");
+    const link = Json.Get(meta,"is_symlink");
+    return Json.Type(link) == "bool" && !Json.AsBool(link) && Json.AsBool(Json.Get(meta,key));
+}
+
+// Recheck every path component immediately before a selected file is read.
+// Inventory is a snapshot, never an authorization to read after a rename.
+pub fn Eligible(path: string) -> bool {
+    if (!safe(path,false)) { return false; }
+    const parts = path.Split("/");
+    var parent = ROOT;
+    for i in 1..parts.Len() {
+        if (!ordinary(Sys.FsStat(parent,false),"is_dir")) { return false; }
+        parent += "/"+parts[i];
+    }
+    const stat = Sys.FsStat(path,false);
+    if (!ordinary(stat,"is_file")) { return false; }
+    const size = Json.Get(Json.Get(stat,"value"),"size");
+    return Json.Type(size) == "int" && Json.AsI64(size) > 0 && Json.AsI64(size) <= 262144;
+}
+
+pub fn Inventory() -> string {
+    const root = Sys.FsStat(ROOT,false);
+    if (!ok(root) && Json.AsString(Json.Get(root,"kind")) == "NotFound") { return ""; }
+    if (!ordinary(root,"is_dir")) { return "!unavailable"; }
+    // FsWalk is recoverable. Bound the returned inventory before any
+    // per-entry stat work; no YAML body is opened by this operation.
+    const listing = Sys.FsWalk(ROOT);
+    if (!ok(listing)) { return "!unavailable"; }
+    const items = Json.Get(listing,"value");
+    if (Json.Type(items) != "array") { return "!unavailable"; }
+    const count = Json.Len(items);
+    if (count > MAX_TREE) { return "!limit"; }
+    const names: List<string> = List.New();
+    const seen: Set<string> = Set.New();
+    var bytes = 0;
+    for i in 0..count {
+        const name = Json.Get(items,"["+ToString(i)+"]");
+        if (Json.Type(name) != "string") { return "!unavailable"; }
+        const path = PREFIX + Json.AsString(name);
+        if (!Eligible(path)) { continue; }
+        // The workspace indexes references case-insensitively.
+        if (!seen.Add(path.ToLower())) { return "!unavailable"; }
+        if (names.Len() != 0) { bytes += 1; }
+        bytes += path.AsBytes().Len() as int32;
+        if (bytes > MAX_FRAME || names.Len() >= MAX_ITEMS) { return "!limit"; }
+        names.Push(path);
+    }
+    return names.Join("\n");
+}
+
+pub fn Create(path: string, text: string) -> string {
+    if (!safe(path,true) || text == "" || text.Len() > 4096 || text.Contains("\u{0000}")) { return "!unavailable"; }
+    const data = text.AsBytes();
+    if (data.Len() > 4096 || !Utf8.valid(data)) { return "!unavailable"; }
+    const root = Sys.FsStat(ROOT,false);
+    if (!ok(root) && Json.AsString(Json.Get(root,"kind")) == "NotFound") {
+        const made = Sys.FsMkdir(ROOT);
+        if (!ok(made) && Json.AsString(Json.Get(made,"kind")) != "AlreadyExists") { return "!unavailable"; }
+    }
+    if (!ordinary(Sys.FsStat(ROOT,false),"is_dir")) { return "!unavailable"; }
+    // Never replace an existing file, including one created after validation.
+    const saved = Sys.FsWriteTextNewAtomic(path,text);
+    if (ok(saved)) { return ""; }
+    if (Json.AsString(Json.Get(saved,"kind")) == "AlreadyExists") { return "!exists"; }
+    return "!unavailable";
+}
+
+@Test
+fn LocalYamlPathPolicy() {
+    Assert(safe(PREFIX+"东京 1.YML",true));
+    Assert(safe(PREFIX+"folder/a.yaml",false));
+    Assert(!safe(PREFIX+"folder/a.yaml",true));
+    for path in ["a.yaml","./vpn233-profiles/a.yaml","/vpn233-profiles/a.yaml",
+    "C:/vpn233-profiles/a.yaml","vpn233-profiles2/a.yaml","vpn233-profiles\\a.yaml"] {
+        Assert(!safe(path,false));
+    }
+    for suffix in ["", "folder/", "a.yaml/", "../a.yaml", "a/./b.yaml","x//a.yml","x\\a.yaml",
+    ".a.yaml",".folder/a.yaml","x/.y.yaml"," .hidden/a.yaml"," a.yml","a.yaml ","CON.yml","lpt1/a.yml",
+    "node.yml:extra.yaml","x\ty.yaml","x\ny.yaml","x\ry.yml","x\u{202e}y.yml","a.source","b.json"] {
+        Assert(!safe(PREFIX+suffix,false));
+    }
+}
