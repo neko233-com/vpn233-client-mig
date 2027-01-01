@@ -1,0 +1,327 @@
+import Canvas;
+import "Appearance.wang" as UI;
+import "SessionViews.wang" as Views;
+import "TrafficLedger.wang" as Ledger;
+
+const SORT = 170;
+const CHART = 173;
+const CLEAR = 174;
+const CANCEL = 175;
+const CONFIRM = 176;
+const ROUTES = 177;
+const HOSTS = 179;
+const PAGE = 8;
+
+fn sortButton(i: int32) -> UI.Box { return UI.Bounds(409+i*54,181,54,28); }
+fn chart() -> UI.Box { return UI.Bounds(874,179,88,32); }
+fn clear() -> UI.Box { return UI.Bounds(766,179,88,32); }
+fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(292,236,416,194)); }
+fn previous(x: int32) -> UI.Box { return UI.Bounds(x+210,596,70,30); }
+fn next(x: int32) -> UI.Box { return UI.Bounds(x+288,596,70,30); }
+
+fn center(c: Canvas.Canvas, box: UI.Box, title: string, ink: int32, px: int32, bold: bool) {
+    UI.Text(c,box.x+(box.w-UI.Width(title,px,bold))/2,box.y+(box.h-px)/2,title,ink,px,bold);
+}
+
+fn button(c: Canvas.Canvas, box: UI.Box, label: string, enabled: bool) {
+    if (enabled) { box.Button(c,label,false); return; }
+    c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6);
+    center(c,box,label,UI.Muted,13,false);
+}
+
+fn tile(c: Canvas.Canvas, x: int32, icon: string, ink: int32, title: string, value: string) {
+    UI.Bounds(x,88,181,66).Frame(c,9,UI.Border,UI.Highlight);
+    UI.Icon(c,x+12,98,icon,ink);
+    UI.Text(c,x+34,100,title,UI.Muted,12,false);
+    UI.Text(c,x+13,122,value,UI.Ink,18,true);
+}
+
+fn hostCount(table: Ledger.Table) -> string {
+    const count = table.rows.Len();
+    for i in 0..count {
+        if (table.rows.Get(i).key == "") { return ToString(count-1)+"+"; }
+    }
+    return ToString(count);
+}
+
+fn measure(entry: Ledger.Entry, mode: int32) -> int64 {
+    if (mode == 1) { return entry.down; }
+    if (mode == 2) { return entry.up; }
+    return entry.Total();
+}
+
+fn percent(n: int64, total: int64) -> string {
+    if (total <= 0) { return "—"; }
+    if (n == 0) { return "0%"; }
+    if (n == total) { return "100%"; }
+    const pct = (n as float64)*100.0/(total as float64);
+    if (pct < 1.0) { return "<1%"; }
+    if (pct > 99.0) { return ">99%"; }
+    return ToString((pct+0.5) as int32)+"%";
+}
+
+fn right(c: Canvas.Canvas, x: int32, y: int32, label: string, ink: int32) {
+    UI.Text(c,x-UI.Width(label,11,false),y,label,ink,11,false);
+}
+
+// Reserve enough space for the widest counter on this page, including
+// multi-million TiB devices. Only the key is allowed to elide.
+fn counterWidth(n: int64) -> int32 { return UI.Width("↑ "+Views.Amount(n),11,false)+8; }
+
+// Percent is the share of the selected direction's full total. The bar
+// is relative to the first row across all pages.
+fn rank(c: Canvas.Canvas, x: int32, i: int32, entry: Ledger.Entry, mode: int32, total: int64, largest: int64,
+shareRight: int32, downRight: int32) {
+    const y = 235+i%PAGE*44;
+    const amount = measure(entry,mode);
+    var label = entry.key;
+    if (label == "") { label = "其他"; }
+    var ink = UI.Muted;
+    var fill = UI.Highlight;
+    if (i == 0) { ink = UI.Accent; fill = UI.BlueTint; }
+    else if (i == 1) { ink = UI.Purple; fill = UI.PurpleTint; }
+    else if (i == 2) { ink = UI.Download; }
+    c.Rect(x,y,26,19,fill,4);
+    center(c,UI.Bounds(x,y,26,19),ToString(i+1),ink,11,false);
+    UI.Text(c,x+33,y+3,UI.Clip(label,shareRight-70,12,false),UI.Ink,12,false);
+    right(c,x+shareRight,y+4,percent(amount,total),UI.Muted);
+    right(c,x+downRight,y+4,"↓ "+Views.Amount(entry.down),UI.Download);
+    right(c,x+340,y+4,"↑ "+Views.Amount(entry.up),UI.Upload);
+    c.Rect(x,y+25,340,5,UI.Highlight,2);
+    if (amount > 0 && largest > 0) {
+        const ratio = (amount as float64)/(largest as float64);
+        c.Rect(x,y+25,1+((339.0*ratio) as int32),5,ink,2);
+    }
+}
+
+fn last(count: int32) -> int32 {
+    if (count <= 0) { return 0; }
+    return (count-1)/PAGE;
+}
+
+fn pageAt(initial: int32, delta: int32, count: int32) -> int32 {
+    var current = initial;
+    if (delta > 0) { current += 1; }
+    else if (delta < 0) { current -= 1; }
+    if (current < 0) { return 0; }
+    if (current > last(count)) { return last(count); }
+    return current;
+}
+
+fn column(c: Canvas.Canvas, x: int32, table: Ledger.Table, page: int32, mode: int32, total: int64) {
+    c.Rect(x+16,222,340,1,UI.Border,0);
+    const count = table.rows.Len() as int32;
+    if (count == 0) {
+        c.Rect(x+168,344,36,36,UI.Highlight,11);
+        UI.Icon(c,x+178,354,"chart",UI.Muted);
+        center(c,UI.Bounds(x,396,372,20),"等待流量",UI.Ink,15,true);
+        var hint = "产生流量后，这里会显示访问目标。";
+        if (x == 224) { hint = "产生流量后，这里会显示实际使用的出口。"; }
+        center(c,UI.Bounds(x,426,372,18),hint,UI.Muted,12,false);
+        return;
+    }
+    const rows = table.Sorted(mode);
+    const largest = measure(rows.Get(0),mode);
+    var end = (page+1)*PAGE;
+    if (end > count) { end = count; }
+    var up = 72;
+    var down = 72;
+    for i in page*PAGE..end {
+        const a = counterWidth(rows.Get(i).up);
+        const b = counterWidth(rows.Get(i).down);
+        if (a > up) { up = a; }
+        if (b > down) { down = b; }
+    }
+    for i in page*PAGE..end {
+        rank(c,x+16,i,rows.Get(i),mode,total,largest,340-up-down,340-up);
+    }
+    c.Rect(x+16,583,340,1,UI.Border,0);
+    const order = ["总量","下载","上传"];
+    var caption = "共 "+ToString(count)+" 项    按"+order[mode]+"排序";
+    if (count > PAGE) {
+        caption = "共 "+ToString(count)+" 项    第 "+ToString(page+1)+" / "+ToString(last(count)+1)+" 页";
+        button(c,previous(x),"上一页",page > 0);
+        button(c,next(x),"下一页",page < last(count));
+    }
+    UI.Text(c,x+16,605,caption,UI.Muted,12,false);
+}
+
+pub class Panel {
+    private asking: bool;
+    private mode: int32;
+    private routePage: int32;
+    private hostPage: int32;
+    private routeCount: int32;
+    private hostCount: int32;
+
+    pub fn Modal() -> bool { return self.asking; }
+
+    pub fn Hit(x: int32, y: int32) -> int32 {
+        if (self.asking) {
+            const d = dialog();
+            if (d.cancel.Contains(x,y)) { return CANCEL; }
+            if (d.confirm.Contains(x,y)) { return CONFIRM; }
+            return 0;
+        }
+        if (chart().Contains(x,y)) { return CHART; }
+        if (self.routeCount > 0 && clear().Contains(x,y)) { return CLEAR; }
+        for i in 0..3 { if (sortButton(i).Contains(x,y)) { return SORT+i; } }
+        if (self.routePage > 0 && previous(224).Contains(x,y)) { return ROUTES; }
+        if (self.routePage < last(self.routeCount) && next(224).Contains(x,y)) { return ROUTES+1; }
+        if (self.hostPage > 0 && previous(606).Contains(x,y)) { return HOSTS; }
+        if (self.hostPage < last(self.hostCount) && next(606).Contains(x,y)) { return HOSTS+1; }
+        return 0;
+    }
+
+    pub fn Page(x: int32, delta: int32, book: Ledger.Book) {
+        if (self.asking) { return; }
+        if (x >= 224 && x < 596) { self.routePage = pageAt(self.routePage,delta,book.routes.rows.Len() as int32); }
+        if (x >= 606 && x < 978) { self.hostPage = pageAt(self.hostPage,delta,book.hosts.rows.Len() as int32); }
+    }
+
+    pub fn Choose(id: int32, book: Ledger.Book) -> string {
+        if (self.asking) {
+            if (id == CANCEL) { self.asking = false; }
+            if (id == CONFIRM) {
+                self.asking = false;
+                self.routePage = 0;
+                self.hostPage = 0;
+                self.routeCount = 0;
+                self.hostCount = 0;
+                return "reset";
+            }
+            return "";
+        }
+        if (id == CHART) { return "chart"; }
+        if (id == CLEAR && book.routes.rows.Len() > 0) { self.asking = true; }
+        if (id >= SORT && id < SORT+3 && self.mode != id-SORT) {
+            self.mode = id-SORT;
+            self.routePage = 0;
+            self.hostPage = 0;
+        }
+        if (id == ROUTES) { self.Page(224,-1,book); }
+        if (id == ROUTES+1) { self.Page(224,1,book); }
+        if (id == HOSTS) { self.Page(606,-1,book); }
+        if (id == HOSTS+1) { self.Page(606,1,book); }
+        return "";
+    }
+
+    pub fn Key(vk: int32, book: Ledger.Book) -> string {
+        if (self.asking) {
+            if (vk == 13) { return self.Choose(CONFIRM,book); }
+            if (vk == 27) { self.Choose(CANCEL,book); }
+            return "handled";
+        }
+        if (vk == 37 || vk == 39) {
+            var delta = 1;
+            if (vk == 37) { delta = 2; }
+            self.Choose(SORT+(self.mode+delta)%3,book);
+            return "handled";
+        }
+        if (vk == 33 || vk == 34) {
+            var delta = 1;
+            if (vk == 33) { delta = -1; }
+            self.Page(224,delta,book);
+            self.Page(606,delta,book);
+            return "handled";
+        }
+        return "";
+    }
+
+    pub fn Draw(c: Canvas.Canvas, book: Ledger.Book) {
+        self.hostCount = book.hosts.rows.Len() as int32;
+        self.routeCount = book.routes.rows.Len() as int32;
+        self.hostPage = pageAt(self.hostPage,0,self.hostCount);
+        self.routePage = pageAt(self.routePage,0,self.routeCount);
+        var total = book.up+book.down;
+        tile(c,224,"down",UI.Download,"本次下载",Views.Amount(book.down));
+        tile(c,415,"up",UI.Upload,"本次上传",Views.Amount(book.up));
+        tile(c,606,"chart",UI.Muted,"合计",Views.Amount(total));
+        tile(c,797,"globe",UI.Accent,"目标主机",hostCount(book.hosts));
+
+        UI.Bounds(224,166,372,474).Card(c);
+        UI.Section(c,240,182,"nodes","实际出口",UI.Muted,UI.Highlight);
+        UI.Bounds(407,179,166,32).Frame(c,6,UI.Border,UI.Surface);
+        const names = ["总量","下载","上传"];
+        for i in 0..3 {
+            const b = sortButton(i);
+            if (self.mode == i) { c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6); }
+            center(c,b,names[i],UI.Ink,13,self.mode == i);
+        }
+        UI.Bounds(606,166,372,474).Card(c);
+        UI.Section(c,622,182,"globe","目标主机",UI.Muted,UI.Highlight);
+        button(c,clear(),"清空统计",self.routeCount > 0);
+        chart().Button(c,"实时流量",false);
+        if (self.mode == 1) { total = book.down; }
+        else if (self.mode == 2) { total = book.up; }
+        column(c,224,book.routes,self.routePage,self.mode,total);
+        column(c,606,book.hosts,self.hostPage,self.mode,total);
+        if (self.asking) { dialog().Draw(c,"清空流量统计？不会断开连接。","取消","清空统计"); }
+    }
+}
+
+pub fn New() -> Panel {
+    return new Panel {asking:false,mode:0,routePage:0,hostPage:0,routeCount:0,hostCount:0};
+}
+
+@Test
+fn RankShare() {
+    AssertEq(percent(0,0),"—");
+    AssertEq(percent(0,41),"0%");
+    AssertEq(percent(1,1000),"<1%");
+    AssertEq(percent(999,1000),">99%");
+    AssertEq(percent(100,100),"100%");
+    AssertEq(percent(4611686018427387903,9223372036854775807),"50%");
+    Assert(340-2*counterWidth(9223372036854775807)-70 >= 72);
+    const b = Ledger.New();
+    b.Add("same","DIRECT",4,9);
+    b.Add("same","another",5,10);
+    AssertEq(hostCount(b.hosts),"1");
+    b.Add("","",7,1);
+    AssertEq(hostCount(b.hosts),"1+");
+}
+
+@Test
+fn IndependentPagesAndResetIntent() {
+    const book = Ledger.New();
+    const p = New();
+    const c = UI.New(1000,660);
+    p.Draw(c,book);
+    AssertEq(p.Hit(810,195),0);
+    AssertEq(p.Hit(547,611),0);
+    AssertEq(p.Choose(p.Hit(918,195),book),"chart");
+    for i in 0..17 { book.Add("host"+ToString(i),"via"+ToString(i%9),i,10); }
+    p.Draw(c,book);
+    p.Choose(p.Hit(547,611),book);
+    AssertEq(p.routePage,1);
+    AssertEq(p.hostPage,0);
+    AssertEq(p.Hit(547,611),0);
+    p.Page(600,1,book);
+    AssertEq(p.hostPage,0);
+    AssertEq(p.Key(34,book),"handled");
+    p.Page(680,1,book);
+    AssertEq(p.hostPage,2);
+    AssertEq(p.routePage,1);
+    p.Choose(p.Hit(851,611),book);
+    AssertEq(p.hostPage,1);
+    p.Choose(p.Hit(490,195),book);
+    AssertEq(p.mode,1);
+    AssertEq(p.routePage+p.hostPage,0);
+    p.Key(39,book);
+    AssertEq(p.mode,2);
+    p.Draw(c,book);
+    p.Choose(p.Hit(810,195),book);
+    Assert(p.Modal() && p.Hit(918,195) == 0);
+    AssertEq(p.Key(49,book),"handled");
+    AssertEq(p.Choose(CHART,book),"");
+    p.Page(678,1,book);
+    AssertEq(p.hostPage,0);
+    AssertEq(p.Key(27,book),"handled");
+    Assert(!p.Modal());
+    p.Choose(p.Hit(810,195),book);
+    AssertEq(p.Choose(p.Hit(570,381),book),"reset");
+    Assert(!p.Modal());
+    AssertEq(p.Key(13,book),"");
+    AssertEq(book.down,170);
+    AssertEq(book.hosts.rows.Len(),17);
+}
