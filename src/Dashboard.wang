@@ -109,6 +109,7 @@ fn details(c: Canvas.Canvas,space: Workspace.State) {
         UI.Text(c,650,139,UI.Clip(space.selected,307,16,true),UI.Ink,16,true);
         if (space.kinds.Has(space.selected)) {
             UI.Bounds(650,166,64,21).Badge(c,space.kinds.Get(space.selected).ToUpper());
+            if (space.udp.Has(space.selected)) { UI.UdpBadge(c,722,166); }
         }
         c.Rect(650,193,314,1,UI.Border,0);
         UI.Text(c,650,203,"默认策略组",UI.Muted,12,false);

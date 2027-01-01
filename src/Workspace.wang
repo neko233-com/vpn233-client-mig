@@ -57,7 +57,9 @@ pub class State {
     private newGroups: string;
     names: string;
     kinds: Map<string,string>;
+    udp: Set<string>;
     private newKinds: List<string>;
+    private newUdp: List<string>;
     rules: string;
     listen: int64;
     revision: int64;
@@ -109,6 +111,8 @@ pub class State {
         if (self.content != self.text) {
             const nodes = self.newNames.Split("\n");
             self.kinds = Map.New();
+            self.udp = Set.New();
+            for i in 0..self.newUdp.Len() { self.udp.Add(self.newUdp.Get(i)); }
             for i in 0..self.newKinds.Len() {
                 self.kinds.Set(nodes[i], self.newKinds.Get(i));
             }
@@ -137,6 +141,7 @@ pub class State {
             self.newGroups = "";
             self.newNames = "";
             self.newKinds = List.New();
+            self.newUdp = List.New();
             self.newRules = "";
             self.newPort = 0;
             self.node = "";
@@ -155,9 +160,11 @@ pub class State {
         self.newGroups = cfg.graph.Display();
         self.newNames = cfg.names;
         self.newKinds = List.New();
+        self.newUdp = List.New();
         for i in 0..cfg.nodes.Len() {
             const proxy = cfg.nodes.Get(i);
             self.newKinds.Push(proxy.kind);
+            if (proxy.udp) { self.newUdp.Push(proxy.name); }
         }
         self.newRules = cfg.originalRules;
         self.newPort = cfg.listen;
@@ -301,6 +308,7 @@ pub fn New() -> State {
     return new State {
         book:Catalog.New(), text:"", selected:"", groups:"", selection:"", newGroups:"", names:"", rules:"", listen:0, revision:0, generation:"",
         message:"", failed:false, phase:IDLE, draft:Catalog.New(), path:"", content:"",
-        kinds:Map.New(), newKinds:List.New(), node:"", newNames:"", newRules:"", newPort:0, readOnly:false
+        kinds:Map.New(), newKinds:List.New(), udp:Set.New(), newUdp:List.New(),
+        node:"", newNames:"", newRules:"", newPort:0, readOnly:false
     };
 }

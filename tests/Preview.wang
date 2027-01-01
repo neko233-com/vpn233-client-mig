@@ -13,7 +13,7 @@ fn main() {
         Assert(args.Get(2) == "--fixture");
         const text = r#"proxies:
   - {name: Tokyo A, type: http, server: localhost, port: 8111}
-  - {name: Tokyo B, type: socks5, server: localhost, port: 8112}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8112, udp: true}
   - {name: Sydney, type: http, server: localhost, port: 8113}
   - {name: Seoul, type: http, server: localhost, port: 8114}
   - {name: Taipei, type: http, server: localhost, port: 8115}

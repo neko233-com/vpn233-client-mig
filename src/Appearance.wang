@@ -60,6 +60,11 @@ pub fn Icon(c: Canvas.Canvas, x: int32, y: int32, name: string, ink: int32) {
     Icons.Draw(c,x,y,name,ink);
 }
 
+pub fn UdpBadge(c: Canvas.Canvas, x: int32, y: int32) {
+    c.Rect(x,y,41,20,GreenTint,10);
+    Text(c,x+8,y+4,"UDP",Success,11,false);
+}
+
 pub fn Section(c: Canvas.Canvas, x: int32, y: int32, name: string, title: string, ink: int32, tint: int32) {
     c.Rect(x,y,26,26,tint,6);
     Icon(c,x+5,y+5,name,ink);

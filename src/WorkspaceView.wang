@@ -557,6 +557,7 @@ pub class Panel {
         UI.Text(c,card.x+23,card.y+9,UI.Clip(title,161,13,true),UI.Ink,13,true);
         right(c,card.x+card.w-12,card.y+10,label,color);
         pill(c,card.x+10,card.y+28,kind,false);
+        if (self.state.udp.Has(title)) { UI.UdpBadge(c,card.x+84,card.y+28); }
         if (active) { pill(c,card.x+card.w-55,card.y+28,"当前",true); }
     }
 
