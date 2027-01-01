@@ -7,14 +7,22 @@ fn main() {
     const ui = Desktop.Open(false);
     Assert(ui.Available());
     var ok = true;
-    for page in 0..10 {
-        ui.Select(page);
-        ui.dirty = true;
-        if (ui.Tick(false) == "error") { ok = false; break; }
-        const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (info.Len() != 80 || Binary.read_le(info, 32, 8) != page + 1) { ok = false; break; }
+    const day = ui.Draw();
+    for theme in 0..2 {
+        ui.options.Set(theme == 1,"info");
+        for page in 0..10 {
+            ui.Select(page);
+            if (ui.Tick(false) == "error") { ok = false; break; }
+            const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
+            if (info.Len() != 80 || Binary.read_le(info,32,8) != theme*10+page+1) { ok = false; break; }
+        }
+        if (!ok) { break; }
     }
     if (ok) {
+        ui.Select(0);
+        const night = ui.Draw();
+        AssertEq(Checksum.crc32(day.pixels),Checksum.crc32(night.pixels));
+        Assert(day.colors[0] != night.colors[0] && day.colors[2] != night.colors[2]);
         const text = r#"proxies:
   - {name: Tokyo, type: http, server: localhost, port: 8110}
 proxy-groups:
@@ -46,9 +54,9 @@ rules:
         if (ui.Tick(false) == "error") { ok = false; }
         Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 15) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 25) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: ten pages, group controls, map rotation, sorted rules and original detail committed");
+    Io.Println("Native window: ten pages in light and dark, group controls, map rotation, sorted rules and original detail committed");
 }

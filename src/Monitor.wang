@@ -3,6 +3,22 @@
 const MAX_CLOSED = 300;
 const MAX_LOGS = 800;
 
+// Order shared by the log toolbar, stored preferences and worker commands.
+pub const LevelCount = 5;
+
+pub fn LevelName(index: int32) -> string {
+    const names = ["silent","error","warning","info","debug"];
+    if (index < 0 || index >= LevelCount) { return ""; }
+    return names[index];
+}
+
+pub fn LevelIndex(level: string) -> int32 {
+    for i in 0..LevelCount {
+        if (LevelName(i) == level) { return i; }
+    }
+    return -1;
+}
+
 pub class Record {
     id: int64;
     target: string;
@@ -58,7 +74,7 @@ pub class Tracker {
     private sequence: int64;
 
     pub fn SetLevel(value: string) -> bool {
-        if (value != "silent" && value != "error" && value != "warning" && value != "info" && value != "debug") { return false; }
+        if (LevelIndex(value) < 0) { return false; }
         self.level = value;
         return true;
     }

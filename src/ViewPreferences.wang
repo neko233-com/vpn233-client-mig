@@ -2,13 +2,10 @@
 import FileSystem;
 import JsonWire;
 import Utf8;
+import "Monitor.wang" as Monitor;
 
 const FILE = "vpn233.display.local.json";
 const LIMIT = 256;
-
-fn valid(level: string) -> bool {
-    return level == "silent" || level == "error" || level == "warning" || level == "info" || level == "debug";
-}
 
 fn encode(dark: bool, level: string) -> string {
     const doc = Json.Object();
@@ -57,7 +54,7 @@ pub class Preferences {
     private sending: bool;
 
     pub fn Set(dark: bool, level: string) {
-        if (!valid(level) || (dark == self.dark && level == self.level)) { return; }
+        if (Monitor.LevelIndex(level) < 0 || (dark == self.dark && level == self.level)) { return; }
         self.dark = dark;
         self.level = level;
         self.repaint = true;
@@ -136,7 +133,7 @@ fn decode(raw: bytes) -> Preferences {
     if (Json.Type(doc) != "object" || Json.Len(doc) != 2) { return invalid(); }
     const dark = Json.Get(doc,"dark");
     const level = Json.Get(doc,"level");
-    if (Json.Type(dark) != "bool" || Json.Type(level) != "string" || !valid(Json.AsString(level))) { return invalid(); }
+    if (Json.Type(dark) != "bool" || Json.Type(level) != "string" || Monitor.LevelIndex(Json.AsString(level)) < 0) { return invalid(); }
     const prefs = New();
     prefs.dark = Json.AsBool(dark);
     prefs.level = Json.AsString(level);

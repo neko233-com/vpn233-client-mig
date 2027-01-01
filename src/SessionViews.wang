@@ -11,6 +11,9 @@ const FIRST = 110;
 const END_ROW = 130;
 const RESET = 150;
 const CATEGORY = 151;
+pub const FirstLevel = 160;
+
+fn levelButton(i: int32) -> UI.Box { return UI.Bounds(296+i*48,612,48,26); }
 
 fn tab(index: int32) -> UI.Box { return UI.Bounds(226 + index*106, 90, 106, 28); }
 fn query(logs: bool) -> UI.Box {
@@ -250,6 +253,11 @@ pub class Panel {
         }
         if (query(self.mode == LOGS).Contains(x,y)) { return 102; }
         if (self.mode == LOGS && category().Contains(x,y)) { return CATEGORY; }
+        if (self.mode == LOGS) {
+            for i in 0..Monitor.LevelCount {
+                if (levelButton(i).Contains(x,y)) { return FirstLevel+i; }
+            }
+        }
         if (self.count() > 0 && bulk().Contains(x,y)) { return 103; }
         if (self.offset > 0 && previous().Contains(x,y)) { return 104; }
         if (self.offset + self.pageSize() < self.total && next().Contains(x,y)) { return 105; }
@@ -413,10 +421,12 @@ pub class Panel {
         else { action(c,bulk(),"清空历史",self.count() > 0); }
     }
 
-    fn showEmpty(c: Canvas.Canvas) {
+    fn showEmpty(c: Canvas.Canvas, level: string) {
         if (self.filtered()) {
             empty(c,601,282,"search","没有匹配的记录","换个关键词，或清除筛选条件后再试。");
             clearFilter().Button(c,"清除筛选",true);
+        } else if (self.mode == LOGS && level == "silent") {
+            empty(c,601,308,"log","已暂停记录日志","切换下方日志级别即可恢复，不影响连接和流量统计。");
         } else if (self.mode == LOGS) {
             empty(c,601,308,"log","还没有日志","启动本地代理后，这里会显示运行和连接记录。");
         } else if (self.mode == HISTORY) {
@@ -426,7 +436,26 @@ pub class Panel {
         }
     }
 
-    fn showTable(c: Canvas.Canvas) {
+    fn levels(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
+        UI.Text(c,224,618,"日志级别",UI.Muted,13,false);
+        UI.Bounds(294,610,244,30).Card(c);
+        const names = ["静默","错误","警告","信息","调试"];
+        for i in 0..Monitor.LevelCount {
+            const box = levelButton(i);
+            const selected = Monitor.LevelName(i) == level;
+            if (selected) { c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6); }
+            centered(c,box,names[i],UI.Ink,12,selected);
+        }
+        var status = "仅影响新增日志";
+        var color = UI.Muted;
+        if (level == "debug") { status = "额外记录协议和规则编号"; }
+        if (level == "silent") { status = "保留已有记录"; }
+        if (failed) { status = "偏好未保存，仅本次生效"; color = UI.Danger; }
+        if (pending) { status = "正在切换日志级别…"; color = UI.Muted; }
+        UI.Text(c,550,619,status,color,12,false);
+    }
+
+    fn showTable(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
         const found = self.matches();
         self.total = found.Len() as int32;
         self.toolbar(c);
@@ -436,7 +465,13 @@ pub class Panel {
         self.details.Clear();
         UI.Bounds(224,130,754,472).Card(c);
         if (self.mode != LOGS) { connectionHeader(c,self.mode == HISTORY); }
-        if (self.total == 0) { self.showEmpty(c); return; }
+        else { self.levels(c,level,pending,failed); }
+        if (self.total == 0) {
+            if (self.mode == LOGS && pending) {
+                empty(c,601,308,"log","正在切换日志级别","等待本地代理确认。");
+            } else { self.showEmpty(c,level); }
+            return;
+        }
         const list = self.table();
         for i in 0..size {
             if (self.offset+i >= self.total) { break; }
@@ -462,16 +497,22 @@ pub class Panel {
         }
         const page = 1 + self.offset/size;
         const pages = (self.total+size-1)/size;
-        UI.Text(c,226,619,"共 {self.total} 条    第 {page} / {pages} 页    点击记录查看详情",UI.Muted,12,false);
+        if (self.mode == LOGS) {
+            centered(c,UI.Bounds(706,610,106,30),"{page} / {pages} 页",UI.Muted,12,false);
+        } else {
+            UI.Text(c,226,619,"共 {self.total} 条    第 {page} / {pages} 页    点击记录查看详情",UI.Muted,12,false);
+        }
         action(c,previous(),"上一页",self.offset > 0);
         action(c,next(),"下一页",self.offset + size < self.total);
     }
 
-    pub fn Draw(c: Canvas.Canvas) {
+    pub fn DrawWithLevel(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
         if (self.description != "") { self.showDetail(c); }
-        else { self.showTable(c); }
+        else { self.showTable(c,level,pending,failed); }
         if (self.asking != "") { confirm().Draw(c, self.asking, "取消", "确认"); }
     }
+
+    pub fn Draw(c: Canvas.Canvas) { self.DrawWithLevel(c,"info",false,false); }
 
     pub fn Traffic(c: Canvas.Canvas) {
         const usage = aggregate(self.data);

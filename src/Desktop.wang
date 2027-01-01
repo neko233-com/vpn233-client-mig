@@ -7,6 +7,9 @@ import "Dashboard.wang" as Home;
 import NativeWindow;
 import "WorkspaceView.wang" as Pages;
 import "SessionViews.wang" as Views;
+import "ViewPreferences.wang" as Preferences;
+import "Worker.wang" as Worker;
+import "Monitor.wang" as Monitor;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
@@ -27,6 +30,27 @@ fn action(running: bool) -> string {
 
 pub class Session {
     monitor: Views.Panel;
+    options: Preferences.Preferences;
+    private sentLevel: string;
+    private appliedLevel: string;
+
+    pub fn InitialLevel() -> string {
+        self.sentLevel = self.options.level;
+        self.appliedLevel = self.options.level;
+        return self.sentLevel;
+    }
+
+    pub fn SendLevel(commands: Channel<int64>) {
+        // Keep one command slot for stopping. If the queue is full, retry
+        // the latest selection instead of blocking input or sending history.
+        if (self.sentLevel == self.options.level || commands.Len() >= 15) { return; }
+        const op = Worker.LevelCommand(self.options.level);
+        if (op != 0 && commands.TrySend(op)) { self.sentLevel = self.options.level; }
+    }
+
+    fn pendingLevel() -> bool {
+        return self.running && (self.sentLevel != self.options.level || self.appliedLevel != self.options.level);
+    }
 
     pub fn Attach(interactive: bool) {
         self.handle = NativeWindow.Open(WIDTH, HEIGHT, "VPN233", interactive);
@@ -53,6 +77,14 @@ pub class Session {
     }
 
     pub fn Update(packet: string) {
+        if (packet.StartsWith("level:")) {
+            const level = packet.Substr(6,packet.Len()-6);
+            if (Worker.LevelCommand(level) != 0) {
+                self.appliedLevel = level;
+                if (self.page == 5) { self.dirty = true; }
+            }
+            return;
+        }
         const logs = self.monitor.data.logs.Len();
         const before = self.monitor.data.live.Len();
         const count = self.monitor.series.Count();
@@ -151,6 +183,14 @@ pub class Session {
         }
         if (id >= Home.ModeStart && id < Home.ModeStart+3) {
             self.workspace.RequestMode(Home.Mode(id-Home.ModeStart));
+            return "";
+        }
+        if (self.page == Pages.Settings && (id == Pages.LightMode || id == Pages.DarkMode)) {
+            self.options.Set(id == Pages.DarkMode,self.options.level);
+            return "";
+        }
+        if (self.page == 5 && id >= Views.FirstLevel && id < Views.FirstLevel+Monitor.LevelCount) {
+            self.options.Set(self.options.dark,Monitor.LevelName(id-Views.FirstLevel));
             return "";
         }
         if (id >= 200) { self.workspace.Choose(self.page,id,self.running); return ""; }
@@ -306,15 +346,17 @@ pub class Session {
     }
 
     pub fn Draw() -> Canvas.Canvas {
-        const c = UI.New(WIDTH, HEIGHT);
+        const c = UI.Themed(WIDTH,HEIGHT,self.options.dark);
         self.sidebar(c);
         Home.Header(c,self.page,self.workspace.state,self.running,self.failed,self.hover);
         if (self.page == 0) {
             Home.Draw(c,self.workspace.state,self.monitor,self.running,self.failed,self.seconds,self.hover);
         }
         else if (self.page == 4) { self.monitor.Traffic(c); }
-        else if (self.page == 3 || self.page == 5) { self.monitor.Draw(c); }
-        else { self.workspace.Draw(c, self.page); }
+        else if (self.page == 3 || self.page == 5) {
+            self.monitor.DrawWithLevel(c,self.options.level,self.pendingLevel(),self.options.failed);
+        }
+        else { self.workspace.Draw(c,self.page,self.options.dark,self.options.failed); }
         if (self.closing) {
             if (self.workspace.state.Busy()) { exitDialog().Draw(c, "正在应用更改，请稍候", "取消", "等待"); }
             else { exitDialog().Draw(c, "确定退出 VPN233？", "取消", "退出"); }
@@ -323,6 +365,7 @@ pub class Session {
     }
 
     pub fn Tick(running: bool) -> string {
+        if (self.options.Pump()) { self.dirty = true; }
         if (self.workspace.Sync(self.page)) { self.cancelInput(); self.dirty = true; }
         const testing = self.workspace.samples.busy;
         if (self.workspace.Measurements(self.page)) {
@@ -359,6 +402,7 @@ pub class Session {
 
 pub fn Model() -> Session {
     return new Session {
+        options:Preferences.New(), sentLevel:"", appliedLevel:"",
         monitor:Views.New(), workspace:Pages.New(), handle:0, cursor:0, page:0,
         dirty:true, closing:false, pointer:Controls.NewPointer(), active:0, sent:0,
         running:false, failed:false, refresh:0, hover:0, started:0, seconds:0
@@ -369,6 +413,52 @@ pub fn Open(interactive: bool) -> Session {
     const session = Model();
     session.Attach(interactive);
     return session;
+}
+
+@Test
+fn AppearanceAndLogControls() {
+    const ui = Model();
+    const state = ui.workspace.state;
+    const content = state.book.Encode();
+    ui.Select(Pages.Settings);
+    Assert(!ui.options.dark);
+    ui.choose(ui.hit(920,216));
+    Assert(ui.options.dark);
+    AssertEq(ui.page,Pages.Settings);
+    AssertEq(ui.hit(960,216),0);
+    ui.Select(5);
+    AssertEq(ui.InitialLevel(),"info");
+    ui.Begin();
+    ui.running = true;
+    ui.monitor.data.Log("test record");
+    const queue: Channel<int64> = Channel.Create(16);
+    for i in 0..15 { queue.Send(429); }
+    ui.choose(ui.hit(313,623));
+    AssertEq(ui.options.level,"silent");
+    Assert(ui.pendingLevel());
+    ui.SendLevel(queue);
+    AssertEq(queue.Len(),15);
+    ui.choose(ui.hit(515,623));
+    AssertEq(ui.options.level,"debug");
+    for i in 0..15 { AssertEq(queue.Receive(),429); }
+    ui.SendLevel(queue);
+    AssertEq(queue.ReceiveOr(0),Worker.LevelCommand("debug"));
+    ui.SendLevel(queue);
+    AssertEq(queue.Len(),0);
+    ui.Update("level:invalid");
+    Assert(ui.pendingLevel());
+    ui.Update("level:debug");
+    Assert(!ui.pendingLevel());
+    AssertEq(ui.monitor.data.logs.Len(),1);
+    AssertEq(ui.monitor.series.Count(),0);
+    ui.Select(3);
+    AssertEq(ui.hit(313,623),0);
+    ui.Select(Pages.Settings);
+    ui.choose(ui.hit(854,216));
+    Assert(!ui.options.dark);
+    AssertEq(ui.options.level,"debug");
+    AssertEq(state.book.Encode(),content);
+    Assert(!state.Busy());
 }
 
 @Test

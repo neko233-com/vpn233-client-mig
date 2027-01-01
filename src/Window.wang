@@ -4,24 +4,27 @@ import "Desktop.wang" as Desktop;
 import "Input.wang" as Input;
 import "Workspace.wang" as Workspace;
 import "Worker.wang" as Worker;
+import "ViewPreferences.wang" as Preferences;
 
 fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<string>) -> string {
     const commands: Channel<int64> = Channel.Create(16);
     const changes: Channel<string> = Channel.Create(1);
     const updates = Worker.Updates();
     const state = ui.workspace.state;
-    const worker = Worker.LaunchLive(state.Initial(), commands, updates, changes);
+    const worker = Worker.LaunchWithLevel(state.Initial(),commands,updates,changes,ui.InitialLevel());
     var command = "";
     var started = false;
     while (command == "") {
         while (updates.Len() > 0) {
             const packet = updates.Receive();
             if (packet.StartsWith("error:")) {
-                ui.monitor.data.Log(packet);
+                if (ui.options.level != "silent") { ui.monitor.data.Log(packet); }
                 command = "failed";
                 break;
             }
-            if (packet == "applied" || packet.StartsWith("refused:")) {
+            if (packet.StartsWith("level:")) {
+                ui.Update(packet);
+            } else if (packet == "applied" || packet.StartsWith("refused:")) {
                 ui.Acknowledge(packet);
             } else {
                 if (!started) { ui.Begin(); started = true; }
@@ -35,6 +38,7 @@ fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<strin
         if (ui.monitor.request != 0 && commands.Len() < 15) {
             commands.Send(ui.monitor.TakeRequest());
         }
+        ui.SendLevel(commands);
         Time.SleepMs(16);
     }
     if (!worker.IsDone()) { commands.Send(Worker.Stop); }
@@ -55,6 +59,7 @@ fn main() {
         return;
     }
     const ui = Desktop.Model();
+    ui.options = Preferences.Load();
     const state = ui.workspace.state;
     state.Restore();
     if (args.Len() > 0) {
@@ -76,6 +81,7 @@ fn main() {
     const idle: Channel<string> = Channel.Create(1);
     const timing = Latency.Launch(ui.workspace.samples.requests, ui.workspace.samples.results);
     const files = Workspace.Launch(requests, results, state.generation);
+    const display = ui.options.Launch();
     while (true) {
         ui.Advance(requests, results, idle, false);
         var command = ui.Tick(false);
@@ -85,6 +91,9 @@ fn main() {
         Time.SleepMs(16);
     }
     ui.Close();
+    if (!ui.options.Finish(display)) {
+        OperatingSystem.stdio_write("stderr","VPN233: display preferences unavailable; changes were not saved.\n");
+    }
     requests.Send("");
     ui.workspace.samples.requests.Send("stop");
     if (!timing.Join()) { Input.Fail("measurement worker stopped"); }

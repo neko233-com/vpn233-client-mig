@@ -19,6 +19,8 @@ cmds = [
     "wang check src/Fetch.wang",
     "wang check src/Window.wang",
     "wang check tests/WorkspaceSmoke.wang",
+    "wang check tests/DisplaySmoke.wang",
+    "wang check tests/DisplayAppSmoke.wang",
     "wang check tests/SwitchSmoke.wang",
     "wang check tests/ForwardSmoke.wang",
     "wang check tests/LatencySmoke.wang",

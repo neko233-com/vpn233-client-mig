@@ -7,10 +7,18 @@ import Checksum;
 
 fn main() {
     const args = OperatingSystem.args();
-    Assert(args.Len() <= 3);
+    Assert(args.Len() <= 4);
     const ui = Desktop.Model();
-    if (args.Len() == 3) {
-        Assert(args.Get(2) == "--fixture");
+    var populated = false;
+    var dark = false;
+    for i in 2..args.Len() {
+        const flag = args.Get(i);
+        if (flag == "--dark" && !dark) { dark = true; }
+        else if (flag == "--fixture" && !populated) { populated = true; }
+        else { Assert(false); }
+    }
+    ui.options.Set(dark,"info");
+    if (populated) {
         const text = r#"proxies:
   - {name: Tokyo A, type: http, server: localhost, port: 8111}
   - {name: Tokyo B, type: socks5, server: localhost, port: 8112, udp: true}
@@ -31,6 +39,8 @@ rules:
 "#;
         ui.workspace.state.Open("fixture.yaml",text,"","");
         Assert(ui.workspace.state.Ready());
+        ui.monitor.data.Log("Listening on 127.0.0.1:7770");
+        ui.monitor.data.Log("Reject ads.blocked.test:443 : DOMAIN-WILDCARD,*.blocked.test,REJECT");
     }
     if (args.Len() >= 2) {
         const page = args.Get(1).ToInt();

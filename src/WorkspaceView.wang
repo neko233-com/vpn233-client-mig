@@ -14,6 +14,8 @@ pub const DNS = 7;
 pub const Settings = 8;
 pub const World = 9;
 pub const PageCount = 10;
+pub const LightMode = 254;
+pub const DarkMode = 255;
 
 pub fn PageName(page: int32) -> string {
     const labels = ["首页","节点","规则","连接","流量","日志","订阅","DNS","设置","地图"];
@@ -62,6 +64,7 @@ fn port() -> UI.Box { return UI.Bounds(381,149,90,34); }
 fn standard() -> UI.Box { return UI.Bounds(479,149,100,34); }
 fn routing(i: int32) -> UI.Box { return UI.Bounds(697 + i*88,315,88,34); }
 fn startup() -> UI.Box { return UI.Bounds(821,149,141,34); }
+fn appearance(index: int32) -> UI.Box { return UI.Bounds(823+index*68,204,68,29); }
 fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(349,225,504,194)); }
 
 fn actionBox(center: int32) -> UI.Box { return UI.Bounds(center-56,369,112,34); }
@@ -393,6 +396,8 @@ pub class Panel {
                 if (port().Contains(x,y)) { return 205; }
                 if (standard().Contains(x,y)) { return 251; }
                 if (startup().Contains(x,y)) { return 252; }
+                if (appearance(0).Contains(x,y)) { return LightMode; }
+                if (appearance(1).Contains(x,y)) { return DarkMode; }
                 for i in 0..3 { if (routing(i).Contains(x,y)) { return 260+i; } }
             }
         }
@@ -794,7 +799,7 @@ pub class Panel {
         save().Button(c,"保存并应用",true);
     }
 
-    fn settings(c: Canvas.Canvas) {
+    fn settings(c: Canvas.Canvas, dark: bool, failed: bool) {
         UI.Bounds(224,88,371,172).Card(c);
         UI.Section(c,240,103,"server","网络",UI.Muted,UI.Highlight);
         c.Rect(240,139,339,1,UI.Border,0);
@@ -813,8 +818,16 @@ pub class Panel {
         UI.Text(c,623,159,"启动页",UI.Ink,14,false);
         startup().Button(c,PageName(self.initial)+"   >",false);
         c.Rect(623,193,339,1,UI.Border,0);
-        UI.Text(c,623,216,"语言",UI.Muted,13,false);
-        right(c,962,217,"简体中文",UI.Ink);
+        UI.Text(c,623,211,"外观",UI.Ink,14,false);
+        if (failed) { UI.Text(c,664,212,"仅本次生效",UI.Danger,12,false); }
+        UI.Bounds(821,202,141,33).Card(c);
+        const modes = ["浅色","深色"];
+        for i in 0..2 {
+            const box = appearance(i);
+            const selected = (i == 1) == dark;
+            if (selected) { c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6); }
+            centerText(c,box.x+box.w/2,box.y+8,modes[i],UI.Ink,13,selected);
+        }
 
         UI.Bounds(224,274,754,139).Card(c);
         UI.Section(c,240,289,"globe","代理模式",UI.Accent,UI.BlueTint);
@@ -839,15 +852,15 @@ pub class Panel {
         c.Rect(601,479,1,24,UI.Border,0);
         UI.Text(c,636,484,"TUN 模式",UI.Ink,14,false);
         right(c,962,485,"暂不支持",UI.Muted);
-        UI.Text(c,224,553,"代理设置只影响新连接，启动页在下次打开时生效。",UI.Muted,13,false);
+        UI.Text(c,224,553,"外观即时切换。代理设置只影响新连接，启动页在下次打开时生效。",UI.Muted,13,false);
         save().Button(c,"保存并应用",true);
     }
 
-    pub fn Draw(c: Canvas.Canvas, page: int32) {
+    pub fn Draw(c: Canvas.Canvas, page: int32, dark: bool, failed: bool) {
         if (page == World) { self.drawMap(c); }
         else if (page == Profiles) { self.files(c); }
         else if (page == DNS) { self.dns(c); }
-        else if (page == Settings) { self.settings(c); }
+        else if (page == Settings) { self.settings(c,dark,failed); }
         else if (page == Rules) { self.rules(c); }
         else { self.drawNodes(c); }
         var hint = Notice(self.state.message);
