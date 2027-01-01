@@ -1,4 +1,4 @@
-// Two independent desktop workers and an independent SOCKS5 client and origin.
+// Independent desktop workers, SOCKS5 clients and UDP origins.
 // Every address is loopback. No files, public DNS, or installed proxy involved.
 import Binary;
 import "../src/Worker.wang" as Worker;
@@ -143,7 +143,7 @@ fn selectMember(changes: Channel<string>, updates: Channel<string>, view: Monito
     Panic("UDP policy change was not acknowledged");
 }
 
-fn main() {
+fn directAndChained() {
     const origin = bind();
     const client = bind();
     const stranger = bind();
@@ -260,4 +260,97 @@ fn main() {
     Net.Close(client);
     Net.Close(origin);
     Io.Println("UDP: worker isolation, binary payloads, peer and policy checks, counters and shutdown passed");
+}
+
+fn roundRobin() {
+    const first = bind();
+    const second = bind();
+    const blocked = bind();
+    const clientA = bind();
+    const clientB = bind();
+    const stranger = bind();
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const aGuard = Net.TcpListen("127.0.0.1:0");
+    const bGuard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const mixed = port(guard);
+    const aPort = port(aGuard);
+    const bPort = port(bGuard);
+    const aCommands: Channel<int64> = Channel.Create(2);
+    const bCommands: Channel<int64> = Channel.Create(2);
+    const aUpdates = Worker.Updates();
+    const bUpdates = Worker.Updates();
+    const aView = Monitor.New();
+    const bView = Monitor.New();
+    const routes = "\nrules:\n  - DOMAIN,localhost,DIRECT\n  - MATCH,REJECT\n";
+    Net.Close(aGuard);
+    const alpha = Worker.Launch("mixed-port: {aPort}"+routes,"","",aCommands,aUpdates);
+    observe(aUpdates,aView,0,0);
+    Net.Close(bGuard);
+    const beta = Worker.Launch("mixed-port: {bPort}"+routes,"","",bCommands,bUpdates);
+    observe(bUpdates,bView,0,0);
+
+    // Disabled points at a working SOCKS5 server. The last rule would also
+    // reach the local target if an empty UDP pool fell through to DIRECT.
+    const denyPort = port(blocked);
+    const viaPort = port(first);
+    const text = "mixed-port: {mixed}\nproxies:\n" +
+    "  - \{name: disabled, type: socks5, server: 127.0.0.1, port: {bPort}, udp: false\}\n" +
+    "  - \{name: alpha, type: socks5, server: 127.0.0.1, port: {aPort}, udp: true\}\n" +
+    "  - \{name: beta, type: socks5, server: 127.0.0.1, port: {bPort}, udp: true\}\n" +
+    "proxy-groups:\n  - \{name: Via, type: select, proxies: [Pool, REJECT]\}\n" +
+    "  - \{name: Pool, type: load-balance, strategy: round-robin, proxies: [disabled, alpha, beta]\}\n" +
+    "  - \{name: NoUdp, type: load-balance, strategy: round-robin, proxies: [disabled]\}\n" +
+    "rules:\n  - DST-PORT,{denyPort},NoUdp\n  - DST-PORT,{viaPort},Via\n" +
+    "  - DOMAIN,localhost,Pool\n  - MATCH,DIRECT\n";
+    const commands: Channel<int64> = Channel.Create(2);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const front = Worker.Launch(text,"","",commands,updates);
+    observe(updates,view,0,0);
+    const relayA = Bytes.New(8);
+    const relayB = Bytes.New(8);
+    const controlA = associate(address,port(clientA),relayA);
+    transmit(clientA,relayA,packet(denyPort,true,"1234"));
+    Assert(!ready(blocked,250));
+
+    // Different destinations, one pool via two rules: a single assignment.
+    exchange(clientA,relayA,first,stranger,true);
+    exchange(clientA,relayA,second,stranger,true);
+    observe(aUpdates,aView,1,2);
+    observe(bUpdates,bView,0,0);
+    const controlB = associate(address,port(clientB),relayB);
+    exchange(clientB,relayB,second,stranger,true);
+    observe(bUpdates,bView,1,1);
+    exchange(clientA,relayA,first,stranger,true);
+    observe(aUpdates,aView,1,3);
+    observe(updates,view,2,4);
+    AssertEq(view.live.Get(0).up,18);
+    AssertEq(view.live.Get(1).up,6);
+    Assert(!ready(blocked,100));
+
+    Net.Close(controlA);
+    Net.Close(controlB);
+    observe(updates,view,0,4);
+    observe(aUpdates,aView,0,3);
+    observe(bUpdates,bView,0,1);
+    commands.Send(Worker.Stop);
+    aCommands.Send(Worker.Stop);
+    bCommands.Send(Worker.Stop);
+    Assert(front.Join());
+    Assert(alpha.Join());
+    Assert(beta.Join());
+    Net.Close(clientA);
+    Net.Close(clientB);
+    Net.Close(stranger);
+    Net.Close(first);
+    Net.Close(second);
+    Net.Close(blocked);
+    Io.Println("UDP pools: eligible rotation, association pinning, alias sharing and no direct fallback passed");
+}
+
+fn main() {
+    directAndChained();
+    roundRobin();
 }
