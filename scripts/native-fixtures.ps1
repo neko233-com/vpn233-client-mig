@@ -34,10 +34,11 @@ function Invoke-NativeFixtures([scriptblock]$test) {
     }
 
     function Wait-Success([Diagnostics.Process]$process, [int]$seconds) {
-        if (!$process.WaitForExit($seconds * 1000)) { throw "PID $($process.Id) timed out" }
+        $fixture = Split-Path -Leaf (Split-Path -Parent $process.StartInfo.FileName)
+        if (!$process.WaitForExit($seconds * 1000)) { throw "$fixture PID $($process.Id) timed out" }
         $output = $process.StandardOutput.ReadToEnd()
         if ($process.ExitCode -ne 0) {
-            throw "PID $($process.Id) failed: $output $($process.StandardError.ReadToEnd())"
+            throw "$fixture PID $($process.Id) failed: $output $($process.StandardError.ReadToEnd())"
         }
         if ($output) { Write-Host $output.TrimEnd() }
     }
