@@ -1,0 +1,137 @@
+import OperatingSystem;
+import FileSystem;
+import "../src/Workspace.wang" as Workspace;
+import "../src/Worker.wang" as Worker;
+import "../src/Catalog.wang" as Catalog;
+
+// The caller supplies an isolated and initially empty native working directory.
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    Assert(!FileSystem.exists("vpn233.local.json"));
+    const state = Workspace.New();
+    state.Restore();
+    Assert(!state.Ready() && !state.failed && state.book.active == -1);
+    const reserve = Net.TcpListen("127.0.0.1:0");
+    const addr = Net.LocalAddr(reserve);
+    const port = addr.Split(":")[1];
+    const text = "mixed-port: {port}\nproxies:\n  - name: amber\n    type: http\n    server: localhost\n    port: 8111\n  - name: indigo\n    type: socks5\n    server: localhost\n    port: 8112\nrules:\n  - MATCH,REJECT\n";
+    const file = "work.yaml";
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic(file, text), "ok")));
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic("other.yml", "mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n"), "ok")));
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic("bad.yaml", "not a valid profile"), "ok")));
+
+    const req: Channel<string> = Channel.Create(2);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    const files = Workspace.Launch(req, res, state.generation);
+    state.Import(file);
+    while (state.Busy()) { state.Tick(req, res, changes, false); Time.SleepMs(1); }
+    Assert(!state.failed && state.Ready());
+    AssertEq(state.selected, "amber");
+    AssertEq(Catalog.Load().paths.Get(0), file);
+    Net.Close(reserve);
+    const commands: Channel<int64> = Channel.Create(8);
+    const updates = Worker.Updates();
+    const service = Worker.LaunchLive(state.Initial(),commands,updates,changes);
+    Assert(!updates.Receive().StartsWith("error:"));
+    state.Choose("indigo",true);
+    state.Tick(req,res,changes,true);
+    AssertEq(state.selected,"amber");
+    AssertEq(Catalog.Load().nodes.Get(0),"amber");
+    while (state.Busy()) {
+        while (updates.Len() > 0) { state.Acknowledge(updates.Receive()); }
+        state.Tick(req,res,changes,true);
+        Time.SleepMs(2);
+    }
+    Assert(!state.failed);
+    AssertEq(state.selected,"indigo");
+    const occupied = Net.TcpListen("127.0.0.1:0");
+    const busyPort = ParseI64(Net.LocalAddr(occupied).Split(":")[1]);
+    state.Settings("127.0.0.1",busyPort,"direct",7,true);
+    while (state.Busy()) {
+        while (updates.Len() > 0) { state.Acknowledge(updates.Receive()); }
+        state.Tick(req,res,changes,true);
+        Time.SleepMs(2);
+    }
+    Assert(state.failed);
+    AssertEq(state.book.mode,"rule");
+    AssertEq(state.book.resolver,"");
+    AssertEq(Catalog.Load().port,0);
+    Net.Close(occupied);
+    state.Import("bad.yaml");
+    while (state.Busy()) { state.Tick(req,res,changes,true); Time.SleepMs(1); }
+    Assert(state.failed);
+    AssertEq(state.text,text);
+    state.Forget(0,true);
+    Assert(state.failed && state.Ready());
+    state.Import("other.yml");
+    while (state.Busy()) {
+        while (updates.Len() > 0) { state.Acknowledge(updates.Receive()); }
+        state.Tick(req,res,changes,true);
+        Time.SleepMs(2);
+    }
+    Assert(!state.failed);
+    AssertEq(state.ActivePath(),"other.yml");
+    AssertEq(state.rules,"MATCH,DIRECT");
+    commands.Send(Worker.Stop);
+    Assert(service.Join());
+    state.Import(file);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    AssertEq(state.selected, "indigo");
+    const grouped = text.Replace("rules:\n  - MATCH,REJECT","proxy-groups:\n  - \{name: Europe, type: select, proxies: [indigo, amber]\}\nrules:\n  - MATCH,Europe");
+    FileSystem.write_text_atomic(file, grouped);
+    state.Import(file);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.failed);
+    state.ChooseIn("Europe","amber",false);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.failed);
+    AssertEq(Catalog.Load().nodes.Get(0),"indigo\tEurope\tamber");
+    const servers = "127.0.0.1:21212,127.0.0.1:23232,127.0.0.1:24242";
+    state.Settings(servers, 0, "global", 8, false);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.failed);
+    const restored = Workspace.New();
+    restored.Restore();
+    Assert(restored.Ready());
+    AssertEq(restored.selected,"indigo");
+    AssertEq(restored.groups,"Europe\tamber\tindigo\tamber");
+    AssertEq(restored.rules,"MATCH,Europe");
+    AssertEq(restored.book.mode,"global");
+    AssertEq(restored.book.page,8);
+    AssertEq(restored.book.resolver,servers);
+    restored.Settings("127.0.0.1,127.0.0.1:53",0,"rule",0,false);
+    Assert(restored.failed && !restored.Busy());
+    AssertEq(restored.book.resolver,servers);
+    AssertEq(Catalog.Load().resolver,servers);
+    Assert(!FileSystem.read_text("vpn233.local.json").Contains("REJECT"));
+    state.Forget(0,false);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.Ready());
+    AssertEq(FileSystem.read_text(file),grouped);
+    AssertEq(Catalog.Load().active,-1);
+
+    // Valid local references in an earlier format are not startup input.
+    const source = Catalog.New();
+    Assert(source.Select(file,"indigo"));
+    source.page = 8;
+    source.mode = "global";
+    const old = source.Encode().Replace("\"version\":2","\"version\":1");
+    Assert(old.Contains("\"version\":1"));
+    FileSystem.write_text_atomic("vpn233.local.json",old);
+    const session = Workspace.New();
+    session.Restore();
+    Assert(session.failed && !session.Ready() && session.book.paths.Len() == 0);
+    AssertEq(session.book.page,0);
+    AssertEq(session.book.mode,"rule");
+    session.Import("other.yml");
+    while (session.Busy()) { session.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(session.Ready() && session.failed && session.message.StartsWith("Session only"));
+    AssertEq(session.ActivePath(),"other.yml");
+    AssertEq(FileSystem.read_text("vpn233.local.json"),old);
+    AssertEq(FileSystem.read_text(file),grouped);
+    req.Send("");
+    Assert(files.Join());
+    Io.Println("Workspace import, live commit, rollback, settings, restart, forget and no migration passed");
+}

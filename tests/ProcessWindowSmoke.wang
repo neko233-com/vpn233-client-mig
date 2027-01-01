@@ -1,0 +1,122 @@
+// Real native window and worker cycles in a disposable directory. No
+// legacy state, user profile, system proxy or remote endpoint is involved.
+import "../src/Desktop.wang" as Desktop;
+import "../src/DesktopRun.wang" as Run;
+import "../src/WorkspaceView.wang" as Pages;
+import OperatingSystem;
+import FileSystem;
+
+fn ready(ui: Desktop.Session, cycle: Run.Cycle, req: Channel<string>, res: Channel<string>) {
+    const until = Time.NowUs()+3000000;
+    AssertEq(ui.ProcessInfo().status,"starting");
+    while (!ui.running && Time.NowUs() < until) {
+        AssertEq(cycle.Step(ui,req,res),"");
+        Time.SleepMs(2);
+    }
+    Assert(ui.running && !ui.failed);
+    AssertEq(ui.ProcessInfo().status,"running");
+    AssertEq(ui.ProcessInfo().appStart.Len(),19);
+    AssertEq(ui.ProcessInfo().proxyStart.Len(),19);
+    AssertEq(ui.ProcessInfo().level,"debug");
+    AssertEq(ui.page,Pages.Processes);
+}
+
+fn reject(address: string) {
+    const client = Net.TryTcpOpen(address,1000);
+    Assert(client > 0);
+    Net.SetTimeout(client,1500);
+    Net.TcpSend(client,"CONNECT sample.test:443 HTTP/1.1\r\n\r\n");
+    var head = "";
+    while (head.Len() < 12) {
+        const bytes = Net.TcpRecv(client,64);
+        Assert(bytes != "");
+        head += bytes;
+    }
+    Assert(head.StartsWith("HTTP/1.1 403"));
+    Net.Close(client);
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    Assert(!FileSystem.exists("vpn233.local.json") && !FileSystem.exists("memory.yaml"));
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const port = address.Split(":")[1];
+    const req: Channel<string> = Channel.Create(2);
+    const res: Channel<string> = Channel.Create(1);
+    const ui = Desktop.Open(false);
+    Assert(ui.Available());
+    ui.options.Set(true,"debug");
+    const state = ui.workspace.state;
+    state.Open("memory.yaml","mixed-port: {port}\nrules:\n  - MATCH,REJECT\n","","");
+    Assert(state.Ready());
+    const initial = state.Initial();
+    ui.Select(Pages.Processes);
+    AssertEq(ui.Tick(false),"");
+    const host = ui.ProcessInfo().platform;
+    Assert(host == "Windows x64" || host == "macOS arm64");
+
+    // Cannot count a launched task as a listening process.
+    AssertEq(ui.Click(678,340),"start");
+    const failed = Run.New();
+    const busy = failed.Launch(ui);
+    var command = "";
+    const until = Time.NowUs()+3000000;
+    while (command == "" && !busy.IsDone() && Time.NowUs() < until) {
+        command = failed.Step(ui,req,res);
+        Time.SleepMs(1);
+    }
+    if (busy.IsDone()) { command = "failed"; }
+    AssertEq(command,"failed");
+    AssertEq(failed.Finish(ui,busy,command),"failed");
+    AssertEq(ui.ProcessInfo().status,"failed");
+    AssertEq(ui.ProcessInfo().port,0);
+    AssertEq(ui.page,Pages.Processes);
+    AssertEq(ui.Tick(false),"");
+    Net.Close(guard);
+
+    AssertEq(ui.Click(678,340),"start");
+    const first = Run.New();
+    const worker = first.Launch(ui);
+    ready(ui,first,req,res);
+    AssertEq(ui.ProcessInfo().port,ParseI64(port));
+    AssertEq(ui.Click(775,340),"");
+    AssertEq(first.Step(ui,req,res),"");
+    AssertEq(ui.Click(400,380),"");
+    reject(address);
+    AssertEq(ui.Click(775,340),"");
+    AssertEq(first.Step(ui,req,res),"");
+    const restart = ui.Click(570,381);
+    AssertEq(restart,"restart");
+    AssertEq(first.Finish(ui,worker,restart),"start");
+    Assert(!ui.running && ui.Available());
+    AssertEq(state.Initial(),initial);
+    AssertEq(ui.ProcessInfo().port,0);
+
+    const second = Run.New();
+    const replacement = second.Launch(ui);
+    ready(ui,second,req,res);
+    AssertEq(ui.ProcessInfo().port,ParseI64(port));
+    reject(address);
+    AssertEq(ui.Click(671,340),"");
+    AssertEq(second.Step(ui,req,res),"");
+    const stop = ui.Click(570,381);
+    AssertEq(stop,"stop");
+    AssertEq(second.Finish(ui,replacement,stop),"stop");
+    AssertEq(ui.Tick(false),"");
+    AssertEq(ui.ProcessInfo().status,"offline");
+    AssertEq(ui.ProcessInfo().proxyStart,"");
+    AssertEq(ui.ProcessInfo().connections,0);
+    Assert(ui.Available() && state.Ready() && ui.page == Pages.Processes);
+    const released = Net.TcpListen(address);
+    Assert(released > 0);
+    Net.Close(released);
+    AssertEq(ui.Click(923,102),"");
+    AssertEq(ui.Tick(false),"");
+    AssertEq(ui.Click(570,381),"close");
+    ui.Close();
+    AssertEq(req.Len(),0);
+    Assert(!FileSystem.exists("vpn233.local.json") && !FileSystem.exists("memory.yaml"));
+    Io.Println("Process window: "+host+", failed bind, retry, cancel, confirmed restart, stop and exit passed");
+}

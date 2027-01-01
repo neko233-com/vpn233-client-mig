@@ -1,0 +1,183 @@
+// Presentation choices only: no profile references, addresses or log content.
+import FileSystem;
+import JsonWire;
+import Utf8;
+import "Monitor.wang" as Monitor;
+
+const FILE = "vpn233.display.local.json";
+const LIMIT = 256;
+
+fn encode(dark: bool, level: string) -> string {
+    const doc = Json.Object();
+    Json.Put(doc,"dark",Json.FromBool(dark));
+    Json.Put(doc,"level",Json.FromString(level));
+    return Json.Stringify(doc);
+}
+
+// This single file owner compares the original bytes just before replacing.
+// A missing file at startup permits only create-new; never adopt a later file.
+fn save(previous: string, text: string) -> bool {
+    if (previous == "") { return Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic(FILE,text),"ok")); }
+    const read = FileSystem.read_byte_buf_limited(FILE,LIMIT);
+    if (!read.ok || !Utf8.valid(read.data) || read.data.AsString() != previous) { return false; }
+    return Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(FILE,text),"ok"));
+}
+
+fn writer(requests: Channel<string>, results: Channel<int64>, original: string) {
+    var previous = original;
+    var writable = true;
+    while (true) {
+        const text = requests.Receive();
+        if (text == "") { return; }
+        if (writable && save(previous,text)) {
+            previous = text;
+            results.Send(1);
+        } else {
+            // A second request queued by Finish must not undo a conflict.
+            writable = false;
+            results.Send(-1);
+        }
+    }
+}
+
+pub class Preferences {
+    dark: bool;
+    level: string;
+    failed: bool;
+    private baseline: string;
+    private requests: Channel<string>;
+    private results: Channel<int64>;
+    private launched: bool;
+    private finished: bool;
+    private repaint: bool;
+    private pending: bool;
+    private sending: bool;
+
+    pub fn Set(dark: bool, level: string) {
+        if (Monitor.LevelIndex(level) < 0 || (dark == self.dark && level == self.level)) { return; }
+        self.dark = dark;
+        self.level = level;
+        self.repaint = true;
+        self.pending = !self.failed;
+    }
+
+    pub fn Launch() -> Task {
+        Assert(!self.launched);
+        self.launched = true;
+        return Task.Launch(writer,self.requests,self.results,self.baseline);
+    }
+
+    // At most one write in flight. Extra clicks replace the desired value
+    // instead of blocking the frame loop or queueing stale intermediate writes.
+    pub fn Pump() -> bool {
+        var dirty = self.repaint;
+        self.repaint = false;
+        if (!self.launched || self.finished || self.failed) { return dirty; }
+        if (self.sending) {
+            const answer = self.results.ReceiveOr(0);
+            if (answer == 0) { return dirty; }
+            self.sending = false;
+            if (answer < 0) {
+                self.failed = true;
+                self.pending = false;
+                return true;
+            }
+        }
+        if (self.pending && self.requests.TrySend(encode(self.dark,self.level))) {
+            self.pending = false;
+            self.sending = true;
+        }
+        return dirty;
+    }
+
+    // Channels reserve room for the existing write, the last coalesced
+    // choice and a stop marker. No UI polling is required while joining.
+    pub fn Finish(worker: Task) -> bool {
+        if (!self.launched || self.finished) { return false; }
+        self.finished = true;
+        if (self.pending && !self.failed) { self.requests.Send(encode(self.dark,self.level)); }
+        self.requests.Send("");
+        if (!worker.Join()) { self.failed = true; }
+        while (self.results.Len() > 0) {
+            if (self.results.Receive() < 0) { self.failed = true; }
+        }
+        return !self.failed;
+    }
+}
+
+pub fn New() -> Preferences {
+    return new Preferences {
+        dark:false, level:"info", failed:false, baseline:"",
+        requests:Channel.Create(3), results:Channel.Create(2),
+        launched:false, finished:false, repaint:false, pending:false, sending:false
+    };
+}
+
+fn invalid() -> Preferences {
+    const prefs = New();
+    prefs.failed = true;
+    return prefs;
+}
+
+fn decode(raw: bytes) -> Preferences {
+    if (raw.Len() == 0 || raw.Len() > LIMIT || !Utf8.valid(raw)) { return invalid(); }
+    const scan = JsonWire.scan_unique_keys_window(raw,0,raw.Len(),LIMIT,1,12,2);
+    if (!scan.ok) { return invalid(); }
+    // There is no numeric preference; reject even enormous numeric tokens
+    // before reaching Json.Parse.
+    for i in 0..scan.tokens.Len() {
+        if (scan.tokens.Get(i).kind == "number") { return invalid(); }
+    }
+    const text = raw.AsString();
+    const doc = Json.Parse(text);
+    if (Json.Type(doc) != "object" || Json.Len(doc) != 2) { return invalid(); }
+    const dark = Json.Get(doc,"dark");
+    const level = Json.Get(doc,"level");
+    if (Json.Type(dark) != "bool" || Json.Type(level) != "string" || Monitor.LevelIndex(Json.AsString(level)) < 0) { return invalid(); }
+    const prefs = New();
+    prefs.dark = Json.AsBool(dark);
+    prefs.level = Json.AsString(level);
+    prefs.baseline = text;
+    return prefs;
+}
+
+pub fn Load() -> Preferences {
+    const read = FileSystem.read_byte_buf_limited(FILE,LIMIT);
+    if (!read.ok && read.kind == "NotFound") { return New(); }
+    if (!read.ok) { return invalid(); }
+    return decode(read.data);
+}
+
+@Test
+fn PreferencesInMemory() {
+    const prefs = New();
+    Assert(!prefs.dark && prefs.level == "info" && !prefs.Pump());
+    prefs.Set(true,"invalid");
+    Assert(!prefs.dark && prefs.level == "info" && !prefs.Pump());
+    for level in ["error","warning","silent","debug","info"] {
+        prefs.Set(true,level);
+        Assert(prefs.dark && prefs.level == level && prefs.Pump());
+        prefs.Set(true,level);
+        Assert(!prefs.Pump() && !prefs.sending);
+        const copy = decode(Bytes.FromString(encode(true,level)));
+        Assert(copy.dark && copy.level == level && !copy.failed);
+    }
+}
+
+@Test
+fn RejectInvalidPreferences() {
+    const bad = [
+    "", "null", "[]", r#"{"dark":true}"#, r#"{"dark":true,"level":"trace"}"#,
+    r#"{"dark":true,"level":"info","other":"unknown"}"#,
+    r#"{"dark":0,"level":"info"}"#, r#"{"dark":true,"level":1e99999}"#,
+    r#"{"dark":true,"level":"info","dark":false}"#,
+    r#"{"dark":true,"level":"info","\u0064ark":false}"#,
+    r#"{"dark":false,"level":"warning"} trailing"#
+    ];
+    for text in bad {
+        const prefs = decode(Bytes.FromString(text));
+        Assert(prefs.failed && !prefs.dark && prefs.level == "info");
+    }
+    Assert(decode(Bytes.New(LIMIT+1)).failed);
+    Assert(decode(Crypto.HexDecodeBytes("ff")).failed);
+}

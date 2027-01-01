@@ -1,0 +1,62 @@
+import "Tls.wang" as Tls;
+
+@Test
+fn TrustedNameSyntax() {
+    Assert(Tls.ValidName("localhost"));
+    Assert(Tls.ValidName("xn--name-123.example"));
+    Assert(Tls.ValidName("127.0.0.1"));
+    const bad = ["", ".", "..", ".name", "name.", "a..b", "a.-b", "a-.b", "host:443",
+    "*.example", "a\0b", "A/B", "name\nwrong", "not a name", "ignored@site", "未编码.test"];
+    for i in 0..bad.Len() { Assert(!Tls.ValidName(bad[i])); }
+    const chunk = "012345678901234567890123456789012345678901234567890123456789012";
+    Assert(Tls.ValidName(chunk + ".test"));
+    Assert(!Tls.ValidName(chunk + "x.test"));
+    Assert(!Tls.ValidName(chunk + "." + chunk + "." + chunk + "." + chunk));
+}
+
+@Test
+fn EmptyIsInert() {
+    const session = Tls.Empty();
+    const dst = Bytes.New(8);
+    dst[2] = 17;
+    Assert(!session.ok);
+    Assert(!session.Pump());
+    AssertEq(session.Interest(), 0);
+    Assert(!session.Flushed());
+    AssertEq(session.TryWrite(b"x", 0, 1), -2);
+    AssertEq(session.TryRead(dst, 2, 3), -2);
+    AssertEq(session.ReadSome(dst, 2, 3, Tls.NowMs() + 500), -2);
+    AssertEq(dst[2], 17);
+    Assert(!session.WriteAll(b"test", Tls.NowMs() + 500));
+    Assert(!session.ShutdownWrite());
+    session.Close();
+    session.Close();
+}
+
+@Test
+fn RejectBeforeSocketIO() {
+    const now = Tls.NowMs();
+    Assert(!Tls.Open(0, "localhost", 1, now+100).ok);
+    Assert(!Tls.Open(1, "localhost", 0, now+100).ok);
+    Assert(!Tls.Open(1, "untrusted:443", 1, now+100).ok);
+    Assert(!Tls.Open(1, "localhost", 1, now).ok);
+    Assert(!Tls.Open(1, "localhost", 1, now + 120000).ok);
+}
+
+@Test
+fn RetainCallerSocketOnAdmissionFailure() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    const s = Tls.Open(client, "localhost", 0, Tls.NowMs() + 500);
+    Assert(!s.ok);
+    AssertEq(s.fd, client);
+    Assert(s.error != "");
+    s.Close();
+    Net.SetTimeout(server, 500);
+    Net.TcpSend(client, "client still owns socket");
+    AssertEq(Net.TcpRecv(server, 32), "client still owns socket");
+    Net.Close(client);
+    Net.Close(server);
+    Net.Close(listener);
+}

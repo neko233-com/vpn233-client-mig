@@ -1,0 +1,218 @@
+import "Gateway.wang" as Gateway;
+import "Policy.wang" as Policy;
+import "Monitor.wang" as Monitor;
+import "Dns.wang" as Dns;
+
+pub const Stop: int64 = -1;
+pub const CloseAll: int64 = -2;
+
+// Connection IDs are positive. Keep level controls separate from both
+// lifecycle commands and the configuration transaction channel.
+fn levelName(command: int64) -> string {
+    if (command >= CloseAll || command < CloseAll-Monitor.LevelCount) { return ""; }
+    return Monitor.LevelName((CloseAll-1-command) as int32);
+}
+
+pub fn LevelCommand(level: string) -> int64 {
+    const index = Monitor.LevelIndex(level);
+    if (index < 0) { return 0; }
+    return CloseAll-1-index;
+}
+
+// Reserve one slot for the terminal snapshot. The network owner publishes a
+// snapshot or an acknowledgement only while the other slot is empty.
+pub fn Updates() -> Channel<string> {
+    return Channel.Create(2);
+}
+
+// The first four fields are single-line; the untouched YAML occupies the
+// tail. Never interpolate this private frame into diagnostics or snapshots.
+pub fn Pack(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
+    if (!Policy.Valid(selected) || (resolver != "" && !Dns.ValidResolvers(resolver)) || mode.Len() > 6 ||
+    selected.Contains("\n") || selected.Contains("\r") || resolver.Contains("\n") ||
+    resolver.Contains("\r") || mode.Contains("\n") || mode.Contains("\r") ||
+    port < 0 || port > 65535 || text.Len() > 262144) { return ""; }
+    return selected + "\n" + resolver + "\n" + ToString(port) + "\n" + mode + "\n" + text;
+}
+
+class Change {
+    text: string;
+    selected: string;
+    resolver: string;
+    port: int64;
+    mode: string;
+}
+
+fn unpack(packet: string) -> Change {
+    const result = new Change {text:"", selected:"", resolver:"", port:-1, mode:""};
+    if (packet == "" || packet.Len() > 295040) { return result; }
+    const data = Bytes.FromString(packet);
+    const fields: List<string> = List.New();
+    var start: int32 = 0;
+    // The bounded selection frame includes optional group choices. Do not split the
+    // profile into lines; it may include arbitrary indentation and CRLF.
+    for i in 0..data.Len() {
+        if (i > 32768+Dns.MaxList+15 || data[i] == 13) { return result; }
+        if (data[i] != 10) { continue; }
+        fields.Push(data.Slice(start,i).AsString());
+        start = i + 1;
+        if (fields.Len() == 4) { break; }
+    }
+    if (fields.Len() != 4 || start >= data.Len() || data.Len() - start > 262144) { return result; }
+    const digits = Bytes.FromString(fields.Get(2));
+    if (digits.Len() == 0 || digits.Len() > 5 || (digits.Len() > 1 && digits[0] == 48)) { return result; }
+    var port: int64 = 0;
+    for i in 0..digits.Len() {
+        if (digits[i] < 48 || digits[i] > 57) { return result; }
+        port = port * 10 + (digits[i] as int64) - 48;
+    }
+    if (port > 65535) { return result; }
+    if (fields.Get(1) != "" && !Dns.ValidResolvers(fields.Get(1))) { return result; }
+    result.selected = fields.Get(0);
+    result.resolver = fields.Get(1);
+    result.mode = fields.Get(3);
+    result.port = port;
+    result.text = data.Slice(start, data.Len()).AsString();
+    return result;
+}
+
+fn apply(proxy: Gateway.Gateway, packet: string) -> string {
+    const change = unpack(packet);
+    if (change.port < 0) { return "refused:invalid configuration frame"; }
+    const error = proxy.Reconfigure(change.text, change.selected, change.resolver, change.port, change.mode);
+    if (error != "") { return "refused:" + error; }
+    return "applied";
+}
+
+// Keep startup preferences outside the live-change wire format. The stock
+// AOT task entry accepts at most four arguments including the three channels.
+@ThreadSafe
+class Startup {
+    initial: string;
+    level: string;
+}
+
+fn Run(start: Arc<Startup>, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) {
+    const prefs = start.Get();
+    const first = unpack(prefs.initial);
+    const proxy = Gateway.PrepareDesktop(first.text, first.selected, first.resolver, first.port, first.mode);
+    if (!proxy.monitor.SetLevel(prefs.level)) {
+        updates.Send("error:invalid log level");
+        return;
+    }
+    if (!proxy.Start()) {
+        updates.Send("error:" + proxy.error);
+        return;
+    }
+    proxy.monitor.Log("Listening on 127.0.0.1:" + ToString(proxy.config.listen));
+    updates.Send(proxy.monitor.Take(Time.NowMs()));
+    var next = Time.NowMs() + 120;
+    var levelPending = false;
+    var lastWasLevel = false;
+    while (true) {
+        const op = commands.ReceiveOr(0);
+        if (op == Stop) { break; }
+        if (op == CloseAll) { proxy.DisconnectAll(); }
+        if (op > 0) { proxy.Disconnect(op); }
+        // Apply immediately, even when the reader is behind. Keep only the
+        // latest acknowledgement pending, never occupying the shutdown slot.
+        if (op < CloseAll && proxy.monitor.SetLevel(levelName(op))) { levelPending = true; }
+        const now = Time.NowMs();
+        if (updates.Len() == 0) {
+            const snapshotDue = op > 0 || op == CloseAll || now >= next || next - now > 120;
+            if (changes.Len() > 0) {
+                updates.Send(apply(proxy, changes.Receive()));
+                next = now;
+            } else if (levelPending && (!lastWasLevel || !snapshotDue)) {
+                updates.Send("level:" + proxy.monitor.level);
+                levelPending = false;
+                lastWasLevel = true;
+            } else if (snapshotDue) {
+                updates.Send(proxy.monitor.Take(now));
+                lastWasLevel = false;
+                next = now + 120;
+            }
+        }
+        if (!proxy.Step(40)) { break; }
+    }
+    proxy.Close();
+    if (proxy.error != "") { proxy.monitor.Log("error:" + proxy.error); }
+    proxy.monitor.Log("Listener stopped");
+    updates.Send(proxy.monitor.Take(Time.NowMs()));
+}
+
+pub fn LaunchLive(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) -> Task {
+    return LaunchWithLevel(initial,commands,updates,changes,"info");
+}
+
+pub fn LaunchWithLevel(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>, level: string) -> Task {
+    const start = new Startup {initial:initial,level:level};
+    return Task.Launch(Run,Arc.New(start),commands,updates,changes);
+}
+
+pub fn Launch(text: string, node: string, dns: string, commands: Channel<int64>, updates: Channel<string>) -> Task {
+    const changes: Channel<string> = Channel.Create(1);
+    return LaunchLive(Pack(text, node, dns, 0, "rule"), commands, updates, changes);
+}
+
+@Test
+fn LiveLevelOpcodes() {
+    const levels = ["silent","error","warning","info","debug"];
+    for i in 0..levels.Len() {
+        const code = LevelCommand(levels[i]);
+        AssertEq(code,-3-(i as int64));
+        AssertEq(levelName(code),levels[i]);
+    }
+    AssertEq(LevelCommand(""),0);
+    AssertEq(LevelCommand("verbose"),0);
+    AssertEq(levelName(-8),"");
+    AssertEq(levelName(Stop),"");
+    AssertEq(levelName(CloseAll),"");
+    AssertEq(levelName(1),"");
+}
+
+@Test
+fn WorkerFrameBoundaries() {
+    const text = "rules:\r\n  - MATCH,REJECT\r\n";
+    const frame = unpack(Pack(text, "东京 / 1", "127.0.0.1:5354", 65535, "direct"));
+    AssertEq(frame.text, text);
+    AssertEq(frame.selected, "东京 / 1");
+    AssertEq(frame.port, 65535);
+    AssertEq(frame.mode, "direct");
+    AssertEq(frame.resolver, "127.0.0.1:5354");
+    const list = "127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347";
+    AssertEq(unpack(Pack(text,"",list,65535,"direct")).resolver,list);
+    AssertEq(Pack(text,"","127.0.0.1,127.0.0.1:53",0,"rule"),"");
+    AssertEq(unpack("\n127.0.0.1,127.0.0.1\n0\nrule\n"+text).port,-1);
+    AssertEq(unpack(Pack(text, "", "", 0, "rule")).port, 0);
+    AssertEq(Pack(text, "name\nmalformed", "", 0, "rule"), "");
+    AssertEq(Pack(text, "", "bad\rhost", 0, "rule"), "");
+    AssertEq(Pack(text, "", "", 65536, "rule"), "");
+    AssertEq(unpack("\n\n65536\nrule\n" + text).port, -1);
+    AssertEq(unpack("\n\n0\nrule\n").port, -1);
+    AssertEq(unpack("unframed").port, -1);
+}
+
+@Test
+fn WorkerLevelSurvivesLiveChange() {
+    const text = "rules:\n  - MATCH,REJECT\n";
+    const proxy = Gateway.Prepare(text,"","");
+    Assert(proxy.monitor.SetLevel("warning"));
+    AssertEq(apply(proxy,Pack(text,"","",0,"direct")),"applied");
+    AssertEq(proxy.monitor.level,"warning");
+    AssertEq(proxy.monitor.logs.Len(),0);
+    Assert(apply(proxy,Pack("bad","","",0,"direct")).StartsWith("refused:"));
+    AssertEq(proxy.monitor.level,"warning");
+}
+
+@Test
+fn WorkerAckNoProfileData() {
+    const text = "rules:\n  - MATCH,REJECT\n";
+    const proxy = Gateway.Prepare(text, "", "");
+    const result = apply(proxy, Pack(text + "  - BAD,sensitive,DIRECT\n", "", "", 0, "direct"));
+    Assert(result.StartsWith("refused:"));
+    Assert(!result.Contains("sensitive"));
+    AssertEq(proxy.plan.Route("example.org"), "REJECT");
+    AssertEq(apply(proxy, Pack(text, "", "", 0, "direct")), "applied");
+    AssertEq(proxy.plan.Route("example.org"), "DIRECT");
+}

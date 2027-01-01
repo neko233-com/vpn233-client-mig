@@ -1,0 +1,195 @@
+// The native gate launches three loopback-only proxies on OS-assigned ports:
+// direct routing, SOCKS5 via the first instance, and HTTP via the first instance.
+// Do not use a live subscription or the installed desktop client's ports here.
+import OperatingSystem;
+
+fn endpoint(port: string) -> string {
+    const n = port.ToInt();
+    Assert(n > 0 && n <= 65535 && ToString(n) == port);
+    return "127.0.0.1:" + port;
+}
+
+fn Open(address: string) -> int64 {
+    const deadline = Time.NowMs() + 5000;
+    var socket = Net.TryTcpOpen(address, 500);
+    while (socket < 0 && Time.NowMs() < deadline) {
+        Time.SleepMs(30);
+        socket = Net.TryTcpOpen(address, 500);
+    }
+    Assert(socket > 0);
+    Net.SetTimeout(socket, 3000);
+    return socket;
+}
+
+fn Accept(listener: int64) -> int64 {
+    const deadline = Time.NowMs() + 3000;
+    var peer = Net.TcpAccept(listener);
+    while (peer == -1 && Time.NowMs() < deadline) {
+        Time.SleepMs(2);
+        peer = Net.TcpAccept(listener);
+    }
+    Assert(peer > 0);
+    Net.SetTimeout(peer, 3000);
+    return peer;
+}
+
+fn Send(socket: int64, data: bytes) {
+    var offset = 0;
+    while (offset < data.Len()) {
+        const sent = Net.TryTcpSendWindow(socket, data, offset, data.Len() - offset);
+        Assert(sent > 0);
+        offset += sent;
+    }
+}
+
+fn Read(socket: int64, size: int32) -> bytes {
+    const data = Bytes.New(size);
+    var offset = 0;
+    while (offset < size) {
+        const got = Net.TryTcpRecvInto(socket, data, offset, size - offset);
+        Assert(got > 0);
+        offset += got;
+    }
+    return data;
+}
+
+fn Http(socket: int64, destination: string, status: string) {
+    Send(socket, Bytes.FromString("CONNECT " + destination + " HTTP/1.1\r\n"));
+    Send(socket, Bytes.FromString("Host: " + destination + "\r\n\r\n"));
+    HttpStatus(socket, status);
+}
+
+fn HttpStatus(socket: int64, status: string) {
+    var header = "";
+    while (!header.EndsWith("\r\n\r\n")) {
+        Assert(header.Len() < 1024);
+        const next = Net.TcpRecv(socket, 1);
+        Assert(next.Len() == 1);
+        header += next;
+    }
+    Assert(header.StartsWith("HTTP/1.1 " + status + " "));
+}
+
+fn Greeting(socket: int64, method: int32, expected: int32) {
+    const hello = Bytes.New(3);
+    hello[0] = 5;
+    hello[1] = 1;
+    hello[2] = method;
+    Send(socket, hello);
+    const reply = Read(socket, 2);
+    AssertEq(reply[0], 5);
+    AssertEq(reply[1], expected);
+}
+
+fn Socks(socket: int64, port: int32, domain: string, expected: int32) {
+    Greeting(socket, 0, 0);
+    const name = Bytes.FromString(domain);
+    var size = 10;
+    if (domain != "") { size = 7 + name.Len(); }
+    const request = Bytes.New(size);
+    request[0] = 5;
+    request[1] = 1;
+    if (domain == "") {
+        request[3] = 1;
+        request[4] = 127;
+        request[7] = 1;
+    } else {
+        request[3] = 3;
+        request[4] = name.Len();
+        for i in 0..name.Len() { request[5 + i] = name[i]; }
+    }
+    request[size - 2] = port / 256;
+    request[size - 1] = port % 256;
+    Send(socket, request);
+    const reply = Read(socket, 10);
+    AssertEq(reply[0], 5);
+    AssertEq(reply[1], expected);
+    AssertEq(reply[3], 1);
+}
+
+// Cross typical relay buffer boundaries and include every byte, not just UTF-8.
+fn Transfer(sender: int64, receiver: int64, seed: int32) {
+    const data = Bytes.New(32769);
+    for i in 0..data.Len() { data[i] = (i + seed) % 256; }
+    Send(sender, data);
+    const actual = Read(receiver, data.Len());
+    for i in 0..data.Len() { AssertEq(actual[i], data[i]); }
+}
+
+fn Finish(client: int64, peer: int64) {
+    AssertEq(Net.TryTcpShutdownWrite(client), 1);
+    const scratch = Bytes.New(1);
+    AssertEq(Net.TryTcpRecvInto(peer, scratch, 0, 1), 0);
+    // FIN in one direction must not discard the response.
+    Transfer(peer, client, 255);
+    Net.Close(peer);
+    AssertEq(Net.TryTcpRecvInto(client, scratch, 0, 1), 0);
+    Net.Close(client);
+}
+
+fn Refused(address: string, domain: string, port: int32, first: bool) {
+    const blocked = Open(address);
+    if (first) { Socks(blocked, port, domain, 2); }
+    else { Socks(blocked, port, domain, 5); }
+    Net.Close(blocked);
+    const denied = Open(address);
+    if (first) { Http(denied, domain + ":" + ToString(port), "403"); }
+    else { Http(denied, domain + ":" + ToString(port), "502"); }
+    Net.Close(denied);
+}
+
+fn Exercise(address: string, listener: int64, first: bool) {
+    Io.Println("checking " + address);
+    const target = Net.LocalAddr(listener);
+    const parts = target.Split(":");
+    const port = parts[1].ToInt();
+    // A slow, half-written header must not block other tunnels.
+    const slow = Open(address);
+    Send(slow, b"CON");
+    const socks = Open(address);
+    Socks(socks, port, "", 0);
+    const peerA = Accept(listener);
+    const http = Open(address);
+    Http(http, target, "200");
+    const peerB = Accept(listener);
+    Transfer(socks, peerA, 17);
+    Transfer(http, peerB, 23);
+    Transfer(peerA, socks, 91);
+    Net.Close(slow);
+    Finish(http, peerB);
+    Finish(socks, peerA);
+
+    const unsupported = Open(address);
+    Greeting(unsupported, 2, 255);
+    Net.Close(unsupported);
+    const unknown = Open(address);
+    Send(unknown, b"?");
+    HttpStatus(unknown, "400");
+    Net.Close(unknown);
+
+    Refused(address, "blocked.test", port, first);
+    // Unlike blocked.test, localhost is reachable if a failed upstream silently
+    // falls back to direct. Verify that no connection reached the listener.
+    Refused(address, "localhost", port, first);
+    AssertEq(Net.TcpAccept(listener), -1);
+    Io.Println("passed " + address);
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    AssertEq(args.Len(), 3);
+    const direct = endpoint(args.Get(0));
+    const socks = endpoint(args.Get(1));
+    const http = endpoint(args.Get(2));
+    const listener = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(listener, true);
+    Exercise(direct, listener, true);
+    Exercise(socks, listener, false);
+    Exercise(http, listener, false);
+    const domain = Open(socks);
+    Http(domain, "local.test:" + Net.LocalAddr(listener).Split(":")[1], "200");
+    Finish(domain, Accept(listener));
+    Io.Println("DNS via upstream passed");
+    Net.Close(listener);
+    Io.Println("VPN233 loopback smoke passed");
+}

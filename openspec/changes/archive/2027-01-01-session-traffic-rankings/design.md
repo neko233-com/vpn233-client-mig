@@ -1,0 +1,2 @@
+## Decision
+Use bounded per-snapshot host and egress deltas, validate before updating UI, and retain an independent in-memory ledger for the active accounting window. For UDP downloads the host is the actual source reported by the relay or direct peer; do not guess an original DNS name. Label concrete egresses, not process IDs. Reset at the last committed snapshot and reject duplicates. Preserve the desktop style and home chart.

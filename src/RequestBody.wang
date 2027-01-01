@@ -1,0 +1,272 @@
+// Delimit exactly one upload without copying, buffering or decoding its bytes.
+// Forward the returned prefix verbatim, including chunk framing. On failure,
+// discard the current window and close both sides. Never parse a second request.
+const TUNNEL = -2;
+const FIXED = -1;
+const SIZE = 0;
+const NAME_START = 1;
+const NAME = 2;
+const VALUE_START = 3;
+const VALUE = 4;
+const QUOTED = 5;
+const ESCAPED = 6;
+const QUOTE_END = 7;
+const SIZE_LF = 8;
+const DATA = 9;
+const DATA_CR = 10;
+const DATA_LF = 11;
+const END_CR = 12;
+const END_LF = 13;
+
+const MAX_LINE = 4096;
+const MAX_FRAMING = 1048576;
+
+fn hex(c: int32) -> int32 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return -1;
+}
+
+fn token(c: int32) -> bool {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return true; }
+    return c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 ||
+    c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+}
+
+pub class Body {
+    done: bool;
+    failed: bool;
+    private state: int32;
+    private remaining: int64;
+    private line: int32;
+    private framing: int32;
+
+    fn reject() -> int32 {
+        self.failed = true;
+        self.done = false;
+        return -1;
+    }
+
+    // Strict chunk extensions: ;token[=token|="quoted"]. Only visible ASCII,
+    // quoted spaces and quoted-pairs are supported. No trailer fields.
+    fn metadata(c: int32) -> bool {
+        self.framing += 1;
+        if (self.framing > MAX_FRAMING) { return false; }
+        if (self.state < SIZE_LF) {
+            self.line += 1;
+            if (self.line > MAX_LINE) { return false; }
+        }
+        if (self.state == SIZE) {
+            const digit = hex(c) as int64;
+            if (digit >= 0) {
+                if (self.remaining > (9223372036854775807 - digit) / 16) { return false; }
+                self.remaining = self.remaining * 16 + digit;
+                return true;
+            }
+            if (self.line == 1) { return false; }
+        } else if (self.state == NAME_START) {
+            if (!token(c)) { return false; }
+            self.state = NAME;
+            return true;
+        } else if (self.state == NAME && c == 61) {
+            self.state = VALUE_START;
+            return true;
+        } else if (self.state == VALUE_START) {
+            if (c == 34) { self.state = QUOTED; }
+            else if (token(c)) { self.state = VALUE; }
+            else { return false; }
+            return true;
+        } else if (self.state == QUOTED || self.state == ESCAPED) {
+            if (c < 32 || c > 126) { return false; }
+            if (self.state == ESCAPED) { self.state = QUOTED; }
+            else if (c == 92) { self.state = ESCAPED; }
+            else if (c == 34) { self.state = QUOTE_END; }
+            return true;
+        } else if ((self.state == NAME || self.state == VALUE) && token(c)) {
+            return true;
+        } else if (self.state == SIZE_LF) {
+            if (c != 10) { return false; }
+            self.state = DATA;
+            if (self.remaining == 0) { self.state = END_CR; }
+            return true;
+        } else if (self.state == DATA_CR || self.state == END_CR) {
+            if (c != 13) { return false; }
+            if (self.state == DATA_CR) { self.state = DATA_LF; }
+            else { self.state = END_LF; }
+            return true;
+        } else if (self.state == DATA_LF) {
+            if (c != 10) { return false; }
+            self.state = SIZE;
+            self.line = 0;
+            return true;
+        } else if (self.state == END_LF) {
+            if (c != 10) { return false; }
+            self.done = true;
+            return true;
+        }
+        // A nonempty size, extension name, token or closed quoted string.
+        if (c == 59) { self.state = NAME_START; return true; }
+        if (c == 13) { self.state = SIZE_LF; return true; }
+        return false;
+    }
+
+    pub fn Consume(data: bytes, count: int32) -> int32 {
+        if (self.failed || count < 0 || count > data.Len()) { return self.reject(); }
+        if (self.done) { return 0; }
+        if (self.state == TUNNEL) { return count; }
+        var at: int32 = 0;
+        while (at < count && !self.done) {
+            if (self.state == DATA || self.state == FIXED) {
+                var take = count - at;
+                if (self.remaining < take) { take = self.remaining as int32; }
+                at += take;
+                self.remaining -= take as int64;
+                if (self.remaining == 0) {
+                    if (self.state == FIXED) { self.done = true; }
+                    else { self.state = DATA_CR; }
+                }
+            } else {
+                if (!self.metadata(data[at] as int32)) { return self.reject(); }
+                at += 1;
+            }
+        }
+        return at;
+    }
+
+    pub fn Finish() -> bool {
+        if (self.failed) { return false; }
+        if (self.state == TUNNEL) { self.done = true; }
+        if (!self.done) { self.reject(); return false; }
+        return true;
+    }
+}
+
+// Nonnegative: Content-Length (including implicit zero). -1: chunked.
+// -2: raw CONNECT/SOCKS stream, delimited by transport EOF only.
+pub fn New(length: int64) -> Body {
+    const body = new Body { done:length == 0, failed:length < -2, state:FIXED, remaining:0, line:0, framing:0 };
+    if (length == -2) { body.state = TUNNEL; }
+    else if (length == -1) { body.state = SIZE; }
+    else if (length > 0) { body.remaining = length; }
+    return body;
+}
+
+@Test
+fn FixedAndTunnelBoundary() {
+    const data = b"abcGET /later HTTP/1.1\r\n\r\n";
+    const empty = New(0);
+    Assert(empty.done && empty.Finish());
+    AssertEq(empty.Consume(data, data.Len()), 0);
+    const fixed = New(6);
+    AssertEq(fixed.Consume(data, 0), 0);
+    AssertEq(fixed.Consume(data, 3), 3);
+    Assert(!fixed.done);
+    AssertEq(fixed.Consume(data, data.Len()), 3);
+    Assert(fixed.done && fixed.Finish());
+    AssertEq(fixed.Consume(data, 3), 0);
+    const short = New(4);
+    AssertEq(short.Consume(data, 3), 3);
+    Assert(!short.Finish() && short.failed);
+    AssertEq(short.Consume(data, 1), -1);
+    const tunnel = New(-2);
+    AssertEq(tunnel.Consume(data, data.Len()), data.Len());
+    Assert(!tunnel.done && tunnel.Finish() && tunnel.done);
+    AssertEq(tunnel.Consume(data, 1), 0);
+    Assert(New(-3).failed);
+    AssertEq(New(-1).Consume(data, -1), -1);
+    AssertEq(New(-2).Consume(data, data.Len()+1), -1);
+}
+
+@Test
+fn ChunkedEverySplit() {
+    const wire = b"03;flag;x=val;y=\"a;\\\"b\"\r\na\0z\r\nA\r\n0123456789\r\n00;end\r\n\r\n";
+    const tail = b"GET /next HTTP/1.1\r\n\r\n";
+    for cut in 0..(wire.Len()+1) {
+        const body = New(-1);
+        AssertEq(body.Consume(wire, cut), cut);
+        AssertEq(body.done, cut == wire.Len());
+        const rest = wire.Slice(cut, wire.Len());
+        AssertEq(body.Consume(rest, rest.Len()), rest.Len());
+        Assert(body.done && !body.failed && body.Finish());
+        AssertEq(body.Consume(tail, tail.Len()), 0);
+    }
+    const multi = b"1\r\nX\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n";
+    const once = New(-1);
+    AssertEq(once.Consume(multi, multi.Len()), 11);
+    Assert(once.done && !once.failed);
+    const each = New(-1);
+    for i in 0..wire.Len() {
+        AssertEq(each.Consume(wire.Slice(i,i+1), 1), 1);
+    }
+    Assert(each.Finish());
+}
+
+fn rejectChunk(value: string) {
+    const data = Bytes.FromString(value);
+    const body = New(-1);
+    AssertEq(body.Consume(data, data.Len()), -1);
+    Assert(body.failed && !body.done && !body.Finish());
+    AssertEq(body.Consume(b"0\r\n\r\n", 5), -1);
+}
+
+@Test
+fn ChunkedRejectInvalidFraming() {
+    rejectChunk("\r\n");
+    rejectChunk("0\n\n");
+    rejectChunk("0\r\r");
+    rejectChunk("0\r\n\n");
+    rejectChunk("0\r\n\rX");
+    rejectChunk("1\r\nA\n");
+    rejectChunk("1\r\nA\rX");
+    rejectChunk("1\r\nA\r\n-1\r\n");
+    rejectChunk(" 0\r\n\r\n");
+    rejectChunk("0x1\r\n");
+    rejectChunk("+1\r\n");
+    rejectChunk("G\r\n");
+    rejectChunk("8000000000000000\r\n");
+    rejectChunk("10000000000000000\r\n");
+    rejectChunk("0;\r\n");
+    rejectChunk("0;x=\r\n");
+    rejectChunk("0;x=\"a\r\n");
+    rejectChunk("0;x=\"a\"b\r\n");
+    rejectChunk("0;foo=ab\0\r\n");
+    rejectChunk("0\r\nContent-Length: 1\r\n\r\n");
+    rejectChunk("0\r\nX-Field: y\r\n\r\n");
+}
+
+@Test
+fn ChunkedTruncationAndLimits() {
+    const wire = b"2\r\nX\0\r\n0\r\n\r\n";
+    for i in 0..wire.Len() {
+        const partial = New(-1);
+        AssertEq(partial.Consume(wire, i), i);
+        Assert(!partial.Finish() && partial.failed);
+    }
+    const overflow = Bytes.New(MAX_LINE+1);
+    for i in 0..overflow.Len() { overflow[i] = 48; }
+    const capped = New(-1);
+    AssertEq(capped.Consume(overflow, overflow.Len()), -1);
+    const budget = New(-1);
+    budget.framing = MAX_FRAMING - 4;
+    AssertEq(budget.Consume(b"0\r\n\r\n",5), -1);
+}
+
+@Test
+fn StreamingPayloadDoesNotCountAgainstMetadata() {
+    const payload = Bytes.New(32768);
+    const stream = New(-1);
+    const fixed = New(64 * 32768);
+    for i in 0..64 {
+        AssertEq(stream.Consume(b"8000\r\n", 6), 6);
+        AssertEq(stream.Consume(payload, payload.Len()), payload.Len());
+        AssertEq(fixed.Consume(payload, payload.Len()), payload.Len());
+        AssertEq(stream.Consume(b"\r\n", 2), 2);
+    }
+    AssertEq(stream.Consume(b"0\r\n\r\n", 5), 5);
+    Assert(stream.Finish() && fixed.Finish());
+    const largest = New(-1);
+    AssertEq(largest.Consume(b"7fffffffffffffff\r\n",18), 18);
+    AssertEq(largest.Consume(payload, payload.Len()), payload.Len());
+    Assert(!largest.Finish());
+}

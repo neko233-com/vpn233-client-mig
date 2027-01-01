@@ -1,0 +1,85 @@
+import OperatingSystem;
+import Binary;
+import "Version.wang" as Version;
+import "Latency.wang" as Latency;
+import "Desktop.wang" as Desktop;
+import "Input.wang" as Input;
+import "Workspace.wang" as Workspace;
+import "DesktopRun.wang" as Run;
+import "ViewPreferences.wang" as Preferences;
+
+// Run before opening the workspace, reading preferences or launching tasks.
+// Check the actual native surface revision, not just an in-memory drawing.
+fn checkWindow() -> bool {
+    const ui = Desktop.Open(false);
+    if (!ui.Available()) { return false; }
+    var ok = true;
+    for i in 0..2 {
+        ui.options.Set(i == 1,"info");
+        ui.Select(i);
+        if (ui.Tick(false) != "") { ok = false; break; }
+        const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle),b"");
+        if (info.Len() != 80 || Binary.read_le(info,32,8) != i+1) { ok = false; break; }
+    }
+    ui.Close();
+    return ok;
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    if (args.Len() > 0 && args.Get(0).StartsWith("--")) {
+        const command = args.Get(0);
+        if (args.Len() != 1) { Input.Fail("unexpected diagnostic arguments"); return; }
+        if (command == "--version") { Io.Println(Version.Label()); return; }
+        if (command == "--check-window") {
+            if (!checkWindow()) { Input.Fail("native window check failed"); return; }
+            Io.Println(Version.Label()+" | native window: 2 frames committed");
+            return;
+        }
+        if (command != "--help") { Input.Fail("unknown option; use --help"); return; }
+        Io.Println("vpn233 [--version | --check-window | PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]]");
+        Io.Println("SERVERS: up to three comma-separated IPv4 addresses or 127.0.0.1:PORT, in priority order");
+        return;
+    }
+    const ui = Desktop.Model();
+    ui.options = Preferences.Load();
+    const state = ui.workspace.state;
+    state.Restore();
+    if (args.Len() > 0) {
+        const opt = Input.Load(args, 0);
+        if (opt.error != "") { Input.Fail(opt.error); return; }
+        if (opt.descriptor != "" || opt.ca.Len() > 0) {
+            Input.Fail("desktop expects a validated local YAML profile; use the separate HTTPS fetch command first");
+            return;
+        }
+        state.Open(args.Get(0), opt.text, opt.selected, opt.resolver);
+        if (state.failed) { Input.Fail(state.message); return; }
+    }
+    ui.Select(state.book.page);
+    ui.Attach(true);
+    if (!ui.Available()) { Input.Fail("native window unavailable"); return; }
+
+    const requests: Channel<string> = Channel.Create(2);
+    const results: Channel<string> = Channel.Create(1);
+    const idle: Channel<string> = Channel.Create(1);
+    const timing = Latency.Launch(ui.workspace.samples.requests, ui.workspace.samples.results);
+    const files = Workspace.Launch(requests, results, state.generation);
+    const display = ui.options.Launch();
+    while (true) {
+        ui.Advance(requests, results, idle, false);
+        var command = ui.Tick(false);
+        while (command == "start" && !state.Busy() && state.Ready()) {
+            command = Run.Active(ui,requests,results);
+        }
+        if (command == "close" || command == "error" || timing.IsDone() || files.IsDone()) { break; }
+        Time.SleepMs(16);
+    }
+    ui.Close();
+    if (!ui.options.Finish(display)) {
+        OperatingSystem.stdio_write("stderr","VPN233: display preferences unavailable; changes were not saved.\n");
+    }
+    requests.Send("");
+    ui.workspace.samples.requests.Send("stop");
+    if (!timing.Join()) { Input.Fail("measurement worker stopped"); }
+    if (!files.Join()) { Input.Fail("workspace worker stopped"); }
+}

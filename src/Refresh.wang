@@ -1,0 +1,46 @@
+import "Subscription.wang" as Subscription;
+
+// The owner calls Begin with monotonic milliseconds. Completion, not the
+// original deadline, starts a new interval, even on transport rejection.
+pub class Schedule {
+    private interval: int64;
+    private last: int64;
+    private active: bool;
+
+    pub fn Begin(now: int64) -> bool {
+        if (self.interval == 0 || self.active || now < 0) { return false; }
+        if (now < self.last) { self.last = now; return false; }
+        if (now - self.last < self.interval) { return false; }
+        self.active = true;
+        return true;
+    }
+
+    pub fn Finish(now: int64) {
+        if (!self.active) { return; }
+        self.active = false;
+        if (now >= 0) { self.last = now; }
+    }
+}
+
+pub fn New(intervalMs: int64, now: int64) -> Schedule {
+    var interval = intervalMs;
+    if (Subscription.IntervalLabel(interval) == "off") { interval = 0; }
+    return new Schedule {interval:interval, last:now, active:false};
+}
+
+@Test
+fn OnlyOneRefresh() {
+    const duration: int64 = 21600000;
+    const schedule = New(duration, 42);
+    Assert(!schedule.Begin(41+duration));
+    Assert(schedule.Begin(42+duration));
+    Assert(!schedule.Begin(42+duration*5));
+    schedule.Finish(100+duration*5);
+    Assert(!schedule.Begin(99+duration*6));
+    Assert(schedule.Begin(100+duration*6));
+    schedule.Finish(101+duration*6);
+    Assert(!schedule.Begin(25));
+    Assert(schedule.Begin(25+duration));
+    Assert(!New(0,0).Begin(999999999));
+    Assert(!New(10,0).Begin(999999999));
+}

@@ -1,0 +1,88 @@
+// Exercise a real non-activating window, network worker and preference
+// writer together, under the disposable test harness only.
+import "../src/Desktop.wang" as Desktop;
+import "../src/Worker.wang" as Worker;
+import "../src/ViewPreferences.wang" as Display;
+import OperatingSystem;
+import FileSystem;
+import Binary;
+
+fn frame(ui: Desktop.Session, updates: Channel<string>, reply: string) {
+    const until = Time.NowUs()+4000000;
+    while (Time.NowUs() < until) {
+        if (updates.Len() > 0) {
+            const packet = updates.Receive();
+            Assert(!packet.StartsWith("error:"));
+            ui.Update(packet);
+            if ((reply == "" && !packet.StartsWith("level:")) || packet == reply) {
+                AssertEq(ui.Tick(true),"");
+                return;
+            }
+        }
+        Time.SleepMs(2);
+    }
+    Panic("Display integration timed out");
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    Assert(!FileSystem.exists("vpn233.display.local.json"));
+    Assert(!FileSystem.exists("vpn233.local.json"));
+    const ui = Desktop.Open(false);
+    Assert(ui.Available());
+    ui.options = Display.Load();
+    const writing = ui.options.Launch();
+    const reserve = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(reserve);
+    const port = address.Split(":")[1];
+    ui.workspace.state.Open("local.yaml","mixed-port: {port}\nrules:\n  - MATCH,REJECT\n","","");
+    Assert(ui.workspace.state.Ready());
+    ui.Select(5);
+    const updates = Worker.Updates();
+    const changes: Channel<string> = Channel.Create(1);
+    const commands: Channel<int64> = Channel.Create(16);
+    Net.Close(reserve);
+    const task = Worker.LaunchWithLevel(ui.workspace.state.Initial(),commands,updates,changes,ui.InitialLevel());
+    ui.Begin();
+    frame(ui,updates,"");
+    AssertEq(ui.monitor.data.logs.Len(),1);
+    Assert(!FileSystem.exists("vpn233.display.local.json"));
+    ui.options.Set(true,"silent");
+    AssertEq(ui.Tick(true),"");
+    ui.SendLevel(commands);
+    frame(ui,updates,"level:silent");
+    AssertEq(ui.monitor.data.logs.Len(),1);
+    ui.options.Set(true,"debug");
+    ui.SendLevel(commands);
+    frame(ui,updates,"level:debug");
+    const client = Net.TryTcpOpen(address,1000);
+    Assert(client > 0);
+    Net.SetTimeout(client,2000);
+    Net.TcpSend(client,"CONNECT local.test:443 HTTP/1.1\r\n\r\n");
+    var head = "";
+    while (head.Len() < 12) {
+        const part = Net.TcpRecv(client,64);
+        Assert(part != "");
+        head += part;
+    }
+    Assert(head.StartsWith("HTTP/1.1 403"));
+    Net.Close(client);
+    const deadline = Time.NowUs()+4000000;
+    while (!ui.monitor.data.logs.Join("|").Contains("Rule #1 TCP CONNECT") && Time.NowUs() < deadline) {
+        frame(ui,updates,"");
+    }
+    Assert(ui.monitor.data.logs.Join("|").Contains("Rule #1 TCP CONNECT"));
+    AssertEq(changes.Len(),0);
+    const stamp = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle),b"");
+    Assert(stamp.Len() == 80 && Binary.read_le(stamp,32,8) >= 4);
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    ui.Close();
+    Assert(ui.options.Finish(writing));
+    const reopened = Display.Load();
+    Assert(reopened.dark && reopened.level == "debug" && !reopened.failed);
+    Assert(!FileSystem.exists("vpn233.local.json"));
+    Assert(!FileSystem.read_text("vpn233.display.local.json").Contains("local.test"));
+    Io.Println("Display: window, live worker acknowledgements, trace, preferences and fresh reload passed");
+}

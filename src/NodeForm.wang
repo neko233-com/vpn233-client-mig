@@ -1,0 +1,313 @@
+// Local node editor. The workspace owns validation, file I/O and activation.
+// An edit or a protocol change never creates a profile on its own.
+import Canvas;
+import Controls;
+import "Appearance.wang" as UI;
+
+const NAME = 701;
+const HTTP = 702;
+const SOCKS = 703;
+const HOST = 704;
+const PORT = 705;
+const UDP = 706;
+const CANCEL = 707;
+const CREATE = 708;
+
+fn nameBox() -> UI.Box { return UI.Bounds(240,182,450,36); }
+fn protocol(index: int32) -> UI.Box { return UI.Bounds(710+125*index,184,125,32); }
+fn hostBox() -> UI.Box { return UI.Bounds(240,264,512,36); }
+fn portBox() -> UI.Box { return UI.Bounds(768,264,194,36); }
+fn toggle() -> UI.Box { return UI.Bounds(910,337,52,36); }
+fn cancel() -> UI.Box { return UI.Bounds(731,598,100,36); }
+fn submit() -> UI.Box { return UI.Bounds(843,598,132,36); }
+
+fn center(c: Canvas.Canvas, box: UI.Box, title: string, ink: int32, selected: bool) {
+    const width = UI.Width(title,13,selected);
+    UI.Text(c,box.x+(box.w-width)/2,box.y+(box.h-13)/2,title,ink,13,selected);
+}
+
+fn disabled(c: Canvas.Canvas, box: UI.Box, title: string) {
+    box.Frame(c,7,UI.Border,UI.Highlight);
+    center(c,box,title,UI.Muted,false);
+}
+
+fn ring(c: Canvas.Canvas, box: UI.Box) {
+    UI.Bounds(box.x-2,box.y-2,box.w+4,box.h+4).Frame(c,8,UI.Accent,UI.Surface);
+}
+
+pub class Form {
+    name: Controls.Editor;
+    host: Controls.Editor;
+    port: Controls.Editor;
+    kind: string;
+    udp: bool;
+
+    private focus: int32;
+    private busy: bool;
+
+    fn focusOn(id: int32) {
+        self.focus = id;
+        self.name.Focus(id == NAME);
+        self.host.Focus(id == HOST);
+        self.port.Focus(id == PORT);
+    }
+
+    pub fn Hit(x: int32, y: int32) -> int32 {
+        if (self.busy) { return 0; }
+        if (nameBox().Contains(x,y)) { return NAME; }
+        if (protocol(0).Contains(x,y)) { return HTTP; }
+        if (protocol(1).Contains(x,y)) { return SOCKS; }
+        if (hostBox().Contains(x,y)) { return HOST; }
+        if (portBox().Contains(x,y)) { return PORT; }
+        if (self.kind == "socks5" && toggle().Contains(x,y)) { return UDP; }
+        if (cancel().Contains(x,y)) { return CANCEL; }
+        if (submit().Contains(x,y)) { return CREATE; }
+        return 0;
+    }
+
+    pub fn Choose(id: int32) -> string {
+        if (self.busy || id < NAME || id > CREATE) { return ""; }
+        if (id == UDP && self.kind != "socks5") { return ""; }
+        self.focusOn(id);
+        if (id == CANCEL) { return "cancel"; }
+        if (id == CREATE) { return "create"; }
+        if (id == HTTP) { self.kind = "http"; self.udp = false; }
+        if (id == SOCKS) { self.kind = "socks5"; }
+        if (id == UDP) { self.udp = !self.udp; }
+        return "";
+    }
+
+    pub fn Key(vk: int32) -> string {
+        if (self.busy) { return ""; }
+        if (vk == 27) { return "cancel"; }
+        if (vk == 9) {
+            if (self.focus == NAME) {
+                if (self.kind == "socks5") { self.focusOn(SOCKS); }
+                else { self.focusOn(HTTP); }
+            } else if (self.focus == HTTP || self.focus == SOCKS) { self.focusOn(HOST); }
+            else if (self.focus == HOST) { self.focusOn(PORT); }
+            else if (self.focus == PORT && self.kind == "socks5") { self.focusOn(UDP); }
+            else if (self.focus == PORT || self.focus == UDP) { self.focusOn(CREATE); }
+            else if (self.focus == CREATE) { self.focusOn(CANCEL); }
+            else { self.focusOn(NAME); }
+            return "";
+        }
+        if (self.focus == HTTP || self.focus == SOCKS) {
+            if (vk == 37) { return self.Choose(HTTP); }
+            if (vk == 39) { return self.Choose(SOCKS); }
+            if (vk == 32) {
+                if (self.focus == HTTP) { return self.Choose(SOCKS); }
+                return self.Choose(HTTP);
+            }
+        }
+        if ((vk == 13 || vk == 32) && (self.focus == UDP || self.focus == CREATE || self.focus == CANCEL)) {
+            return self.Choose(self.focus);
+        }
+        if (vk == 13) {
+            if (self.focus == HOST) { self.focusOn(PORT); }
+            else if (self.focus == PORT) { self.focusOn(CREATE); }
+            else { self.focusOn(HOST); }
+            return "";
+        }
+        if (self.name.focused) { self.name.Key(vk); }
+        else if (self.host.focused) { self.host.Key(vk); }
+        else if (self.port.focused) { self.port.Key(vk); }
+        return "";
+    }
+
+    pub fn Input(text: string) -> bool {
+        if (self.busy) { return false; }
+        if (self.name.focused) { return self.name.Input(text); }
+        if (self.host.focused) { return self.host.Input(text); }
+        if (self.port.focused) {
+            const bytes = text.AsBytes();
+            for i in 0..bytes.Len() {
+                if (bytes[i] < 48 || bytes[i] > 57) { return false; }
+            }
+            return self.port.Input(text);
+        }
+        return false;
+    }
+
+    fn options(c: Canvas.Canvas) {
+        const types = ["http","socks5"];
+        const titles = ["HTTP","SOCKS5"];
+        var edge = UI.Border;
+        if (!self.busy && (self.focus == HTTP || self.focus == SOCKS)) { edge = UI.Accent; }
+        UI.Bounds(708,182,254,36).Frame(c,8,edge,UI.Surface);
+        for i in 0..2 {
+            const box = protocol(i);
+            const selected = self.kind == types[i];
+            if (selected) { c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6); }
+            center(c,box,titles[i],UI.Ink,selected);
+        }
+        const box = toggle();
+        if (self.focus == UDP && !self.busy) { ring(c,box); }
+        var track = UI.Border;
+        var left = box.x+8;
+        var hint = "HTTP 节点仅支持 TCP。";
+        var ink = UI.Muted;
+        if (self.kind == "socks5") {
+            ink = UI.Ink;
+            hint = "仅当上游支持 SOCKS5 UDP 中继时开启。";
+            if (self.udp) { track = UI.Accent; left += 18; }
+        }
+        UI.Text(c,240,337,"UDP 转发",ink,14,false);
+        UI.Text(c,240,361,hint,UI.Muted,12,false);
+        UI.Bounds(box.x+5,box.y+6,42,24).Dot(c,track);
+        c.Rect(left,box.y+9,18,18,UI.Surface,9);
+    }
+
+    pub fn Draw(c: Canvas.Canvas, busy: bool, message: string) {
+        self.busy = busy;
+        c.Rect(224,88,754,552,UI.Background,0);
+        UI.Bounds(224,88,754,306).Card(c);
+        UI.Section(c,240,104,"nodes","新建本地节点",UI.Accent,UI.BlueTint);
+        c.Rect(240,143,722,1,UI.Border,0);
+        UI.Text(c,240,159,"节点名称",UI.Ink,13,false);
+        const count = ToString(self.name.text.Len())+" / 48";
+        UI.Text(c,690-UI.Width(count,12,false),159,count,UI.Muted,12,false);
+        UI.Text(c,708,159,"代理协议",UI.Ink,13,false);
+        nameBox().Edit(c,self.name,"例如 香港专线");
+        UI.Text(c,240,241,"服务器",UI.Ink,13,false);
+        UI.Text(c,768,241,"端口",UI.Ink,13,false);
+        hostBox().Edit(c,self.host,"填写 IPv4 地址或域名，不含协议和端口");
+        portBox().Edit(c,self.port,"1–65535");
+        c.Rect(240,318,722,1,UI.Border,0);
+        self.options(c);
+
+        UI.Bounds(224,408,754,126).Card(c);
+        UI.Section(c,240,424,"layers","本地配置",UI.Muted,UI.Highlight);
+        UI.Text(c,240,465,"以节点名称新建 YAML 文件，保存在 vpn233-profiles/ 目录，不覆盖同名文件。",UI.Ink,13,false);
+        UI.Text(c,240,494,"HTTP 和 SOCKS5 协议本身不加密传输，请仅使用可信节点。",UI.Muted,13,false);
+        var note = message;
+        var color = UI.Danger;
+        if (busy) {
+            if (note == "") { note = "正在新建节点…"; }
+            color = UI.Muted;
+        } else if (note == "") {
+            note = "Tab 切换控件，Esc 取消。";
+            color = UI.Muted;
+        }
+        UI.Text(c,225,555,UI.Clip(note,750,13,false),color,13,false);
+        if (busy) {
+            disabled(c,cancel(),"取消");
+            disabled(c,submit(),"处理中…");
+        } else {
+            if (self.focus == CANCEL) { ring(c,cancel()); }
+            if (self.focus == CREATE) { ring(c,submit()); }
+            cancel().Button(c,"取消",false);
+            submit().Button(c,"新建并使用",true);
+        }
+    }
+}
+
+pub fn New() -> Form {
+    const f = new Form {
+        name:Controls.NewEditor(48),host:Controls.NewEditor(253),port:Controls.NewEditor(5),
+        kind:"http",udp:false,focus:NAME,busy:false
+    };
+    f.focusOn(NAME);
+    return f;
+}
+
+@Test
+fn NodeFormGeometryAndProtocol() {
+    const f = New();
+    Assert(f.name.focused && !f.host.focused && !f.port.focused);
+    AssertEq(f.kind,"http");
+    AssertEq(f.Hit(239,182),0);
+    AssertEq(f.Hit(240,182),NAME);
+    AssertEq(f.Hit(689,217),NAME);
+    AssertEq(f.Hit(690,217),0);
+    AssertEq(f.Hit(834,201),HTTP);
+    AssertEq(f.Hit(835,201),SOCKS);
+    AssertEq(f.Hit(937,355),0);
+    f.Choose(UDP);
+    Assert(!f.udp);
+    f.Choose(f.Hit(898,199));
+    AssertEq(f.kind,"socks5");
+    AssertEq(f.Hit(938,355),UDP);
+    f.Choose(f.Hit(938,355));
+    Assert(f.udp);
+    f.Choose(f.Hit(770,199));
+    Assert(f.kind == "http" && !f.udp);
+    f.Choose(SOCKS);
+    Assert(!f.udp);
+    AssertEq(f.Choose(f.Hit(779,615)),"cancel");
+    AssertEq(f.Choose(f.Hit(910,615)),"create");
+    AssertEq(f.Hit(975,615),0);
+    AssertEq(f.Hit(910,634),0);
+}
+
+@Test
+fn NodeFormKeyboardAndText() {
+    const f = New();
+    Assert(f.Input("香港"));
+    Assert(!f.Input("换行\n"));
+    for i in 0..46 { Assert(f.Input("A")); }
+    Assert(!f.Input("B"));
+    AssertEq(f.name.text.Len(),48);
+    AssertEq(f.Key(9),"");
+    Assert(!f.Input("blocked"));
+    AssertEq(f.Key(39),"");
+    AssertEq(f.kind,"socks5");
+    AssertEq(f.Key(9),"");
+    Assert(f.host.focused && !f.name.focused);
+    Assert(f.Input("localhos"));
+    Assert(f.Input("t"));
+    AssertEq(f.Key(13),"");
+    Assert(f.port.focused && !f.host.focused);
+    Assert(!f.Input("1a2"));
+    Assert(f.Input("8080"));
+    Assert(!f.Input("00"));
+    f.Key(37);
+    f.Key(8);
+    AssertEq(f.port.text,"800");
+    AssertEq(f.Key(9),"");
+    AssertEq(f.Key(32),"");
+    Assert(f.udp);
+    AssertEq(f.Key(9),"");
+    AssertEq(f.Key(13),"create");
+    AssertEq(f.Key(9),"");
+    AssertEq(f.Key(13),"cancel");
+    AssertEq(f.Key(9),"");
+    Assert(f.name.focused);
+    AssertEq(f.Key(27),"cancel");
+    AssertEq(f.host.text,"localhost");
+    AssertEq(f.Key(13),"");
+    AssertEq(f.Key(13),"");
+    AssertEq(f.Key(13),"");
+    AssertEq(f.Key(13),"create");
+}
+
+@Test
+fn NodeFormBusyAndPaintBounds() {
+    const f = New();
+    Assert(f.Input("测试节点"));
+    f.Choose(f.Hit(460,282));
+    Assert(f.Input("example.test"));
+    f.Choose(f.Hit(853,282));
+    Assert(f.Input("8111"));
+    const c = UI.Themed(1000,660,true);
+    f.Draw(c,true,"正在新建节点…");
+    Assert(!f.Input("8"));
+    AssertEq(f.Key(27),"");
+    AssertEq(f.Choose(CREATE),"");
+    AssertEq(f.Hit(910,615),0);
+    f.Choose(SOCKS);
+    AssertEq(f.kind,"http");
+    f.Draw(c,false,"已有同名文件");
+    AssertEq(f.Hit(910,615),CREATE);
+    AssertEq(f.port.text,"8111");
+    f.Key(13);
+    f.Draw(c,false,"");
+    for y in 88..640 {
+        AssertEq(c.pixels[y*1000+223],UI.Background);
+        AssertEq(c.pixels[y*1000+978],UI.Background);
+    }
+    for x in 224..978 {
+        AssertEq(c.pixels[87*1000+x],UI.Background);
+        AssertEq(c.pixels[640*1000+x],UI.Background);
+    }
+}

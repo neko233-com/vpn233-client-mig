@@ -1,0 +1,144 @@
+// A zero result is never a usable port. Reject ambiguous forms and large
+// inputs before doing decimal arithmetic.
+pub fn Port(text: string) -> int64 {
+    const digits = text.AsBytes();
+    if (digits.Len() == 0 || digits.Len() > 5 || digits[0] == 48) { return 0; }
+    var value: int64 = 0;
+    for i in 0..digits.Len() {
+        const digit = digits[i] as int64;
+        if (digit < 48 || digit > 57) { return 0; }
+        value = value*10 + digit - 48;
+    }
+    if (value > 65535) { return 0; }
+    return value;
+}
+
+const MAX_RANGES = 64;
+
+// Store inclusive endpoint pairs, not one entry per port. A bad segment
+// invalidates the entire field, including any preceding valid ranges.
+pub fn Ports(text: string) -> List<int32> {
+    const invalid: List<int32> = List.New();
+    if (text == "" || text.Len() > MAX_RANGES*12-1) { return invalid; }
+    const terms = text.Replace(",","/").Split("/");
+    if (terms.Len() > MAX_RANGES) { return invalid; }
+    const ranges: List<int32> = List.New();
+    for i in 0..terms.Len() {
+        const pair = terms[i].Split("-");
+        if (pair.Len() < 1 || pair.Len() > 2) { return invalid; }
+        const lo = Port(pair[0]);
+        var hi = lo;
+        if (pair.Len() == 2) { hi = Port(pair[1]); }
+        if (lo == 0 || hi < lo) { return invalid; }
+        ranges.Push(lo as int32);
+        ranges.Push(hi as int32);
+    }
+    return ranges;
+}
+
+pub fn Contains(ranges: List<int32>, port: int64) -> bool {
+    if (port < 1 || port > 65535 || ranges.Len()%2 != 0) { return false; }
+    var i = 0;
+    while (i < ranges.Len()) {
+        if (port >= ranges.Get(i) && port <= ranges.Get(i+1)) { return true; }
+        i += 2;
+    }
+    return false;
+}
+
+// Patterns and DNS names have already been lowercased by the rule compiler
+// and the request canonicalizer. '*' crosses dots, so a literal label length
+// limit would not be a bound on the number of matching characters.
+pub fn ValidPattern(text: string) -> bool {
+    const p = text.AsBytes();
+    if (p.Len() == 0 || p.Len() > 253) { return false; }
+    for i in 0..p.Len() {
+        const c = p[i];
+        if (c == 46) {
+            if (i == 0 || i+1 == p.Len() || p[i-1] == 46) { return false; }
+        } else if (c == 45) {
+            if (i == 0 || i+1 == p.Len() || p[i-1] == 46 || p[i+1] == 46) { return false; }
+        } else if (c != 42 && c != 63 && !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Full-string glob. Only the most recent star needs a retry position; the
+// host retry position advances on every failure, without recursion or regex.
+pub fn Wildcard(pattern: string, host: string) -> bool {
+    const p = pattern.AsBytes();
+    const name = host.AsBytes();
+    if (p.Len() == 0 || p.Len() > 253 || name.Len() == 0 || name.Len() > 253) { return false; }
+    var i = 0;
+    var j = 0;
+    var star = -1;
+    var retry = 0;
+    while (j < name.Len()) {
+        if (i < p.Len() && p[i] == 42) {
+            star = i;
+            retry = j;
+            i += 1;
+        } else if (i < p.Len() && (p[i] == 63 || p[i] == name[j])) {
+            i += 1;
+            j += 1;
+        } else if (star >= 0) {
+            retry += 1;
+            j = retry;
+            i = star+1;
+        } else { return false; }
+    }
+    while (i < p.Len() && p[i] == 42) { i += 1; }
+    return i == p.Len();
+}
+
+@Test
+fn StrictPorts() {
+    AssertEq(Port("1"),1);
+    AssertEq(Port("65535"),65535);
+    const invalid = ["","0","01","00080","65536","999999","80 ","+1","-1","2.0","1e3","1a"];
+    for i in 0..invalid.Len() { AssertEq(Port(invalid[i]),0); }
+    const ports = Ports("80/443/8000-9000,65535");
+    AssertEq(ports.Len(),8);
+    AssertEq(ports.Get(4),8000);
+    AssertEq(ports.Get(5),9000);
+    Assert(Contains(ports,80) && Contains(ports,443) && Contains(ports,65535));
+    Assert(Contains(ports,8000) && Contains(ports,8521) && Contains(ports,9000));
+    Assert(!Contains(ports,7999) && !Contains(ports,9001) && !Contains(ports,0));
+    Assert(Contains(Ports("1-65535"),65535));
+    Assert(Contains(Ports("443-443"),443));
+}
+
+@Test
+fn RefusePartialRanges() {
+    const invalid = ["","/",",",",80","1/","1,","1//2","1/,3","1-","1--2","1-2-3","1/9-2","1/0","80, 443","80:90","80,09","80/65536","80/9-65536","0-1"];
+    for i in 0..invalid.Len() { AssertEq(Ports(invalid[i]).Len(),0); }
+    var full = "65534-65535";
+    for i in 1..64 { full += "/65534-65535"; }
+    AssertEq(Ports(full).Len(),128);
+    var small = "1";
+    for i in 1..65 { small += ",1"; }
+    AssertEq(Ports(small).Len(),0);
+}
+
+@Test
+fn DomainGlob() {
+    Assert(ValidPattern("*.srv-?.example"));
+    Assert(Wildcard("*.srv-?.example","deep.child.srv-9.example"));
+    Assert(Wildcard("x*y","xy"));
+    Assert(Wildcard("x**y*","x.y.a.y"));
+    Assert(Wildcard("*a?b*c","abbzabbbc"));
+    Assert(Wildcard("*","a.example"));
+    Assert(!Wildcard("?.example","ab.example"));
+    Assert(!Wildcard("*.example","example"));
+    Assert(!Wildcard("*.example","a.example.org"));
+    Assert(!Wildcard("host","myhost"));
+    Assert(!Wildcard("*a*a*a*a*a*a*a*a*a*b","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    const invalid = ["",".",".x","*.","a..b","x/y","x:80","x_b","[a]","a b","!","-x","x-.a","*.@b"];
+    for i in 0..invalid.Len() { Assert(!ValidPattern(invalid[i])); }
+    var pattern = "";
+    for i in 0..253 { pattern += "?"; }
+    Assert(ValidPattern(pattern));
+    Assert(!ValidPattern(pattern+"?"));
+}

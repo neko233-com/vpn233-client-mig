@@ -207,3 +207,27 @@ TUN 内核 helper SHALL 监控应用父进程与停止标记；应用正常退�
 
 - **WHEN** TUN 连接中用户退出 VPN233
 - **THEN** helper 在数秒内结束 mihomo，进程页再次打开时没有残留内核
+
+### Requirement: Wang 客户端沿用旧版桌面布局
+
+客户端 SHALL 提供中文抗锯齿文字、204 px 侧栏、模式切换、连接状态和订阅、节点、网络接管、代理模式、流量统计卡片。未实现的系统功能 MUST NOT 显示为已开启。客户端只构建一种外观。
+
+#### Scenario: 首次打开首页
+
+- **WHEN** 本地没有订阅
+- **THEN** 订阅和节点卡片显示中文空状态和导航操作，不展示模拟节点或流量
+
+### Requirement: In-process gateway lifecycle
+The desktop SHALL expose a process page representing one client process and its embedded proxy. It SHALL distinguish offline, starting, running and failed states, and show the active listener and connection count only from a running session.
+
+#### Scenario: Stop or exit
+- **WHEN** a user requests stopping the running gateway or exiting the application
+- **THEN** the desktop asks for confirmation, cancellation keeps the current session and confirmed stop leaves the client open
+
+#### Scenario: Restart
+- **WHEN** the user confirms restart with an active gateway and no pending configuration change
+- **THEN** the desktop stops and joins the old worker before starting a new one using the accepted in-memory configuration, and reports a bind failure without claiming success
+
+#### Scenario: Pending changes
+- **WHEN** the desktop has an unacknowledged configuration transaction
+- **THEN** the process page cannot interrupt that transaction with a restart or stop

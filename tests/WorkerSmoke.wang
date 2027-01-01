@@ -1,0 +1,236 @@
+// Drive the desktop worker on an ephemeral loopback port.
+import "../src/Worker.wang" as Worker;
+import "../src/Monitor.wang" as Monitor;
+
+fn tunnel(proxy: string, target: string) -> int64 {
+    const client = Net.TryTcpOpen(proxy, 500);
+    Assert(client > 0);
+    Net.SetTimeout(client, 1500);
+    Net.TcpSend(client, "CONNECT " + target + " HTTP/1.1\r\n\r\n");
+    AssertEq(Net.TcpRecv(client, 64), "HTTP/1.1 200 Connection Established\r\n\r\n");
+    return client;
+}
+
+fn observe(view: Monitor.Tracker, updates: Channel<string>, live: int32, closed: int32, bytes: int64) {
+    for i in 0..12 {
+        const packet = updates.Receive();
+        Assert(!packet.StartsWith("error:"));
+        view.Apply(packet);
+        if (view.live.Len() == live && view.closed.Len() == closed && view.up + view.down == bytes) { return; }
+    }
+    Assert(false);
+}
+
+fn ended(socket: int64) {
+    const buf = Bytes.New(1);
+    AssertEq(Net.TryTcpRecvInto(socket, buf, 0, 1), 0);
+    Net.Close(socket);
+}
+
+fn denied(address: string) {
+    const fd = Net.TryTcpOpen(address,1000);
+    Assert(fd > 0);
+    Net.SetTimeout(fd,1500);
+    Net.TcpSend(fd,"CONNECT deny.test:443 HTTP/1.1\r\n\r\n");
+    var response = "";
+    while (response.Len() < 12) {
+        const chunk = Net.TcpRecv(fd,64);
+        Assert(chunk != "");
+        response += chunk;
+    }
+    Assert(response.StartsWith("HTTP/1.1 403"));
+    Net.Close(fd);
+}
+
+fn levelSmoke(level: string) {
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const port = address.Split(":")[1];
+    const text = "mixed-port: {port}\nrules:\n  - DOMAIN,other.test,REJECT\n  - MATCH,REJECT\n";
+    const commands: Channel<int64> = Channel.Create(2);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const task = Worker.LaunchWithLevel(Worker.Pack(text,"","",0,"rule"),commands,updates,changes,level);
+    observe(view,updates,0,0,0);
+    denied(address);
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) { view.Apply(updates.Receive()); }
+    const lines = view.logs.Join("|");
+    if (level == "silent" || level == "error") { AssertEq(lines,""); }
+    if (level == "warning") { AssertEq(lines,"Reject deny.test:443 : MATCH,REJECT"); }
+    if (level == "debug") {
+        Assert(lines.Contains("Rule #2 TCP CONNECT"));
+        Assert(lines.Contains("Reject deny.test:443 : MATCH,REJECT"));
+        Assert(lines.Contains("Listener stopped"));
+    }
+}
+
+// Keep updating the same view while waiting for a control reply. A snapshot
+// already in flight when the user changed the threshold is still valid.
+fn expect(view: Monitor.Tracker, updates: Channel<string>, reply: string) {
+    const until = Time.NowUs()+3000000;
+    while (Time.NowUs() < until) {
+        if (updates.Len() == 0) { Time.SleepMs(1); continue; }
+        const packet = updates.Receive();
+        if (packet == reply) { return; }
+        Assert(!packet.StartsWith("error:") && !packet.StartsWith("level:"));
+        Assert(packet != "applied" && !packet.StartsWith("refused:"));
+        view.Apply(packet);
+    }
+    Panic("Missing worker acknowledgement");
+}
+
+fn liveLevels() {
+    const target = Net.TcpListen("127.0.0.1:0");
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const port = address.Split(":")[1];
+    const text = "mixed-port: {port}\nrules:\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n";
+    const initial = Worker.Pack(text,"","",0,"rule");
+    const commands: Channel<int64> = Channel.Create(8);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const task = Worker.LaunchLive(initial,commands,updates,changes);
+    observe(view,updates,0,0,0);
+    const client = tunnel(address,Net.LocalAddr(target));
+    const server = Net.TcpAccept(target);
+    Net.SetTimeout(server,1500);
+    observe(view,updates,1,0,0);
+    const id = view.live.Get(0).id;
+    const history = view.logs.Join("|");
+    Assert(history.Contains("Open #"));
+
+    // Hold the normal slot full. All three commands must be consumed
+    // without waiting on the reader or taking over the terminal slot.
+    const until = Time.NowUs()+3000000;
+    while (updates.Len() == 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    AssertEq(updates.Len(),1);
+    commands.Send(Worker.LevelCommand("warning"));
+    commands.Send(Worker.LevelCommand("debug"));
+    commands.Send(Worker.LevelCommand("silent"));
+    while (commands.Len() > 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    AssertEq(commands.Len(),0);
+    AssertEq(updates.Len(),1);
+    expect(view,updates,"level:silent");
+    changes.Send(initial);
+    expect(view,updates,"applied");
+    commands.Send(-8);
+    denied(address);
+    Net.TcpSend(client,"abc");
+    AssertEq(Net.TcpRecv(server,3),"abc");
+    observe(view,updates,1,0,3);
+    AssertEq(view.logs.Join("|"),history);
+    AssertEq(view.live.Get(0).id,id);
+    AssertEq(view.live.Get(0).up,3);
+
+    commands.Send(Worker.LevelCommand("debug"));
+    expect(view,updates,"level:debug");
+    denied(address);
+    Net.TcpSend(server,"de");
+    AssertEq(Net.TcpRecv(client,2),"de");
+    observe(view,updates,1,0,5);
+    AssertEq(view.live.Get(0).id,id);
+    AssertEq(view.live.Get(0).up,3);
+    AssertEq(view.live.Get(0).down,2);
+    const lines = view.logs.Join("|");
+    Assert(lines.StartsWith(history));
+    Assert(lines.Contains("Rule #1 TCP CONNECT"));
+    Assert(lines.Contains("Reject deny.test:443 : DOMAIN,deny.test,REJECT"));
+
+    // No reader left. Even an undelivered level change must not block Stop.
+    commands.Send(Worker.LevelCommand("silent"));
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) {
+        const packet = updates.Receive();
+        if (packet != "level:silent") { view.Apply(packet); }
+    }
+    AssertEq(view.live.Len(),0);
+    AssertEq(view.closed.Len(),1);
+    AssertEq(view.closed.Get(0).id,id);
+    AssertEq(view.logs.Join("|"),lines);
+    ended(server);
+    ended(client);
+    Net.Close(target);
+    Io.Println("Desktop worker: live thresholds, coalesced acknowledgements, retained tunnel and counters passed");
+}
+
+fn main() {
+    const target = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(target);
+    const reserve = Net.TcpListen("127.0.0.1:0");
+    const proxy = Net.LocalAddr(reserve);
+    const port = proxy.Split(":")[1];
+    Net.Close(reserve);
+    const commands: Channel<int64> = Channel.Create(8);
+    const updates = Worker.Updates();
+    const task = Worker.Launch("mixed-port: {port}\nrules:\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n", "", "", commands, updates);
+    const view = Monitor.New();
+    observe(view, updates, 0, 0, 0);
+    denied(proxy);
+
+    const a = tunnel(proxy, address);
+    const first = Net.TcpAccept(target);
+    const b = tunnel(proxy, address);
+    const second = Net.TcpAccept(target);
+    Net.SetTimeout(first, 1500);
+    Net.SetTimeout(second, 1500);
+    Net.TcpSend(a, "abc");
+    AssertEq(Net.TcpRecv(first, 3), "abc");
+    Net.TcpSend(first, "12345");
+    AssertEq(Net.TcpRecv(a, 5), "12345");
+    observe(view, updates, 2, 0, 8);
+    const id = view.live.Get(0).id;
+    Assert(view.logs.Join("|").Contains("Reject deny.test"));
+    commands.Send(id);
+    observe(view, updates, 1, 1, 8);
+    const row = view.closed.Get(0);
+    AssertEq(row.id, id);
+    AssertEq(row.up, 3);
+    AssertEq(row.down, 5);
+    AssertEq(row.target, address);
+    AssertEq(row.rule, "MATCH,DIRECT");
+    AssertEq(row.route, "DIRECT");
+    Assert(row.ended >= row.started);
+    ended(a);
+    ended(first);
+    commands.Send(id);
+    observe(view, updates, 1, 1, 8);
+    Net.TcpSend(b, "still alive");
+    AssertEq(Net.TcpRecv(second, 12), "still alive");
+    commands.Send(Worker.CloseAll);
+    observe(view, updates, 0, 2, 19);
+    ended(b);
+    ended(second);
+
+    const c = tunnel(proxy, address);
+    const last = Net.TcpAccept(target);
+    Net.SetTimeout(last, 1500);
+    // No consumer during shutdown. The worker must still be able to flush.
+    Time.SleepMs(250);
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) { view.Apply(updates.Receive()); }
+    AssertEq(view.closed.Len(), 3);
+    AssertEq(view.live.Len(), 0);
+    AssertEq(view.up, 14);
+    AssertEq(view.down, 5);
+    ended(c);
+    ended(last);
+    Net.Close(target);
+    const rebound = Net.TryTcpListen(proxy);
+    Assert(Result.IsOk(rebound));
+    Net.Close(Result.UnwrapOr(rebound, 0 as int64));
+    Io.Println("Desktop worker: directional counters, history, stale ID, close all, final flush passed");
+    levelSmoke("silent");
+    levelSmoke("error");
+    levelSmoke("warning");
+    levelSmoke("debug");
+    Io.Println("Desktop worker: diagnostic levels and rule trace passed");
+    liveLevels();
+}

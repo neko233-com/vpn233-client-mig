@@ -1,0 +1,77 @@
+// Run on a native desktop host. Non-activating test surface, no listener or user data.
+import "../src/Desktop.wang" as Desktop;
+import "../src/Catalog.wang" as Catalog;
+import Binary;
+import Checksum;
+
+fn main() {
+    const ui = Desktop.Open(false);
+    Assert(ui.Available());
+    AssertEq(Catalog.PageCount,11);
+    var ok = true;
+    const day = ui.Draw();
+    for theme in 0..2 {
+        ui.options.Set(theme == 1,"info");
+        for page in 0..Catalog.PageCount {
+            ui.Select(page);
+            if (ui.Tick(false) == "error") { ok = false; break; }
+            const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
+            if (info.Len() != 80 || Binary.read_le(info,32,8) != theme*Catalog.PageCount+page+1) { ok = false; break; }
+        }
+        if (!ok) { break; }
+    }
+    if (ok) {
+        ui.Select(0);
+        const night = ui.Draw();
+        AssertEq(Checksum.crc32(day.pixels),Checksum.crc32(night.pixels));
+        Assert(day.colors[0] != night.colors[0] && day.colors[2] != night.colors[2]);
+        ui.Select(6);
+        ui.workspace.Choose(6,ui.workspace.Hit(6,720,105),false);
+        Assert(ui.workspace.EditingFile() && ui.workspace.Input(6,"New local node"));
+        AssertEq(ui.Tick(false),"");
+        Assert(ui.workspace.Key(6,27,false) && !ui.workspace.Modal() && !ui.workspace.state.Busy());
+        const text = r#"proxies:
+  - {name: Tokyo, type: http, server: localhost, port: 8110}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8111, udp: true}
+proxy-groups:
+  - {name: Region, type: select, proxies: [Pool, REJECT]}
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [Tokyo, Tokyo B]}
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,53/443)),REJECT
+  - DOMAIN-WILDCARD,*.test,DIRECT
+  - MATCH,Region
+"#;
+        ui.workspace.state.Open("sample.yaml",text,"","127.0.0.1:10005,127.0.0.1:10006,127.0.0.1:10007");
+        ui.Select(7);
+        if (ui.Tick(false) == "error" || ui.workspace.editor.text != ui.workspace.state.book.resolver) { ok = false; }
+        ui.Select(1);
+        ui.workspace.Choose(1,232,false);
+        if (ui.workspace.state.failed || ui.Tick(false) == "error") { ok = false; }
+        ui.workspace.Choose(1,ui.workspace.Hit(1,275,249),false);
+        AssertEq(ui.workspace.Hit(1,500,175),0);
+        ui.dirty = true;
+        if (ui.Tick(false) == "error") { ok = false; }
+        ui.Select(9);
+        if (ui.workspace.atlas.Count() != 1 || ui.Tick(false) == "error") { ok = false; }
+        ui.workspace.atlas.Press(458,344);
+        Assert(ui.workspace.atlas.Move(680,344));
+        ui.workspace.ReleaseMap(680,344,false);
+        ui.dirty = true;
+        if (ui.Tick(false) == "error") { ok = false; }
+        ui.Select(2);
+        const original = Checksum.crc32(ui.Draw().pixels);
+        ui.workspace.Choose(2,ui.workspace.Hit(2,718,104),false);
+        Assert(original != Checksum.crc32(ui.Draw().pixels));
+        if (ui.Tick(false) == "error") { ok = false; }
+        ui.workspace.Choose(2,ui.workspace.Hit(2,399,191),false);
+        Assert(ui.workspace.Modal());
+        ui.dirty = true;
+        if (ui.Tick(false) == "error") { ok = false; }
+        Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
+        const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 2*Catalog.PageCount+8) { ok = false; }
+    }
+    ui.Close();
+    Assert(ok);
+    Io.Println("Native window: eleven pages in light and dark, process control, local node form, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
+}

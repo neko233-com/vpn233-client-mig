@@ -1,0 +1,291 @@
+// HTTP/1.1 TLS 1.3 over one caller-owned socket. All record processing,
+// certificate verification and session keys stay inside the Wang runtime.
+import Binary;
+
+const WINDOW = 16384;
+
+pub fn ValidName(name: string) -> bool {
+    const raw = Bytes.FromString(name);
+    if (raw.Len() < 1 || raw.Len() > 253) { return false; }
+    var label = 0;
+    for i in 0..raw.Len() {
+        const ch = raw[i];
+        if (ch == 46) {
+            if (label == 0 || raw[i-1] == 45) { return false; }
+            label = 0;
+        } else {
+            if (ch == 45) {
+                if (label == 0) { return false; }
+            } else if (!(ch >= 48 && ch <= 57 || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122)) {
+                return false;
+            }
+            label += 1;
+            if (label > 63) { return false; }
+        }
+    }
+    return label > 0 && raw[raw.Len()-1] != 45;
+}
+
+// Monotonic clock, not the wall-clock epoch provided by Time.NowMs().
+pub fn NowMs() -> int64 { return Time.NowUs() / 1000; }
+
+fn remaining(deadline: int64) -> int32 {
+    const now = NowMs();
+    if (now < 0 || deadline <= now || deadline-now > 60000) { return 0; }
+    if (deadline-now > 1000) { return 1000; }
+    return (deadline-now) as int32;
+}
+
+// Validate the caller's whole requested range before narrowing one host call.
+fn window(size: int32, offset: int32, count: int32) -> int32 {
+    if (offset < 0 || count < 1 || offset > size || count > size-offset) { return 0; }
+    if (count > WINDOW) { return WINDOW; }
+    return count;
+}
+
+fn failed(status: int32) -> bool { return status < 0 || status % 32 >= 16; }
+fn established(status: int32) -> bool { return !failed(status) && status % 4 == 2; }
+fn wantsRead(status: int32) -> bool { return status % 8 >= 4 && status < 32; }
+fn wantsWrite(status: int32) -> bool { return status % 16 >= 8; }
+
+pub class Stream {
+    fd: int64;
+    ok: bool;
+    error: string;
+    private session: int64;
+    private plain: bytes;
+    private input: bytes;
+    private output: bytes;
+    private poll: bytes;
+    private first: int32;
+    private last: int32;
+    private sent: int32;
+    private queued: int32;
+    private sealed: bool;
+    private progress: bool;
+
+    fn release() {
+        self.ok = false;
+        if (self.session > 0) {
+            Net.TlsCloseSession(self.session);
+            self.session = 0;
+        }
+    }
+
+    fn fail(reason: string) -> bool {
+        if (self.error == "") { self.error = reason; }
+        self.release();
+        return false;
+    }
+
+    // A short TCP write keeps its exact unsent suffix; drain another TLS
+    // record only when all pending ciphertext has been accepted by TCP.
+    fn flush() -> bool {
+        for turn in 0..8 {
+            if (self.sent == self.queued) {
+                const n = Net.TlsDrain(self.session, self.output, 0, WINDOW);
+                if (n == -1) { return true; }
+                if (n <= 0) { return self.fail("tls drain failed"); }
+                self.sent = 0;
+                self.queued = n;
+                self.progress = true;
+            }
+            const wrote = Net.TryTcpSendWindow(self.fd, self.output, self.sent, self.queued-self.sent);
+            if (wrote == -1) { return true; }
+            if (wrote <= 0) { return self.fail("tls socket write failed"); }
+            self.sent += wrote;
+            self.progress = true;
+        }
+        return true;
+    }
+
+    fn feed() -> bool {
+        for turn in 0..4 {
+            const state = Net.TlsStatus(self.session);
+            if (failed(state)) { return self.fail("tls peer rejected"); }
+            // Let the consumer drain plaintext before requesting more records.
+            if (!wantsRead(state)) { return true; }
+            if (self.first == self.last) {
+                const got = Net.TryTcpRecvInto(self.fd, self.input, 0, WINDOW);
+                if (got == -1) { return true; }
+                if (got < 0) { return self.fail("tls socket read failed"); }
+                if (got == 0) {
+                    if (Net.TlsTransportEof(self.session) != 1) { return self.fail("truncated tls stream"); }
+                    return true;
+                }
+                self.first = 0;
+                self.last = got;
+                self.progress = true;
+            }
+            const used = Net.TlsFeed(self.session, self.input, self.first, self.last-self.first);
+            if (used == -1) { return true; }
+            if (used <= 0) { return self.fail("tls peer rejected"); }
+            self.first += used;
+            self.progress = true;
+        }
+        return true;
+    }
+
+    // One bounded round of nonblocking I/O. No application byte is read or
+    // written here, even if the peer's first flight contains application data.
+    pub fn Pump() -> bool {
+        self.progress = false;
+        if (self.session <= 0 || !self.flush() || !self.feed()) { return false; }
+        return self.flush();
+    }
+
+    pub fn Interest() -> int32 {
+        if (self.session <= 0) { return 0; }
+        const status = Net.TlsStatus(self.session);
+        if (failed(status)) { return 0; }
+        var interest: int32 = 0;
+        if (wantsRead(status) && self.first == self.last) { interest += 1; }
+        if (wantsWrite(status) || self.sent < self.queued) { interest += 2; }
+        return interest;
+    }
+
+    pub fn Flushed() -> bool {
+        if (self.session <= 0 || self.sent != self.queued) { return false; }
+        const state = Net.TlsStatus(self.session);
+        return !failed(state) && !wantsWrite(state);
+    }
+
+    // A prior pump that consumed bytes may have left more immediately usable
+    // data. Do not sleep waiting for a fresh edge while local work is possible.
+    fn wait(deadline: int64) -> bool {
+        const timeout = remaining(deadline);
+        if (timeout == 0) { return self.fail("tls timeout"); }
+        if (self.progress) { return true; }
+        const interest = self.Interest();
+        if (interest == 0) { return self.fail("tls stalled"); }
+        self.poll[8] = interest;
+        const ready = Net.TcpPoll(self.poll, 0, 1, timeout);
+        if (ready < 0 || self.poll[12] >= 16) { return self.fail("tls socket unavailable"); }
+        return true;
+    }
+
+    fn prepare() {
+        self.plain = Bytes.New(WINDOW);
+        self.input = Bytes.New(WINDOW);
+        self.output = Bytes.New(WINDOW);
+        self.poll = Bytes.New(16);
+        Binary.write_le(self.poll, 0, 8, self.fd);
+        Net.TcpSetNonblocking(self.fd, true);
+    }
+
+    // One bounded round. The synchronous wrapper alone may poll for progress.
+    pub fn AdvanceHandshake(deadlineMs: int64) -> int32 {
+        if (self.session <= 0) { return -1; }
+        if (self.ok) { return 1; }
+        if (remaining(deadlineMs) == 0) { self.fail("tls timeout"); return -1; }
+        if (!self.Pump()) { return -1; }
+        const state = Net.TlsStatus(self.session);
+        if (failed(state)) { self.fail("tls handshake failed"); return -1; }
+        if (remaining(deadlineMs) == 0) { self.fail("tls timeout"); return -1; }
+        if (established(state) && self.Flushed()) {
+            self.ok = true;
+            return 1;
+        }
+        return 0;
+    }
+
+    fn handshake(deadline: int64) {
+        while (self.AdvanceHandshake(deadline) == 0) {
+            if (!self.wait(deadline)) { return; }
+        }
+    }
+
+    // -1: backpressure, -2: error. Zero is only an authenticated read EOF.
+    pub fn TryRead(dst: bytes, offset: int32, count: int32) -> int32 {
+        const n = window(dst.Len(), offset, count);
+        if (!self.ok || self.session <= 0 || n == 0) { return -2; }
+        const got = Net.TlsRead(self.session, self.plain, 0, n);
+        if (got > 0 && !Binary.copy(dst, offset, self.plain, 0, got)) {
+            self.fail("invalid tls read window");
+            return -2;
+        }
+        if (got < -1) { self.fail("tls read failed"); }
+        return got;
+    }
+
+    pub fn TryWrite(src: bytes, offset: int32, count: int32) -> int32 {
+        const n = window(src.Len(), offset, count);
+        if (!self.ok || self.session <= 0 || self.sealed || n == 0) { return -2; }
+        const used = Net.TlsWrite(self.session, src, offset, n);
+        if (used < -1) { self.fail("tls write failed"); }
+        return used;
+    }
+
+    pub fn ReadSome(dst: bytes, offset: int32, count: int32, deadlineMs: int64) -> int32 {
+        if (!self.ok || window(dst.Len(), offset, count) == 0) { return -2; }
+        while (remaining(deadlineMs) > 0) {
+            const got = self.TryRead(dst, offset, count);
+            if (got != -1) { return got; }
+            if (!self.Pump()) { return -2; }
+            if (!self.progress && !self.wait(deadlineMs)) { return -2; }
+        }
+        self.fail("tls timeout");
+        return -2;
+    }
+
+    pub fn WriteAll(data: bytes, deadlineMs: int64) -> bool {
+        if (!self.ok || self.sealed) { return false; }
+        var at: int32 = 0;
+        while (remaining(deadlineMs) > 0) {
+            if (at < data.Len()) {
+                const n = self.TryWrite(data, at, data.Len()-at);
+                if (n < -1) { return false; }
+                if (n > 0) { at += n; }
+            }
+            if (!self.Pump()) { return false; }
+            if (at == data.Len() && self.Flushed()) { return true; }
+            if (!self.wait(deadlineMs)) { return false; }
+        }
+        return self.fail("tls timeout");
+    }
+
+    pub fn ShutdownWrite() -> bool {
+        if (!self.ok) { return false; }
+        if (!self.sealed) {
+            if (Net.TlsCloseNotify(self.session) != 1) { return self.fail("tls close failed"); }
+            self.sealed = true;
+        }
+        return self.flush();
+    }
+
+    // The caller retains exclusive ownership of fd, even on handshake failure.
+    // For graceful shutdown, call ShutdownWrite and pump to Flushed first.
+    pub fn Close() {
+        if (self.ok && !self.sealed) { self.ShutdownWrite(); }
+        self.release();
+    }
+}
+
+pub fn Empty() -> Stream {
+    return new Stream {
+        fd:0, ok:false, error:"", session:0, plain:Bytes.New(0), input:Bytes.New(0), output:Bytes.New(0),
+        poll:Bytes.New(0), first:0, last:0, sent:0, queued:0, sealed:false, progress:false
+    };
+}
+
+// Wang 1.1.0 registers the ALPN HTTP/1.1 CA constructor on native AOT only.
+// The application supplies and owns the result of Net.TlsClientConfig(der).
+// This stream owns its TLS session, never the config or the socket.
+pub fn Begin(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream {
+    const s = Empty();
+    s.fd = fd;
+    if (fd <= 0 || !ValidName(name) || config <= 0 || remaining(deadlineMs) == 0) {
+        s.fail("invalid tls parameters");
+        return s;
+    }
+    s.session = Net.TlsOpenClient(config, name);
+    if (s.session <= 0) { s.fail("tls session unavailable"); return s; }
+    s.prepare();
+    return s;
+}
+
+pub fn Open(fd: int64, name: string, config: int64, deadlineMs: int64) -> Stream {
+    const s = Begin(fd,name,config,deadlineMs);
+    if (s.error == "") { s.handshake(deadlineMs); }
+    return s;
+}

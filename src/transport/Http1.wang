@@ -1,0 +1,263 @@
+// One response per instance. No URL, request bytes or network handles here.
+import Binary;
+
+const HEAD_LIMIT = 16384;
+const META_LIMIT = 65536;
+const BODY_LIMIT = 262144;
+const STATUS = 0;
+const FIELDS = 1;
+const FIXED = 2;
+const UNTIL_EOF = 3;
+const CHUNK_SIZE = 4;
+const CHUNK_DATA = 5;
+const CHUNK_END = 6;
+const TRAILERS = 7;
+
+fn token(c: int32) -> bool {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return true; }
+    return c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 ||
+    c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+}
+
+// Both input formats are ASCII, unsigned and limited before multiplication.
+fn number(data: bytes, n: int32, base: int32, ceiling: int32) -> int32 {
+    if (n < 1) { return -1; }
+    var value: int32 = 0;
+    for i in 0..n {
+        const c = data[i] as int32;
+        var digit = c - 48;
+        if (base == 16 && c >= 65 && c <= 70) { digit = c - 55; }
+        else if (base == 16 && c >= 97 && c <= 102) { digit = c - 87; }
+        else if (c < 48 || c > 57) { return -1; }
+        value = value * base + digit;
+        if (value > ceiling) { return -1; }
+    }
+    return value;
+}
+
+// Validate but never interpret chunk extensions. Input already excludes CTLs.
+fn extensions(line: bytes, start: int32, n: int32) -> bool {
+    var i = start;
+    while (i < n) {
+        if (line[i] != 59) { return false; }
+        i += 1;
+        const name = i;
+        while (i < n && token(line[i] as int32)) { i += 1; }
+        if (i == name) { return false; }
+        if (i < n && line[i] == 61) {
+            i += 1;
+            if (i < n && line[i] == 34) {
+                i += 1;
+                while (i < n && line[i] != 34) {
+                    if (line[i] == 92) { i += 1; }
+                    i += 1;
+                }
+                if (i >= n) { return false; }
+                i += 1;
+            } else {
+                const value = i;
+                while (i < n && token(line[i] as int32)) { i += 1; }
+                if (i == value) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+pub class Response {
+    done: bool;
+    error: string;
+    status: int32;
+    usage: string;
+    body: bytes;
+    private limit: int32;
+    private connect: bool;
+    private legacy: bool;
+    private state: int32;
+    private line: bytes;
+    private length: int32;
+    private cr: bool;
+    private headerBytes: int32;
+    private metaBytes: int32;
+    private remaining: int32;
+    private chunked: bool;
+    private encoded: bool;
+    private buffer: bytes;
+    private used: int32;
+
+    fn fail(code: string) {
+        self.error = code;
+        self.done = false;
+        self.usage = "";
+        self.body = b"";
+        self.buffer = b"";
+        self.line = b"";
+    }
+
+    fn complete() {
+        self.body = self.buffer.Slice(0, self.used);
+        self.done = true;
+        self.buffer = b"";
+        self.line = b"";
+    }
+
+    fn statusLine() {
+        const n = self.length;
+        const data = self.line;
+        if (n < 12 || (n > 12 && data[12] != 32)) { self.fail("invalid status"); return; }
+        const proto = data.Slice(0, 9).AsString();
+        if (proto != "HTTP/1.1 " && proto != "HTTP/1.0 ") { self.fail("invalid protocol"); return; }
+        self.legacy = proto == "HTTP/1.0 ";
+        self.status = number(data.Slice(9, 12), 3, 10, 599);
+        if (self.status < 100) { self.fail("invalid status"); return; }
+        if (self.status < 200 || self.status >= 300 || (!self.connect && self.status != 200)) {
+            self.fail("unexpected status");
+            return;
+        }
+        self.state = FIELDS;
+    }
+
+    fn field(trailer: bool) {
+        const data = self.line;
+        const n = self.length;
+        var colon: int32 = 0;
+        while (colon < n && token(data[colon] as int32)) { colon += 1; }
+        if (colon == 0 || colon == n || data[colon] != 58) { self.fail("invalid field"); return; }
+        const name = data.Slice(0, colon).AsString().ToLower();
+        var start = colon + 1;
+        var end = n;
+        while (start < end && (data[start] == 32 || data[start] == 9)) { start += 1; }
+        while (end > start && (data[end-1] == 32 || data[end-1] == 9)) { end -= 1; }
+        const value = data.Slice(start, end).AsString();
+        if (trailer) {
+            if (name == "content-length" || name == "transfer-encoding" || name == "content-encoding" ||
+            name == "subscription-userinfo" || name == "trailer" || name == "connection" || name == "host") {
+                self.fail("forbidden trailer");
+            }
+            return;
+        }
+        if (name == "content-length") {
+            if (self.remaining >= 0 || self.chunked) { self.fail("ambiguous framing"); return; }
+            const raw = Bytes.FromString(value);
+            self.remaining = number(raw, raw.Len(), 10, self.limit);
+            if (self.remaining < 0) { self.fail("invalid or excessive length"); }
+        } else if (name == "transfer-encoding") {
+            if (self.legacy || self.remaining >= 0 || self.chunked || value.ToLower() != "chunked") {
+                self.fail("ambiguous framing");
+                return;
+            }
+            self.chunked = true;
+        } else if (name == "content-encoding") {
+            if (self.encoded || value.ToLower() != "identity") { self.fail("unsupported content encoding"); }
+            self.encoded = true;
+        } else if (name == "subscription-userinfo") {
+            if (self.usage != "" || value == "" || value.Len() > 1024) { self.fail("invalid usage"); return; }
+            self.usage = value;
+        }
+    }
+
+    fn beginBody() {
+        if (self.connect) {
+            if (self.chunked || self.remaining > 0) { self.fail("unexpected tunnel framing"); return; }
+            self.complete();
+            return;
+        }
+        if (self.chunked) { self.state = CHUNK_SIZE; }
+        else if (self.remaining < 0) { self.state = UNTIL_EOF; }
+        else if (self.remaining == 0) { self.complete(); return; }
+        else { self.state = FIXED; }
+        var capacity = self.limit;
+        if (self.state == FIXED) { capacity = self.remaining; }
+        self.buffer = Bytes.New(capacity);
+    }
+
+    fn endLine() {
+        if (self.state == STATUS) { self.statusLine(); }
+        else if (self.state == FIELDS || self.state == TRAILERS) {
+            if (self.length > 0) { self.field(self.state == TRAILERS); }
+            else if (self.state == TRAILERS) { self.complete(); }
+            else { self.beginBody(); }
+        } else if (self.state == CHUNK_SIZE) {
+            var end: int32 = 0;
+            while (end < self.length && self.line[end] != 59) { end += 1; }
+            self.remaining = number(self.line, end, 16, self.limit - self.used);
+            if (self.remaining < 0 || !extensions(self.line, end, self.length)) {
+                self.fail("invalid or excessive chunk");
+            } else if (self.remaining == 0) { self.state = TRAILERS; }
+            else { self.state = CHUNK_DATA; }
+        } else if (self.state == CHUNK_END) {
+            if (self.length != 0) { self.fail("invalid chunk ending"); }
+            else { self.state = CHUNK_SIZE; }
+        }
+        self.length = 0;
+    }
+
+    fn metadata(c: int32) {
+        if (self.state == STATUS || self.state == FIELDS || self.state == TRAILERS) {
+            self.headerBytes += 1;
+            if (self.headerBytes > HEAD_LIMIT) { self.fail("headers too large"); return; }
+        } else {
+            self.metaBytes += 1;
+            if (self.metaBytes > META_LIMIT) { self.fail("excessive chunk framing"); return; }
+        }
+        if (self.cr) {
+            self.cr = false;
+            if (c != 10) { self.fail("expected LF"); return; }
+            self.endLine();
+        } else if (c == 13) { self.cr = true; }
+        else if (self.length == HEAD_LIMIT || c > 126 || (c < 32 && c != 9) || self.state == CHUNK_END) {
+            self.fail("invalid line");
+        } else {
+            self.line[self.length] = c;
+            self.length += 1;
+        }
+    }
+
+    // The caller must pass a single response only. For CONNECT feed exactly
+    // one byte at a time until done, leaving all tunnel data in the transport.
+    pub fn Feed(data: bytes, count: int32) {
+        if (self.error != "") { return; }
+        if (count < 0 || count > data.Len()) { self.fail("invalid input range"); return; }
+        var at: int32 = 0;
+        while (at < count && self.error == "") {
+            if (self.done) { self.fail("trailing data"); return; }
+            if (self.state == FIXED || self.state == CHUNK_DATA || self.state == UNTIL_EOF) {
+                var take = count - at;
+                if (self.state != UNTIL_EOF && take > self.remaining) { take = self.remaining; }
+                if (take > self.limit - self.used || !Binary.copy(self.buffer, self.used, data, at, take)) {
+                    self.fail("body too large");
+                    return;
+                }
+                self.used += take;
+                at += take;
+                if (self.state != UNTIL_EOF) {
+                    self.remaining -= take;
+                    if (self.remaining == 0) {
+                        if (self.state == FIXED) { self.complete(); }
+                        else { self.state = CHUNK_END; }
+                    }
+                }
+            } else {
+                self.metadata(data[at] as int32);
+                at += 1;
+            }
+        }
+    }
+
+    // Only an authenticated end-of-stream can complete a close-delimited body.
+    pub fn Finish() {
+        if (self.done || self.error != "") { return; }
+        if (self.state == UNTIL_EOF) { self.complete(); }
+        else { self.fail("truncated response"); }
+    }
+}
+
+pub fn New(limit: int32, connect: bool) -> Response {
+    const response = new Response {
+        done:false, error:"", status:0, usage:"", body:b"", limit:limit, connect:connect,
+        state:STATUS, legacy:false, line:Bytes.New(HEAD_LIMIT), length:0, cr:false, headerBytes:0,
+        metaBytes:0, remaining:-1, chunked:false, encoded:false, buffer:b"", used:0
+    };
+    if (limit < 0 || limit > BODY_LIMIT) { response.fail("invalid body limit"); }
+    return response;
+}

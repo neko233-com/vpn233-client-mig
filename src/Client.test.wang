@@ -1,0 +1,88 @@
+import "Gateway.wang" as Gateway;
+import "Desktop.wang" as Desktop;
+import "Input.wang" as Input;
+import "Refresh.wang" as Refresh;
+
+@Test
+fn invalidPolicyDoesNotStart() {
+    const broken = Gateway.Prepare("rules:\n  - MATCH,DIRECT\n  - BAD,example.org,DIRECT\n", "", "");
+    Assert(!broken.Start());
+    AssertEq(broken.listener, 0);
+    AssertEq(broken.plan.Route("example.org"), "REJECT");
+    Assert(!Gateway.Prepare("rules:\n  - MATCH,PROXY\n", "", "").Start());
+    Assert(!Gateway.Prepare("rules:\n  - MATCH,DIRECT\n", "", "not-an-ip").Start());
+}
+
+@Test
+fn preventSelfDial() {
+    const text = "mixed-port: 17770\nproxies:\n  - name: loop\n    type: http\n    server: localhost\n    port: 17770\nrules:\n  - MATCH,PROXY\n";
+    Assert(!Gateway.Prepare(text, "", "").Start());
+}
+
+@Test
+fn listenerLifecycle() {
+    const cfg = "rules:\n  - MATCH,REJECT\n";
+    const service = Gateway.Prepare(cfg, "", "");
+    service.config.listen = 0;
+    Assert(service.Start());
+    const addr = Net.LocalAddr(service.listener);
+    const port = ParseI64(addr.Split(":")[1]);
+    const other = Gateway.Prepare(cfg, "", "");
+    other.config.listen = port;
+    Assert(!other.Start());
+    const client = Net.TcpConnect(addr);
+    Net.SetTimeout(client, 1000);
+    // Accept readiness and request readability can arrive in different polls.
+    // Force that path instead of assuming an entire CONNECT fits in one Step.
+    Net.TcpSend(client, "CONNE");
+    const until = Time.NowMs()+2000;
+    while (service.pending.Len() == 0 && Time.NowMs() < until) {
+        Assert(service.Step(50));
+    }
+    AssertEq(service.pending.Len(),1);
+    Net.TcpSend(client, "CT example.org:443 HTTP/1.1\r\n\r\n");
+    while (service.pending.Len() > 0 && Time.NowMs() < until) {
+        Assert(service.Step(50));
+    }
+    AssertEq(service.pending.Len(),0);
+    var response = "";
+    while (response.Len() < 12 && Time.NowMs() < until) {
+        const chunk = Net.TcpRecv(client,64);
+        if (chunk == "") { break; }
+        response += chunk;
+    }
+    Assert(response.StartsWith("HTTP/1.1 403"));
+    AssertEq(service.streams.Len(), 0);
+    Net.Close(client);
+    service.Close();
+    service.Close();
+    Assert(!service.Step(0));
+}
+
+@Test
+fn badOptions() {
+    const args: List<string> = List.New();
+    Assert(Input.Load(args, 0).error != "");
+    args.Push("none");
+    args.Push("--node");
+    AssertEq(Input.Load(args, 0).error, "missing option value");
+    args.Push("example");
+    args.Push("--node");
+    args.Push("other");
+    AssertEq(Input.Load(args, 0).error, "unexpected or repeated option");
+}
+
+@Test
+fn RestrictedBuildRejectsTlsWithoutDialing() {
+    const profile = "proxies:\n  - name: secure\n    type: https\n    server: localhost\n    port: 443\nrules:\n  - MATCH,PROXY\n";
+    const ordinary = Gateway.Prepare(profile, "", "");
+    Assert(!ordinary.Start());
+    AssertEq(ordinary.listener, 0);
+    Assert(ordinary.error.Contains("TLS"));
+    const args: List<string> = List.New();
+    args.Push("descriptor.source");
+    args.Push("--subscription");
+    Assert(Input.Load(args, 0).error.Contains("--ca"));
+    args.Push("--subscription");
+    Assert(Input.Load(args, 0).error != "");
+}

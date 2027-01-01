@@ -1,0 +1,411 @@
+// One loopback SOCKS5 association. The client, DIRECT egress, and each
+// upstream relay have distinct sockets and separate source constraints.
+import Binary;
+import "Datagram.wang" as Wire;
+import "Dns.wang" as Dns;
+import "Protocol.wang" as Protocol;
+import "Upstream.wang" as Upstream;
+import "Rotation.wang" as Rotation;
+import "Monitor.wang" as Monitor;
+
+pub const LIMIT = 16;
+pub const MAX_PACKET = 65507;
+pub const BURST = 8;
+const IDLE_US: int64 = 120000000;
+const MAX_TARGETS = 64;
+const MAX_RELAYS = 4;
+const IDLE = 0;
+const DIRECT = 1;
+const REUSE = 2;
+const PROXY = 3;
+const DIAL = 4;
+
+class Target {
+    peer: bytes;
+    expires: int64;
+}
+
+class Relay {
+    node: int32;
+    via: string;
+    control: int64;
+    socket: int64;
+    peer: bytes;
+
+    fn Close() {
+        Net.Close(self.control);
+        Net.Close(self.socket);
+    }
+}
+
+fn bind(address: string) -> int64 {
+    const fd = Result.UnwrapOr(Net.TryUdpBind(address),0 as int64);
+    if (fd > 0) { Net.UdpSetNonblocking(fd,true); }
+    return fd;
+}
+
+pub class Association {
+    control: int64;
+    inbound: int64;
+    record: int64;
+    // The gateway accounts for the current datagram only on successful send.
+    host: string;
+    via: string;
+    target: string;
+    chain: string;
+    rule: string;
+    size: int64;
+    packet: bytes;
+    private reply: bytes;
+    private phase: int32;
+    private length: int64;
+    private offset: int32;
+    private port: int64;
+    private node: int32;
+    private listen: int64;
+    private lookup: Dns.Lookup;
+    private dial: Upstream.Pending;
+    private socket: int64;
+    private localPort: int64;
+    private client: bytes;
+    private sender: bytes;
+    private direct: int64;
+    private targets: List<Target>;
+    private relays: List<Relay>;
+    private choices: Map<int32,int32>;
+    private deadline: int64;
+    private retry: int64;
+
+    // A committed policy change invalidates old reply permissions and relay
+    // endpoints, but leaves the local client-facing BND.ADDR unchanged.
+    pub fn Reset() {
+        self.finish(false);
+        self.host = "";
+        self.via = "";
+        self.target = "";
+        self.chain = "";
+        self.rule = "";
+        self.size = 0;
+        if (self.direct > 0) { Net.Close(self.direct); self.direct = 0; }
+        while (self.relays.Len() > 0) { self.relays.Pop().Close(); }
+        self.targets.Clear();
+        self.choices = Map.New();
+        self.retry = 0;
+    }
+
+    // Keep one choice per logical pool until this control connection ends
+    // or a committed policy reset removes all its relay sockets.
+    pub fn Member(index: int32, pool: Rotation.Pool) -> int32 {
+        if (self.choices.Has(index)) { return self.choices.Get(index); }
+        const node = pool.TakeUdp();
+        if (node >= 0) { self.choices.Set(index,node); }
+        return node;
+    }
+
+    pub fn Close() {
+        self.Reset();
+        if (self.socket > 0) { Net.Close(self.socket); self.socket = 0; }
+        if (self.control > 0) { Net.Close(self.control); self.control = 0; }
+    }
+
+    pub fn Alive() -> bool {
+        if (self.control <= 0 || Time.NowUs() >= self.deadline) { return false; }
+        if (Net.TryTcpRecvInto(self.control,self.reply,0,1) == -1) { return true; }
+        self.deadline = 0;
+        return false;
+    }
+
+    pub fn Read() -> int64 {
+        if (self.Pending()) { return -1; }
+        const packet = self.packet;
+        const n = Net.TryUdpRecvFrom(self.socket,packet,0,MAX_PACKET,self.sender);
+        if (n < 0) { return n; }
+        if (self.sender[4] == 0 && self.sender[5] == 0) { return 0; }
+        if (self.sender[0] != 127 || self.sender[1] != 0 || self.sender[2] != 0 || self.sender[3] != 1) { return 0; }
+        if (self.client.Len() == 8 && !Wire.Same(self.sender,self.client)) { return 0; }
+        return n;
+    }
+
+    // Pin wildcard ports only after a complete, unfragmented SOCKS header.
+    pub fn Pin() {
+        if (self.client.Len() == 0) {
+            self.client = Bytes.New(8);
+            Binary.copy(self.client,0,self.sender,0,8);
+        }
+    }
+
+    // This is the pinned UDP sender, not the companion TCP source port.
+    pub fn SourcePort() -> int64 {
+        if (self.client.Len() != 8) { return 0; }
+        return (self.client[4] as int64)*256+(self.client[5] as int64);
+    }
+
+    fn allowed(peer: bytes, now: int64) -> bool {
+        for i in 0..self.targets.Len() {
+            const target = self.targets.Get(i);
+            if (now < target.expires && Wire.Same(peer,target.peer)) { return true; }
+        }
+        return false;
+    }
+
+    fn remember(peer: bytes) {
+        const now = Time.NowUs();
+        var oldest = 0;
+        for i in 0..self.targets.Len() {
+            const target = self.targets.Get(i);
+            if (Wire.Same(peer,target.peer)) {
+                target.expires = now + IDLE_US;
+                return;
+            }
+            if (target.expires < self.targets.Get(oldest).expires) { oldest = i; }
+        }
+        if (self.targets.Len() == MAX_TARGETS) { self.targets.RemoveAt(oldest); }
+        self.targets.Push(new Target {peer:peer.Slice(0,8), expires:now+IDLE_US});
+    }
+
+    // A busy association holds one datagram in packet. Other datagrams
+    // wait in the bounded kernel queue, not in an unbounded application list.
+    pub fn Pending() -> bool { return self.phase != IDLE; }
+
+    // The owner snapshots routing metadata once, before the first attempt.
+    // It only accounts these bytes after a complete send.
+    pub fn Describe(host: string,target: string,via: string,chain: string,rule: string,size: int64) {
+        self.host = host;
+        self.via = via;
+        self.target = target;
+        self.chain = chain;
+        self.rule = rule;
+        self.size = size;
+    }
+
+    pub fn BeginDirect(n: int64, frame: Wire.Frame, resolver: Dns.Resolver) {
+        if (self.Pending() || frame.offset <= 0 || n < frame.offset || n > MAX_PACKET) { return; }
+        self.length = n;
+        self.offset = frame.offset;
+        self.port = frame.port;
+        self.lookup = resolver.Begin(frame.host);
+        self.phase = DIRECT;
+    }
+
+    // Only resolve the configured server; pass the original destination
+    // header to SOCKS5 unchanged. Relay list positions can change in Replies.
+    pub fn BeginProxy(n: int64, id: int32, host: string, port: int64, resolver: Dns.Resolver, listen: int64) {
+        if (self.Pending() || id < 0 || n < 8 || n > MAX_PACKET) { return; }
+        self.length = n;
+        self.node = id;
+        for i in 0..self.relays.Len() {
+            if (self.relays.Get(i).node == id) { self.phase = REUSE; return; }
+        }
+        if (self.relays.Len() >= MAX_RELAYS || Time.NowUs() < self.retry) { return; }
+        self.port = port;
+        self.listen = listen;
+        self.lookup = resolver.Begin(host);
+        self.phase = PROXY;
+    }
+
+    fn finish(sent: bool) -> int32 {
+        self.lookup.Close();
+        self.dial.Close();
+        self.phase = IDLE;
+        if (!sent) { return -1; }
+        self.deadline = Time.NowUs()+IDLE_US;
+        return 1;
+    }
+
+    fn sendDirect() -> bool {
+        const ip = self.lookup.ip;
+        if (ip == "127.0.0.1" && self.port == self.localPort) { return false; }
+        const dest = Wire.Peer(ip,self.port);
+        if (dest.Len() != 8 || dest[0] == 0 || dest[0] >= 224) { return false; }
+        if (self.direct <= 0) { self.direct = bind("0.0.0.0:0"); }
+        const length = self.length-self.offset;
+        if (self.direct <= 0 || Net.TryUdpSendTo(self.direct,self.packet,self.offset,length,dest) != length) { return false; }
+        self.remember(dest);
+        return true;
+    }
+
+    fn forward(relay: Relay) -> bool {
+        if (Net.TryTcpRecvInto(relay.control,self.reply,0,1) != -1) { return false; }
+        return Net.TryUdpSendTo(relay.socket,self.packet,0,self.length,relay.peer) == self.length;
+    }
+
+    // No poll or sleep. Return zero to resume next turn, one for a complete
+    // send or minus one for a dropped datagram. No direct fallback.
+    pub fn Advance(resolver: Dns.Resolver) -> int32 {
+        if (!self.Pending()) { return -1; }
+        if (!self.Alive()) { return self.finish(false); }
+        if (self.phase == REUSE) {
+            for i in 0..self.relays.Len() {
+                const relay = self.relays.Get(i);
+                if (relay.node == self.node) { return self.finish(self.forward(relay)); }
+            }
+            return self.finish(false);
+        }
+        if (self.phase != DIAL) {
+            if (!resolver.Advance(self.lookup)) { return 0; }
+            if (self.phase == DIRECT) { return self.finish(self.sendDirect()); }
+            const ip = self.lookup.ip;
+            if (ip == "" || (ip == "127.0.0.1" && self.port == self.listen)) { return self.finish(false); }
+            self.dial = Upstream.BeginAssociate(ip,self.port);
+            self.phase = DIAL;
+        }
+        const status = self.dial.Advance();
+        if (status == 0) { return 0; }
+        if (status < 0) {
+            self.retry = Time.NowUs()+1000000;
+            return self.finish(false);
+        }
+        // Keep the validated peer in owned storage for native UDP windows.
+        const peer = Bytes.New(8);
+        if (!Binary.copy(peer,0,self.dial.peer,0,8)) { return self.finish(false); }
+        const control = self.dial.Take();
+        if (control <= 0) { return self.finish(false); }
+        const socket = bind("0.0.0.0:0");
+        if (socket <= 0) { Net.Close(control); return self.finish(false); }
+        const relay = new Relay {node:self.node,via:self.via,control:control,socket:socket,peer:peer};
+        self.relays.Push(relay);
+        return self.finish(self.forward(relay));
+    }
+
+    // Report only successfully written payload bytes, never protocol headers.
+    pub fn Replies(monitor: Monitor.Tracker,row: int32) -> int64 {
+        if (!self.Alive()) { return 0; }
+        // The ingress datagram may still be waiting on DNS or a handshake.
+        const packet = self.reply;
+        var down: int64 = 0;
+        var i = self.relays.Len();
+        while (i > 0) {
+            i -= 1;
+            const relay = self.relays.Get(i);
+            if (Net.TryTcpRecvInto(relay.control,packet,0,1) != -1) {
+                self.relays.RemoveAt(i).Close();
+                continue;
+            }
+            for j in 0..BURST {
+                const n = Net.TryUdpRecvFrom(relay.socket,packet,0,MAX_PACKET,self.sender);
+                if (n < 0) { break; }
+                if (!Wire.Same(self.sender,relay.peer)) { continue; }
+                const frame = Wire.Parse(packet,n);
+                if (frame.offset == 0) { continue; }
+                if (Net.TryUdpSendTo(self.socket,packet,0,n,self.client) == n) {
+                    // A different egress may own the pending upload. Attribute
+                    // each reply to its own relay and reported remote source.
+                    monitor.TransferTo(row,frame.host,relay.via,0,n-frame.offset);
+                    down += n-frame.offset;
+                    self.deadline = Time.NowUs()+IDLE_US;
+                }
+            }
+        }
+        if (self.direct <= 0) { return down; }
+        for j in 0..BURST {
+            const n = Net.TryUdpRecvFrom(self.direct,packet,10,MAX_PACKET,self.sender);
+            if (n < 0) { break; }
+            if (n+10 > MAX_PACKET || !self.allowed(self.sender,Time.NowUs())) { continue; }
+            if (!Wire.Header(packet,self.sender)) { continue; }
+            if (Net.TryUdpSendTo(self.socket,packet,0,n+10,self.client) == n+10) {
+                monitor.TransferTo(row,Protocol.ipv4(self.sender),"DIRECT",0,n);
+                down += n;
+                self.deadline = Time.NowUs()+IDLE_US;
+            }
+        }
+        return down;
+    }
+}
+
+// Gateway owns the TCP descriptor. Only transfer it on a successful reply.
+pub fn Open(control: int64,host: string,port: int64) -> Association {
+    const result = new Association {
+        control:0,inbound:0,record:0,host:"",via:"",target:"",chain:"",rule:"",size:0,
+        packet:Bytes.New(MAX_PACKET),reply:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
+        phase:IDLE,length:0,offset:0,port:0,node:-1,listen:0,lookup:Dns.Empty(),dial:Upstream.Empty(),
+        direct:0,targets:List.New(),relays:List.New(),choices:Map.New(),deadline:0,retry:0
+    };
+    if (!Net.PeerAddr(control).StartsWith("127.0.0.1:") || (host != "0.0.0.0" && host != "127.0.0.1")) { return result; }
+    if (port != 0) {
+        result.client = Wire.Peer("127.0.0.1",port);
+        if (result.client.Len() != 8) { return result; }
+    }
+    const fd = bind("127.0.0.1:0");
+    if (fd <= 0) { return result; }
+    const address = Net.LocalAddr(fd);
+    if (!address.StartsWith("127.0.0.1:")) { Net.Close(fd); return result; }
+    const local = ParseI64(address.Split(":")[1]);
+    if (!Protocol.ReplyUdp(control,local)) { Net.Close(fd); return result; }
+    result.control = control;
+    result.socket = fd;
+    result.localPort = local;
+    result.deadline = Time.NowUs()+IDLE_US;
+    return result;
+}
+
+fn waitUdp(socket: int64) {
+    const watch = Bytes.New(16);
+    Binary.write_le(watch,0,8,socket);
+    watch[8] = 1;
+    AssertEq(Net.UdpPoll(watch,0,1,1000),1);
+    AssertEq(watch[12],1);
+}
+
+@Test
+fn PendingDatagramIsolatedFromEstablishedReplies() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.TcpSetNonblocking(server,true);
+    const receiver = bind("127.0.0.1:0");
+    const port = ParseI64(Net.LocalAddr(receiver).Split(":")[1]);
+    const flow = Open(server,"127.0.0.1",port);
+    Assert(flow.control > 0);
+    const sender = bind("127.0.0.1:0");
+    const peer = Wire.Peer("127.0.0.1",ParseI64(Net.LocalAddr(sender).Split(":")[1]));
+    const dns = Dns.New(Net.LocalAddr(receiver));
+    Assert(Wire.Header(flow.packet,peer));
+    flow.packet[10] = 250;
+    flow.BeginDirect(11,Wire.Parse(flow.packet,11),dns);
+    AssertEq(flow.Advance(dns),1);
+    Assert(!flow.Pending());
+    waitUdp(sender);
+    const data = Bytes.New(32);
+    const from = Bytes.New(8);
+    AssertEq(Net.TryUdpRecvFrom(sender,data,0,32,from),1);
+    AssertEq(data[0],250);
+
+    // Request another destination but withhold the DNS answer. The prior
+    // DIRECT path can still deliver a return packet in the same turn.
+    const payload = Crypto.HexDecodeBytes("000000030c77616974696e672e7465737401bb7a");
+    Assert(Binary.copy(flow.packet,0,payload,0,payload.Len()));
+    flow.BeginDirect(payload.Len(),Wire.Parse(flow.packet,payload.Len()),dns);
+    AssertEq(flow.Advance(dns),0);
+    Assert(flow.Pending() && flow.Read() == -1);
+    waitUdp(receiver);
+    Assert(Net.TryUdpRecvFrom(receiver,data,0,32,Bytes.New(8)) > 0);
+    data[0] = 81;
+    AssertEq(Net.TryUdpSendTo(sender,data,0,1,from),1);
+    waitUdp(flow.direct);
+    const monitor = Monitor.New();
+    monitor.Open("UDP","SOCKS5 UDP","-","-",Time.NowMs());
+    AssertEq(flow.Replies(monitor,0),1);
+    AssertEq(monitor.down,1);
+    AssertEq(monitor.usage.hosts.rows.Get(0).key,"127.0.0.1");
+    AssertEq(monitor.usage.routes.rows.Get(0).key,"DIRECT");
+    waitUdp(receiver);
+    AssertEq(Net.TryUdpRecvFrom(receiver,data,0,32,from),11);
+    AssertEq(data[10],81);
+    AssertEq(Crypto.HexEncode(flow.packet.Slice(0,payload.Len())),Crypto.HexEncode(payload));
+    flow.Reset();
+    Assert(!flow.Pending() && flow.Advance(dns) == -1);
+    Assert(flow.Alive());
+
+    // Cancel an in-flight SOCKS5 setup while its peer withholds the reply.
+    const upstreamPort = ParseI64(Net.LocalAddr(listener).Split(":")[1]);
+    flow.BeginProxy(payload.Len(),0,"127.0.0.1",upstreamPort,dns,0);
+    AssertEq(flow.Advance(dns),0);
+    Assert(flow.Pending());
+    flow.Close();
+    Assert(!flow.Pending() && !flow.Alive());
+    AssertEq(flow.Advance(dns),-1);
+    Net.Close(client);
+    Net.Close(listener);
+    Net.Close(receiver);
+    Net.Close(sender);
+}

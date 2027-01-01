@@ -1,0 +1,53 @@
+import Canvas;
+import Controls;
+import Style as UI;
+
+pub const Width: int32 = 520;
+pub const Height: int32 = 320;
+
+fn add() -> UI.Box { return UI.Bounds(24, 236, 288, 56); }
+fn clear() -> UI.Box { return UI.Bounds(328, 236, 168, 56); }
+fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(60, 64, 400, 192)); }
+
+pub class Model {
+    pointer: Controls.Pointer;
+    count: int32;
+    asking: bool;
+
+    pub fn Draw() -> Canvas.Canvas {
+        const c = UI.New(Width, Height);
+        UI.Bounds(24, 30, 460, 28).Status(c, "WangGUI / Counter", UI.Success);
+        UI.Bounds(24, 80, 472, 132).Metric(c, "Completed", ToString(self.count));
+        add().Button(c, "Add one", true);
+        clear().Button(c, "Reset", false);
+        if (self.asking) { dialog().Draw(c, "Clear counter?", "Keep", "Clear"); }
+        return c;
+    }
+
+    fn hit(x: int32, y: int32) -> int32 {
+        if (self.asking) {
+            const d = dialog();
+            if (d.cancel.Contains(x, y)) { return 3; }
+            if (d.confirm.Contains(x, y)) { return 4; }
+        } else {
+            if (add().Contains(x, y)) { return 1; }
+            if (clear().Contains(x, y)) { return 2; }
+        }
+        return 0;
+    }
+
+    pub fn Press(x: int32, y: int32) { self.pointer.Down(self.hit(x, y)); }
+
+    pub fn Release(x: int32, y: int32) -> bool {
+        const id = self.hit(x, y);
+        if (!self.pointer.Released(id)) { return false; }
+        if (id == 1 && self.count < 999999) { self.count += 1; }
+        if (id == 4) { self.count = 0; }
+        self.asking = id == 2;
+        return true;
+    }
+}
+
+pub fn New() -> Model {
+    return new Model {pointer:Controls.NewPointer(), count:0, asking:false};
+}

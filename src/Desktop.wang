@@ -1,0 +1,885 @@
+import Canvas;
+import Binary;
+import "Atlas.wang" as Atlas;
+import Controls;
+import "Appearance.wang" as UI;
+import "Dashboard.wang" as Home;
+import NativeWindow;
+import "WorkspaceView.wang" as Pages;
+import "SessionViews.wang" as Views;
+import "ViewPreferences.wang" as Preferences;
+import "Worker.wang" as Worker;
+import "Monitor.wang" as Monitor;
+import "Version.wang" as Version;
+import "Catalog.wang" as Catalog;
+import "ProcessView.wang" as Process;
+import "TrafficView.wang" as Traffic;
+
+const WIDTH = 1000;
+const HEIGHT = 660;
+
+// Drawing and input share the same logical geometry.
+fn nav(i: int32) -> UI.Box { return UI.Bounds(12,58+i*39,180,36); }
+fn exitDialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(292, 236, 416, 194)); }
+
+fn platformName() -> string {
+    const host = Runtime.Platform();
+    const os = Json.AsString(Json.Get(host,"os"));
+    const arch = Json.AsString(Json.Get(host,"arch"));
+    if (os == "windows" && arch == "x86_64") { return "Windows x64"; }
+    if (os == "macos" && arch == "aarch64") { return "macOS arm64"; }
+    return os+" "+arch;
+}
+
+pub class Session {
+    monitor: Views.Panel;
+    private traffic: Traffic.Panel;
+    private pointerX: int32;
+    options: Preferences.Preferences;
+    private sentLevel: string;
+    private appliedLevel: string;
+
+    pub fn InitialLevel() -> string {
+        self.sentLevel = self.options.level;
+        self.appliedLevel = self.options.level;
+        return self.sentLevel;
+    }
+
+    pub fn SendLevel(commands: Channel<int64>) {
+        // Keep one command slot for stopping. If the queue is full, retry
+        // the latest selection instead of blocking input or sending history.
+        if (self.sentLevel == self.options.level || commands.Len() >= 15) { return; }
+        const op = Worker.LevelCommand(self.options.level);
+        if (op != 0 && commands.TrySend(op)) { self.sentLevel = self.options.level; }
+    }
+
+    fn pendingLevel() -> bool {
+        return self.running && (self.sentLevel != self.options.level || self.appliedLevel != self.options.level);
+    }
+
+    pub fn Attach(interactive: bool) {
+        self.handle = NativeWindow.Open(WIDTH, HEIGHT, "VPN233", interactive);
+    }
+
+    pub fn Advance(requests: Channel<string>, results: Channel<string>, changes: Channel<string>, running: bool) {
+        const state = self.workspace.state;
+        const before = state.message;
+        state.Tick(requests, results, changes, running);
+        if (state.message != before) { self.dirty = true; }
+    }
+
+    pub fn Acknowledge(packet: string) {
+        self.workspace.state.Acknowledge(packet);
+        self.dirty = true;
+    }
+
+    pub fn Begin() {
+        self.starting = false;
+        self.failed = false;
+        self.monitor = Views.New();
+        self.traffic = Traffic.New();
+        self.monitor.Select(self.page == 5);
+        self.started = Time.NowUs();
+        self.proxyStart = Process.Stamp(Time.NowMs());
+        self.seconds = 0;
+        self.dirty = true;
+    }
+
+    pub fn Update(packet: string) {
+        if (packet.StartsWith("level:")) {
+            const level = packet.Substr(6,packet.Len()-6);
+            if (Worker.LevelCommand(level) != 0) {
+                self.appliedLevel = level;
+                if (self.page == 5 || self.page == Pages.Processes) { self.dirty = true; }
+            }
+            return;
+        }
+        const logs = self.monitor.data.logs.Len();
+        const before = self.monitor.data.live.Len();
+        const count = self.monitor.series.Count();
+        self.monitor.Apply(packet);
+        if (self.monitor.Modal()) {
+            if (self.page == 3 && before > 0 && (self.monitor.data.now >= self.refresh || before != self.monitor.data.live.Len())) {
+                self.dirty = true;
+            }
+            return;
+        }
+        if (self.page == 3 && (before > 0 || self.monitor.data.live.Len() > 0 || self.monitor.data.logs.Len() != logs || logs == 800)) {
+            self.dirty = true;
+        }
+        if (self.page == 4 && (count != self.monitor.series.Count() || self.monitor.data.now >= self.refresh)) { self.dirty = true; }
+        if (self.page == 5 && (logs != self.monitor.data.logs.Len() || logs == 800)) { self.dirty = true; }
+    }
+
+    handle: int64;
+    cursor: int64;
+    workspace: Pages.Panel;
+    page: int32;
+    dirty: bool;
+    private pending: string;
+    private platform: string;
+    private appStart: string;
+    private proxyStart: string;
+    private boot: int64;
+    private uptime: int64;
+    starting: bool;
+    pointer: Controls.Pointer;
+    hover: int32;
+    started: int64;
+    seconds: int64;
+    active: int64;
+    sent: int64;
+    running: bool;
+    failed: bool;
+    refresh: int64;
+
+    pub fn Launching() {
+        self.starting = true;
+        self.failed = false;
+        self.running = false;
+        self.cancelInput();
+        self.dirty = true;
+    }
+
+    pub fn Stopped() {
+        self.monitor.series.Reset();
+        self.starting = false;
+        self.running = false;
+        self.seconds = 0;
+        self.started = 0;
+        self.proxyStart = "";
+        if (self.pending != "close") { self.pending = ""; }
+        self.cancelInput();
+        self.dirty = true;
+    }
+
+    pub fn Failed() {
+        self.Stopped();
+        self.failed = true;
+        if (self.page != Pages.Processes) { self.Select(0); }
+    }
+
+    pub fn ProcessInfo() -> Process.Snapshot {
+        const state = self.workspace.state;
+        const info = new Process.Snapshot {
+            status:"offline",ready:state.Ready(),busy:state.Busy(),uptime:self.uptime,elapsed:0,
+            port:0,connections:0,platform:self.platform,level:self.options.level,
+            appStart:self.appStart,proxyStart:""
+        };
+        if (self.starting) { info.status = "starting"; }
+        else if (self.failed) { info.status = "failed"; }
+        else if (self.running) {
+            info.status = "running";
+            info.port = state.listen;
+            info.proxyStart = self.proxyStart;
+            info.connections = self.monitor.data.live.Len();
+            info.elapsed = self.seconds;
+            if (self.appliedLevel != "") { info.level = self.appliedLevel; }
+        }
+        return info;
+    }
+
+    fn cancelInput() {
+        self.pointer.Cancel();
+        self.hover = 0;
+        self.workspace.atlas.Cancel();
+    }
+
+    pub fn Available() -> bool { return self.handle > 0; }
+
+    pub fn Close() {
+        if (self.Available()) {
+            NativeWindow.Close(self.handle);
+            self.handle = 0;
+        }
+    }
+
+    pub fn Select(page: int32) {
+        if (page < 0 || page >= Catalog.PageCount) { return; }
+        self.pointer.Cancel();
+        self.hover = 0;
+        self.page = page;
+        self.traffic = Traffic.New();
+        self.monitor.Select(page == 5);
+        self.workspace.Enter(page);
+        self.dirty = true;
+    }
+
+    fn workspacePage() -> bool {
+        return self.page == Pages.Nodes || self.page == Pages.Rules || (self.page >= Pages.Profiles && self.page <= Pages.World);
+    }
+
+    fn hit(x: int32, y: int32) -> int32 {
+        if (self.pending != "") {
+            const dialog = exitDialog();
+            if (dialog.cancel.Contains(x, y)) { return 8; }
+            if (dialog.confirm.Contains(x, y)) { return 9; }
+            return 0;
+        }
+        if (self.starting) { return 0; }
+        if (self.workspace.Modal()) { return self.workspace.Hit(self.page,x,y); }
+        if (self.page == 4 && self.traffic.Modal()) { return self.traffic.Hit(x,y); }
+        if ((self.page == 3 || self.page == 5) && self.monitor.Modal()) { return self.monitor.Hit(x,y); }
+        for i in 0..Catalog.PageCount {
+            if (nav(i).Contains(x,y)) { return Pages.NavPage(i)+Home.Navigate; }
+        }
+        const actionId = Home.Hit(x,y,self.page == 0);
+        if (actionId != 0) { return actionId; }
+        if (self.page == Pages.Processes) { return Process.Hit(self.ProcessInfo(),x,y); }
+        if (self.page == 4) { return self.traffic.Hit(x,y); }
+        if (self.workspacePage()) { return self.workspace.Hit(self.page,x,y); }
+        if (self.page == 3 || self.page == 5) { return self.monitor.Hit(x,y); }
+        return 0;
+    }
+
+    // Both the header and the process card use the same confirmation path.
+    fn request(command: string) {
+        self.cancelInput();
+        self.pending = command;
+        self.dirty = true;
+    }
+
+    pub fn Click(x: int32,y: int32) -> string { return self.choose(self.hit(x,y)); }
+
+    fn trafficAction(action: string) {
+        if (action == "reset") {
+            // Only the rankings and plot restart. The worker, per-stream
+            // counters and lifetime totals on the dashboard do not change.
+            const data = self.monitor.data;
+            data.usage.Clear();
+            self.monitor.series.Reset();
+            if (self.running) { self.monitor.series.Sample(data.now,data.up,data.down); }
+        }
+        self.pointer.Cancel();
+        self.dirty = true;
+    }
+
+    fn choose(id: int32) -> string {
+        if (id == 0) { return ""; }
+        self.pointer.Cancel();
+        self.dirty = true;
+        if (self.pending != "") {
+            if (id == 9 && !self.workspace.state.Busy()) {
+                const command = self.pending;
+                self.pending = "";
+                if (command == "close" || (self.running && !self.starting)) { return command; }
+            }
+            if (id == 8) { self.pending = ""; }
+            return "";
+        }
+        if (id >= Home.ModeStart && id < Home.ModeStart+3) {
+            self.workspace.RequestMode(Home.Mode(id-Home.ModeStart));
+            return "";
+        }
+        if (self.page == Pages.Settings && (id == Pages.LightMode || id == Pages.DarkMode)) {
+            self.options.Set(id == Pages.DarkMode,self.options.level);
+            return "";
+        }
+        if (self.page == 5 && id >= Views.FirstLevel && id < Views.FirstLevel+Monitor.LevelCount) {
+            self.options.Set(self.options.dark,Monitor.LevelName(id-Views.FirstLevel));
+            return "";
+        }
+        if (self.page == 4 && id >= 170 && id < 200) {
+            self.trafficAction(self.traffic.Choose(id,self.monitor.data.usage));
+            return "";
+        }
+        if (id >= 200) { self.workspace.Choose(self.page,id,self.running); return ""; }
+        if (id >= 100) { self.monitor.Choose(id); return ""; }
+        if (id >= Home.Navigate && id < Home.Navigate+Catalog.PageCount) { self.Select(id-Home.Navigate); }
+        if (self.workspace.state.Busy()) { return ""; }
+        if (id == Process.Exit) { self.request("close"); return ""; }
+        if (self.starting) { return ""; }
+        if (id == Process.Restart && self.running && self.workspace.state.Ready()) {
+            self.request("restart");
+        } else if (id == Home.Toggle || id == Process.Start || id == Process.Stop) {
+            if (self.running) { self.request("stop"); return ""; }
+            if (!self.workspace.state.Ready()) { self.Select(Pages.Profiles); return ""; }
+            self.failed = false;
+            return "start";
+        }
+        return "";
+    }
+
+    fn key(vk: int32) -> string {
+        if (self.starting && self.pending == "") { return ""; }
+        if (self.pending == "" && (self.workspace.Modal() || self.workspacePage()) && self.workspace.Key(self.page, vk, self.running)) {
+            self.pointer.Cancel();
+            self.dirty = true;
+            return "";
+        }
+        if (self.pending == "" && (self.page == 3 || self.page == 5) && self.monitor.Key(vk)) {
+            self.dirty = true;
+            return "";
+        }
+        if (self.pending == "" && self.page == 4) {
+            const action = self.traffic.Key(vk,self.monitor.data.usage);
+            if (action != "") { self.trafficAction(action); return ""; }
+        }
+        if (vk == 27) { return self.choose(8); }
+        if (self.pending != "") {
+            if (vk == 13) { return self.choose(9); }
+            return "";
+        }
+        if (vk == 48) { return self.choose(30); }
+        if (vk >= 49 && vk <= 57) { return self.choose(21 + vk-49); }
+        if (vk == 13 && self.page == 0) { return self.choose(4); }
+        return "";
+    }
+
+    // Window 0.1 exposes motion in the validated WGIE packet, but only
+    // decodes coordinates for button events. Use the same Q8 scaling here.
+    fn motion(frame: NativeWindow.Frame, i: int32) {
+        if (frame.width <= 0 || frame.height <= 0) { return; }
+        const base = 48 + i*64;
+        const x = Binary.read_signed_le(frame.packet,base+24,4) * WIDTH / 256 / frame.width;
+        const y = Binary.read_signed_le(frame.packet,base+28,4) * HEIGHT / 256 / frame.height;
+        if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) { return; }
+        self.pointerX = x as int32;
+        var hover = 0;
+        if (x < 204 || y < 70 || self.page == 0 || self.page == Pages.Processes) { hover = self.hit(x as int32,y as int32); }
+        if (self.hover != hover) { self.hover = hover; self.dirty = true; }
+        if (self.page == Pages.World && self.workspace.atlas.Move(x as int32,y as int32)) { self.dirty = true; }
+    }
+
+    fn process(frame: NativeWindow.Frame) -> string {
+        var command = "";
+        for i in 0..frame.Count() {
+            const event = frame.EventAt(i, WIDTH, HEIGHT);
+            if (command != "" && event.kind != NativeWindow.CloseRequest) { continue; }
+            // Only allow closing while waiting for the initial snapshot.
+            // A profile edit here would be staged against an idle session.
+            if (self.starting && self.pending == "" && event.kind != NativeWindow.CloseRequest) { continue; }
+            const blocked = self.pending != "" || self.workspace.Modal() || self.monitor.Modal() || self.traffic.Modal();
+            if (!blocked && event.kind == 1) { self.motion(frame,i); continue; }
+            if (!blocked && self.page == Pages.World) {
+                if (event.primary && event.kind == NativeWindow.Down && Atlas.Inside(event.x,event.y)) {
+                    self.pointer.Cancel();
+                    self.workspace.atlas.Press(event.x,event.y);
+                    continue;
+                }
+                if (event.primary && event.kind == NativeWindow.Up && self.workspace.atlas.dragging) {
+                    self.workspace.ReleaseMap(event.x,event.y,self.running);
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            if (event.kind == NativeWindow.CloseRequest) {
+                self.request("close");
+                command = "";
+                break;
+            } else if (event.kind >= 10) {
+                self.cancelInput();
+                self.dirty = true;
+            } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
+                command = self.key(event.key);
+            } else if (event.kind == NativeWindow.TextInput && self.pending == "" && self.workspacePage()) {
+                if (self.workspace.Input(self.page,event.text)) { self.pointer.Cancel(); self.dirty = true; }
+            } else if (event.kind == NativeWindow.TextInput && !blocked && (self.page == 3 || self.page == 5)) {
+                if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
+            } else if (event.kind == NativeWindow.Scroll && self.page != 0 &&
+            (!blocked || (self.pending == "" && self.workspace.EditingFile()))) {
+                if (self.page == 4 && event.scrollY != 0) {
+                    var direction = 1;
+                    if (event.scrollY < 0) { direction = -1; }
+                    self.traffic.Page(self.pointerX,direction,self.monitor.data.usage);
+                    self.pointer.Cancel();
+                    self.dirty = true;
+                    continue;
+                }
+                if (self.page == 3 || self.page == 5) {
+                    if (event.scrollY != 0) {
+                        var direction = 1;
+                        if (event.scrollY < 0) { direction = -1; }
+                        self.monitor.Page(direction);
+                        self.dirty = true;
+                    }
+                    continue;
+                }
+                if (self.workspacePage() && event.scrollY != 0) {
+                    if (event.scrollY > 0) { self.workspace.Page(self.page,1); }
+                    else { self.workspace.Page(self.page,-1); }
+                    self.pointer.Cancel();
+                    self.dirty = true;
+                }
+            } else if ((event.kind == NativeWindow.Down || event.kind == NativeWindow.Up) && event.primary) {
+                self.pointerX = event.x;
+                const id = self.hit(event.x, event.y);
+                if (event.kind == NativeWindow.Down) {
+                    self.monitor.Capture(id);
+                    self.pointer.Down(id);
+                } else {
+                    if (self.pointer.Released(id)) { command = self.Click(event.x,event.y); }
+                }
+            }
+            // A new confirmation has to be presented before another event
+            // can accept it, even when the window delivered a batch of keys.
+            if (!blocked && (self.pending != "" || self.traffic.Modal())) { break; }
+        }
+        return command;
+    }
+
+    fn sidebar(c: Canvas.Canvas) {
+        c.Rect(0,0,204,HEIGHT,UI.Surface,0);
+        c.Rect(203,0,1,HEIGHT,UI.Border,0);
+        UI.Bounds(20,16,30,30).Button(c,"",true);
+        for j in 0..13 {
+            const inset = j*5/12;
+            c.Rect(27+inset,25+j,5,1,UI.Surface,0);
+            c.Rect(38-inset,25+j,5,1,UI.Surface,0);
+        }
+        UI.Text(c,60,23,"VPN233",UI.Ink,16,true);
+        c.Rect(127,21,64,21,UI.Highlight,10);
+        UI.Text(c,133,26,Version.Value,UI.Muted,11,false);
+        const icons = ["home","nodes","rules","link","chart","log","layers","dns","settings","map","server"];
+        const tones = [UI.Accent,UI.Accent,UI.Purple,UI.Download,UI.Download,UI.Danger,UI.Accent,UI.Muted,UI.Muted,UI.Accent,UI.Muted];
+        for i in 0..Catalog.PageCount {
+            const id = Pages.NavPage(i);
+            const b = nav(i);
+            if (id == self.page) {
+                c.Rect(b.x,b.y,b.w,b.h,UI.BlueTint,6);
+                c.Rect(b.x+9,b.y+10,2,16,UI.Accent,1);
+            } else if (self.hover == id+Home.Navigate) {
+                c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6);
+            }
+            UI.Icon(c,31,b.y+10,icons[id],tones[id]);
+            UI.Text(c,56,b.y+11,Pages.PageName(id),UI.Ink,13,id == self.page);
+            if (id == 3 && self.monitor.data.live.Len() > 0) {
+                UI.Bounds(142,b.y+7,42,22).Badge(c,ToString(self.monitor.data.live.Len()));
+            }
+        }
+        c.Rect(12,565,179,1,UI.Border,0);
+        const series = self.monitor.series;
+        if (series.Count() > 0) { series.Draw(c,12,572,179,34); }
+        else { c.Rect(12,605,179,1,UI.Border,0); }
+        UI.Icon(c,12,614,"up",UI.Upload);
+        UI.Icon(c,12,634,"down",UI.Download);
+        UI.Text(c,32,616,Home.Speed(series.upRate,self.running),UI.Ink,12,false);
+        UI.Text(c,32,636,Home.Speed(series.downRate,self.running),UI.Ink,12,false);
+        var status = "未连接";
+        var ink = UI.Muted;
+        if (self.running) { status = "监听中"; ink = UI.Success; }
+        UI.Bounds(141,619,6,6).Dot(c,ink);
+        UI.Text(c,154,616,status,ink,12,false);
+        const count = ToString(self.monitor.data.live.Len())+" 连接";
+        UI.Text(c,190-UI.Width(count,12,false),636,count,UI.Muted,12,false);
+    }
+
+    pub fn Draw() -> Canvas.Canvas {
+        const c = UI.Themed(WIDTH,HEIGHT,self.options.dark);
+        self.sidebar(c);
+        Home.Header(c,self.page,self.workspace.state,self.running,self.failed,self.starting,self.hover);
+        if (self.page == 0) {
+            Home.Draw(c,self.workspace.state,self.monitor,self.running,self.failed,self.seconds,self.hover);
+        }
+        else if (self.page == Pages.Processes) { Process.Draw(c,self.ProcessInfo(),self.hover); }
+        else if (self.page == 4) {
+            if (self.traffic.live) { self.traffic.Realtime(c,self.monitor.series); }
+            else { self.traffic.Draw(c,self.monitor.data.usage); }
+        }
+        else if (self.page == 3 || self.page == 5) {
+            self.monitor.DrawWithLevel(c,self.options.level,self.pendingLevel(),self.options.failed);
+        }
+        else { self.workspace.Draw(c,self.page,self.options.dark,self.options.failed); }
+        if (self.pending != "") {
+            if (self.workspace.state.Busy()) { exitDialog().Draw(c, "正在应用更改，请稍候", "取消", "等待"); }
+            else if (self.pending == "stop") { exitDialog().Draw(c,"停止代理并断开所有连接？","取消","停止代理"); }
+            else if (self.pending == "restart") { exitDialog().Draw(c,"重启代理会断开所有连接，继续？","取消","重启代理"); }
+            else { exitDialog().Draw(c, "确定退出 VPN233？", "取消", "退出"); }
+        } else { self.workspace.DrawModal(c); }
+        return c;
+    }
+
+    pub fn Tick(running: bool) -> string {
+        if (self.options.Pump()) { self.dirty = true; }
+        if (self.workspace.Sync(self.page)) { self.cancelInput(); self.dirty = true; }
+        const testing = self.workspace.samples.busy;
+        if (self.workspace.Measurements(self.page)) {
+            if (testing && !self.workspace.samples.busy) { self.pointer.Cancel(); }
+            self.dirty = true;
+        }
+        const active = self.monitor.data.live.Len() as int64;
+        const transferred = self.monitor.data.up + self.monitor.data.down;
+        const frame = NativeWindow.Poll(self.handle, self.cursor);
+        if (!frame.ok) { return "error"; }
+        self.cursor = frame.cursor;
+        if (frame.reset) { self.cancelInput(); self.dirty = true; }
+        const now = Time.NowMs();
+        const tick = Time.NowUs();
+        const age = (tick-self.boot)/1000000;
+        if (self.page == Pages.Processes && self.uptime != age) { self.dirty = true; }
+        self.uptime = age;
+        if (running && tick >= self.started) {
+            const elapsed = (tick-self.started)/1000000;
+            if (elapsed != self.seconds) { self.dirty = true; self.seconds = elapsed; }
+        }
+        if (self.running != running || (now >= self.refresh && (self.active != active || self.sent != transferred))) {
+            self.dirty = true;
+        }
+        self.running = running;
+        const command = self.process(frame);
+        if (command == "close") { return command; }
+        if (self.dirty && frame.visible) {
+            self.active = active;
+            self.sent = transferred;
+            self.refresh = now + 500;
+            if (!frame.Present(self.Draw())) { return "error"; }
+            self.dirty = false;
+        }
+        return command;
+    }
+}
+
+pub fn Model() -> Session {
+    return new Session {
+        options:Preferences.New(), sentLevel:"", appliedLevel:"",
+        monitor:Views.New(), traffic:Traffic.New(), pointerX:-1,workspace:Pages.New(), handle:0, cursor:0, page:0,
+        dirty:true, pending:"", pointer:Controls.NewPointer(), active:0, sent:0,
+        starting:false,platform:platformName(),boot:Time.NowUs(),uptime:0,
+        appStart:Process.Stamp(Time.NowMs()),proxyStart:"",
+        running:false, failed:false, refresh:0, hover:0, started:0, seconds:0
+    };
+}
+
+pub fn Open(interactive: bool) -> Session {
+    const session = Model();
+    session.Attach(interactive);
+    return session;
+}
+
+@Test
+fn AppearanceAndLogControls() {
+    const ui = Model();
+    const state = ui.workspace.state;
+    const content = state.book.Encode();
+    ui.Select(Pages.Settings);
+    Assert(!ui.options.dark);
+    ui.choose(ui.hit(920,216));
+    Assert(ui.options.dark);
+    AssertEq(ui.page,Pages.Settings);
+    AssertEq(ui.hit(960,216),0);
+    ui.Select(5);
+    AssertEq(ui.InitialLevel(),"info");
+    ui.Begin();
+    ui.running = true;
+    ui.monitor.data.Log("test record");
+    const queue: Channel<int64> = Channel.Create(16);
+    for i in 0..15 { queue.Send(429); }
+    ui.choose(ui.hit(313,623));
+    AssertEq(ui.options.level,"silent");
+    Assert(ui.pendingLevel());
+    ui.SendLevel(queue);
+    AssertEq(queue.Len(),15);
+    ui.choose(ui.hit(515,623));
+    AssertEq(ui.options.level,"debug");
+    for i in 0..15 { AssertEq(queue.Receive(),429); }
+    ui.SendLevel(queue);
+    AssertEq(queue.ReceiveOr(0),Worker.LevelCommand("debug"));
+    ui.SendLevel(queue);
+    AssertEq(queue.Len(),0);
+    ui.Update("level:invalid");
+    Assert(ui.pendingLevel());
+    ui.Update("level:debug");
+    Assert(!ui.pendingLevel());
+    AssertEq(ui.monitor.data.logs.Len(),1);
+    AssertEq(ui.monitor.series.Count(),0);
+    ui.Select(3);
+    AssertEq(ui.hit(313,623),0);
+    ui.Select(Pages.Settings);
+    ui.choose(ui.hit(854,216));
+    Assert(!ui.options.dark);
+    AssertEq(ui.options.level,"debug");
+    AssertEq(state.book.Encode(),content);
+    Assert(!state.Busy());
+}
+
+@Test
+fn Navigation() {
+    const s = Model();
+    Assert(!s.Available() && !s.workspace.state.Ready());
+    AssertEq(s.choose(s.hit(930,36)),"");
+    AssertEq(s.page,6);
+    s.choose(s.hit(430,106));
+    s.workspace.Input(s.page,"2");
+    s.key(50);
+    AssertEq(s.page,6);
+    AssertEq(s.workspace.editor.text,"2");
+    s.key(27);
+    AssertEq(s.workspace.editor.text,"");
+    const text = "proxies:\n  - name: Paris\n    type: http\n    server: localhost\n    port: 8000\n  - name: Tokyo\n    type: socks5\n    server: localhost\n    port: 8001\nrules:\n  - MATCH,PROXY\n";
+    s.workspace.state.Open("example.yaml",text,"","");
+    s.Failed();
+    AssertEq(s.choose(s.hit(930,36)),"start");
+    Assert(!s.failed);
+    s.choose(s.hit(42,150));
+    AssertEq(s.page,1);
+    s.choose(s.hit(630,117));
+    s.workspace.Input(1,"tok");
+    s.key(13);
+    s.running = true;
+    s.choose(s.hit(500,181));
+    Assert(s.workspace.state.Busy());
+    AssertEq(s.workspace.state.selected, "Paris");
+    const requests: Channel<string> = Channel.Create(1);
+    const results: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    s.workspace.state.Tick(requests,results,changes,true);
+    Assert(changes.Receive().StartsWith("Tokyo\n"));
+    s.workspace.state.Acknowledge("refused:unavailable");
+    AssertEq(s.workspace.state.selected,"Paris");
+    s.key(51);
+    AssertEq(s.page,2);
+    s.key(49);
+    AssertEq(s.key(13),"");
+    AssertEq(s.pending,"stop");
+    AssertEq(s.key(13),"stop");
+    s.request("close");
+    AssertEq(s.choose(s.hit(400,380)),"");
+    AssertEq(s.pending,"");
+    s.request("close");
+    AssertEq(s.key(13),"close");
+}
+
+@Test
+fn GatewayButtonsRequireSeparateConfirmation() {
+    const ui = Model();
+    ui.Select(Pages.Processes);
+    AssertEq(ui.ProcessInfo().status,"offline");
+    AssertEq(ui.Click(678,340),"");
+    AssertEq(ui.page,Pages.Profiles);
+    const state = ui.workspace.state;
+    state.Open("profile.yaml","rules:\n  - MATCH,REJECT\n","","");
+    ui.Select(Pages.Processes);
+    AssertEq(ui.Click(678,340),"start");
+    ui.Launching();
+    AssertEq(ui.ProcessInfo().status,"starting");
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.Click(678,340),"");
+    AssertEq(ui.ProcessInfo().port,0);
+    ui.InitialLevel();
+    ui.Begin();
+    ui.running = true;
+    AssertEq(ui.Click(775,340),"");
+    AssertEq(ui.pending,"restart");
+    AssertEq(ui.hit(39,76),0);
+    AssertEq(ui.key(27),"");
+    AssertEq(ui.pending,"");
+    Assert(ui.running);
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.pending,"stop");
+    AssertEq(ui.Click(400,380),"");
+    Assert(ui.running && ui.pending == "");
+    AssertEq(ui.Click(923,102),"");
+    AssertEq(ui.pending,"close");
+    AssertEq(ui.key(27),"");
+    AssertEq(ui.Click(288,340),"");
+    AssertEq(ui.key(13),"close");
+    state.Settings("",12345,"rule",Pages.Processes,true);
+    Assert(state.Busy());
+    AssertEq(ui.hit(775,340),0);
+    AssertEq(ui.hit(678,340),0);
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.pending,"");
+    ui.request("close");
+    AssertEq(ui.key(13),"");
+    AssertEq(ui.pending,"close");
+    ui.key(27);
+    ui.Failed();
+    AssertEq(ui.ProcessInfo().port,0);
+    AssertEq(ui.ProcessInfo().status,"failed");
+    AssertEq(ui.page,Pages.Processes);
+}
+
+@Test
+fn ProfileDialogBlocksNavigation() {
+    const s = Model();
+    s.Select(Pages.Profiles);
+    s.choose(s.hit(720,104));
+    Assert(s.workspace.EditingFile());
+    AssertEq(s.hit(42,150),0);
+    Assert(s.workspace.Input(s.page,"node"));
+    s.key(50);
+    AssertEq(s.page,Pages.Profiles);
+    s.key(27);
+    Assert(!s.workspace.Modal() && !s.workspace.state.Busy());
+    s.key(50);
+    AssertEq(s.page,1);
+}
+
+@Test
+fn SettingsAndModalBounds() {
+    const s = Model();
+    AssertEq(s.hit(978,36),0);
+    s.key(57);
+    AssertEq(s.page,8);
+    s.choose(s.hit(920,332));
+    s.choose(s.hit(915,561));
+    Assert(s.workspace.Modal());
+    AssertEq(s.hit(42,150),0);
+    s.key(27);
+    Assert(!s.workspace.Modal());
+    AssertEq(s.workspace.state.book.mode,"rule");
+    s.key(56);
+    s.choose(s.hit(295,184));
+    Assert(s.workspace.Input(7,"not a resolver"));
+    s.key(13);
+    Assert(s.workspace.state.failed);
+    AssertEq(s.workspace.state.book.resolver,"");
+    s.request("close");
+    AssertEq(s.hit(42,150),0);
+    AssertEq(s.choose(s.hit(570,381)), "close");
+}
+
+@Test
+fn GroupTabKeepsPendingSelectionPrivate() {
+    const s = Model();
+    const text = r#"proxies:
+  - {name: east, type: http, server: localhost, port: 8120}
+  - {name: west, type: http, server: localhost, port: 8121}
+proxy-groups:
+  - {name: Select, type: select, proxies: [east, west]}
+rules:
+  - MATCH,Select
+"#;
+    const state = s.workspace.state;
+    state.Open("real.yaml", text, "", "");
+    AssertEq(state.message, "Applied");
+    s.Select(1);
+    s.running = true;
+    s.choose(s.hit(300,207));
+    s.choose(s.hit(790,181));
+    Assert(state.Busy());
+    const req: Channel<string> = Channel.Create(1);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    state.Tick(req,res,changes,true);
+    Assert(changes.Receive().StartsWith("east\tSelect\twest\n"));
+    Assert(state.groups.StartsWith("Select\teast\t"));
+    state.Acknowledge("applied");
+    Assert(state.groups.StartsWith("Select\twest\t"));
+    AssertEq(state.selected, "east");
+    AssertEq(state.book.nodes.Get(0),"east\tSelect\twest");
+    AssertEq(state.rules,"MATCH,Select");
+}
+
+@Test
+fn NodeSortCancelsHeldCard() {
+    const ui = Model();
+    const text = r#"proxies:
+  - {name: Tokyo, type: http, server: localhost, port: 8111}
+  - {name: London, type: http, server: localhost, port: 8112}
+rules:
+  - MATCH,PROXY
+"#;
+    ui.workspace.state.Open("timing.yaml",text,"","");
+    ui.Select(Pages.Nodes);
+    ui.pointer.Down(ui.hit(490,182));
+    ui.key(39);
+    Assert(!ui.pointer.Released(ui.hit(490,182)));
+    ui.Click(641,165);
+    const samples = ui.workspace.samples;
+    Assert(samples.Pending("London") && !samples.Pending("Tokyo"));
+    AssertEq(ui.workspace.state.selected,"Tokyo");
+    AssertEq(samples.planned,1);
+    AssertEq(ui.hit(641,165),0);
+    ui.key(27);
+    Assert(!samples.busy);
+    AssertEq(ui.workspace.state.selected,"Tokyo");
+}
+
+@Test
+fn MapChoiceCommitsOnlyAfterAck() {
+    const ui = Model();
+    const state = ui.workspace.state;
+    const profile = r#"proxies:
+  - {name: Tokyo A, type: socks5, server: localhost, port: 18001}
+  - {name: Tokyo B, type: http, server: localhost, port: 18002}
+  - {name: London, type: http, server: localhost, port: 18003}
+proxy-groups:
+  - {name: Asia, type: select, proxies: [Tokyo A, Tokyo B]}
+rules:
+  - MATCH,Asia
+"#;
+    state.Open("test.yaml",profile,"London","");
+    Assert(!state.failed);
+    ui.key(48);
+    AssertEq(ui.page,Pages.World);
+    ui.choose(ui.hit(350,110));
+    AssertEq(ui.workspace.atlas.Count(),1);
+    const samples = ui.workspace.samples;
+    AssertEq(samples.requests.Len(),0);
+    ui.choose(ui.hit(620,110));
+    Assert(samples.busy);
+    const prefix = ToString(samples.generation)+"\t";
+    Assert(samples.requests.Receive().StartsWith(prefix));
+    samples.results.Send(prefix+"Tokyo A\t60");
+    samples.results.Send(prefix+"Tokyo B\t33");
+    samples.results.Send(prefix+"London\t5");
+    samples.results.Send(prefix+"done");
+    Assert(ui.workspace.Measurements(ui.page));
+    ui.running = true;
+    ui.choose(ui.hit(777,185));
+    Assert(!state.Busy());
+    ui.choose(ui.hit(777,185));
+    Assert(state.Busy());
+    Assert(state.groups.StartsWith("Asia\tTokyo A\t"));
+    const requests:Channel<string> = Channel.Create(1);
+    const results:Channel<string> = Channel.Create(1);
+    const changes:Channel<string> = Channel.Create(1);
+    ui.Advance(requests,results,changes,true);
+    Assert(changes.Receive().StartsWith("London\tAsia\tTokyo B\n"));
+    ui.Acknowledge("applied");
+    AssertEq(state.selected,"London");
+    Assert(state.groups.StartsWith("Asia\tTokyo B\t"));
+    Assert(ui.workspace.Sync(ui.page));
+    AssertEq(samples.Delay("Tokyo B"),33);
+}
+
+@Test
+fn DashboardAndHeaderRouting() {
+    const ui = Model();
+    const ids = [0,6,1,9,3,4,2,5,7,10,8];
+    for i in 0..Catalog.PageCount {
+        ui.choose(ui.hit(40,76+i*39));
+        AssertEq(ui.page,ids[i]);
+    }
+    ui.Select(0);
+    AssertEq(ui.hit(423,202),27);
+    AssertEq(ui.hit(806,201),22);
+    AssertEq(ui.hit(580,440),25);
+    AssertEq(ui.hit(821,496),24);
+    AssertEq(ui.hit(356,620),30);
+    AssertEq(ui.hit(594,620),23);
+    AssertEq(ui.hit(842,620),26);
+    AssertEq(ui.hit(312,301),0);
+    AssertEq(ui.hit(517,301),0);
+    AssertEq(ui.hit(681,34),ui.hit(702,299));
+    ui.choose(ui.hit(754,299));
+    Assert(ui.workspace.Modal());
+    AssertEq(ui.hit(923,30),0);
+    ui.key(50);
+    AssertEq(ui.page,0);
+    ui.key(27);
+    Assert(!ui.workspace.Modal());
+    AssertEq(ui.workspace.state.book.mode,"rule");
+    ui.Select(5);
+    ui.choose(ui.hit(745,34));
+    Assert(ui.workspace.Modal());
+    ui.choose(ui.hit(700,355));
+    AssertEq(ui.workspace.state.book.mode,"direct");
+    Assert(!ui.workspace.Modal());
+    AssertEq(ui.page,5);
+}
+
+@Test
+fn DashboardMetadataIsCommittedOnlyWithProfile() {
+    const ui = Model();
+    const state = ui.workspace.state;
+    const text = "proxies:\n  - name: 香港\n    type: http\n    server: localhost\n    port: 8000\nrules:\n  - MATCH,PROXY\n";
+    state.Open("example.yaml",text,"","");
+    AssertEq(state.kinds.Get("香港"),"http");
+    state.Open("bad.yaml","rules: []","","");
+    Assert(state.failed);
+    AssertEq(state.kinds.Get("香港"),"http");
+    state.Forget(state.book.active,false);
+    AssertEq(state.kinds.Len(),0);
+}

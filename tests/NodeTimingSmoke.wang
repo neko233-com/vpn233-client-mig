@@ -1,0 +1,138 @@
+// Drive the same controls, native frame and timing worker as the desktop.
+// The loopback peers answer CONNECT themselves, never forwarding it.
+import "../src/Desktop.wang" as Desktop;
+import "../src/Latency.wang" as Latency;
+import "../src/WorkspaceView.wang" as Pages;
+import FileSystem;
+import OperatingSystem;
+
+fn listener() -> int64 {
+    const fd = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(fd,true);
+    return fd;
+}
+
+fn node(name: string, fd: int64) -> string {
+    const port = Net.LocalAddr(fd).Split(":")[1];
+    return "  - \{name: {name}, type: http, server: localhost, port: {port}\}\n";
+}
+
+fn accept(fd: int64) -> int64 {
+    const until = Time.NowUs()+2500000;
+    var peer = Net.TcpAccept(fd);
+    while (peer == -1 && Time.NowUs() < until) {
+        Time.SleepMs(2);
+        peer = Net.TcpAccept(fd);
+    }
+    Assert(peer > 0);
+    Net.TcpSetNonblocking(peer,false);
+    Net.SetTimeout(peer,1500);
+    const expected = "CONNECT www.gstatic.com:443 HTTP/1.1\r\nHost: www.gstatic.com:443\r\n\r\n";
+    var request = "";
+    while (request.Len() < expected.Len()) {
+        const part = Net.TcpRecv(peer,128);
+        Assert(part != "");
+        request += part;
+    }
+    AssertEq(request,expected);
+    return peer;
+}
+
+fn allow(fd: int64) {
+    const peer = accept(fd);
+    Net.TcpSend(peer,"HTTP/1.1 200 OK\r\n\r\n");
+    Net.Close(peer);
+}
+
+fn settle(ui: Desktop.Session) {
+    const until = Time.NowUs()+2500000;
+    while (ui.workspace.samples.busy && Time.NowUs() < until) {
+        AssertEq(ui.Tick(false),"");
+        Time.SleepMs(2);
+    }
+    Assert(!ui.workspace.samples.busy && !ui.workspace.state.Busy());
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    const east = listener();
+    const west = listener();
+    const other = listener();
+    const text = "proxies:\n"+node("Tokyo A",east)+node("Tokyo B",west)+node("Paris",other)+
+    "proxy-groups:\n  - \{name: Asia, type: select, proxies: [Tokyo A, Tokyo B, Other, DIRECT, REJECT]\}\n"+
+    "  - \{name: Other, type: select, proxies: [Paris]\}\n"+
+    "  - \{name: Rotate, type: load-balance, strategy: round-robin, proxies: [Tokyo A, Tokyo B]\}\n"+
+    "rules:\n  - MATCH,Asia\n";
+    const ui = Desktop.Open(false);
+    Assert(ui.Available());
+    const panel = ui.workspace;
+    const state = panel.state;
+    state.Open("nodes.yaml",text,"Paris","");
+    Assert(state.Ready());
+    const original = state.Initial();
+    const samples = panel.samples;
+    const timing = Latency.Launch(samples.requests,samples.results);
+    ui.Select(Pages.Nodes);
+    AssertEq(ui.Tick(false),"");
+    ui.Click(270,205);
+    ui.Click(920,166);
+    AssertEq(samples.planned,1);
+    Assert(samples.Pending("Tokyo B"));
+    allow(west);
+    settle(ui);
+    AssertEq(Net.TcpAccept(east),-1);
+    const before = samples.Delay("Tokyo B");
+    Assert(before > 0 && samples.Delay("Tokyo A") == 0);
+    AssertEq(state.Initial(),original);
+
+    // Filtered group action preserves all prior results outside its scope.
+    ui.Click(620,116);
+    Assert(panel.Input(Pages.Nodes,"Tokyo A"));
+    ui.Click(826,116);
+    Assert(samples.Pending("Tokyo A") && !samples.Pending("Tokyo B"));
+    AssertEq(samples.planned,1);
+    allow(east);
+    settle(ui);
+    Assert(samples.Delay("Tokyo A") > 0);
+    AssertEq(samples.Delay("Tokyo B"),before);
+    AssertEq(Net.TcpAccept(west),-1);
+
+    // Map uses the same group without the node page's search filter.
+    ui.Select(Pages.World);
+    ui.Click(710,108);
+    AssertEq(samples.planned,2);
+    Assert(!samples.Pending("Paris"));
+    allow(east);
+    allow(west);
+    settle(ui);
+    AssertEq(samples.successful,2);
+    AssertEq(Net.TcpAccept(other),-1);
+    AssertEq(state.Initial(),original);
+
+    // Pool members are measurable but are never manually selected.
+    ui.Select(Pages.Nodes);
+    ui.Click(270,300);
+    ui.Click(466,556);
+    AssertEq(panel.Hit(Pages.Nodes,510,174),0);
+    ui.Click(646,166);
+    AssertEq(samples.planned,1);
+    Assert(samples.Pending("Tokyo A"));
+    const pending = accept(east);
+    AssertEq(ui.Tick(false),"");
+    ui.Click(923,114);
+    Assert(!samples.busy);
+    AssertEq(Net.TryTcpRecvInto(pending,Bytes.New(1),0,1),0);
+    Net.Close(pending);
+    AssertEq(state.Initial(),original);
+    AssertEq(Net.TcpAccept(other),-1);
+    Assert(!state.Busy() && !state.failed);
+    samples.requests.Send("stop");
+    Assert(timing.Join());
+    ui.Close();
+    Net.Close(east);
+    Net.Close(west);
+    Net.Close(other);
+    Assert(!FileSystem.exists("vpn233.local.json") && !FileSystem.exists("nodes.yaml"));
+    Io.Println("Node timing window: single card, filtered group, map scope, read-only pool and in-flight cancel passed");
+}

@@ -1,0 +1,116 @@
+// Each run owns both ends of every TCP stream. The desktop restarts the
+// embedded gateway from one accepted frame; it does not read a profile again.
+import OperatingSystem;
+import "../src/Worker.wang" as Worker;
+import "../src/Monitor.wang" as Monitor;
+
+const WAIT: int64 = 2000000;
+
+fn next(updates: Channel<string>) -> string {
+    const until = Time.NowUs()+WAIT;
+    while (updates.Len() == 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    const packet = updates.ReceiveOr("");
+    Assert(packet != "");
+    return packet;
+}
+
+fn joined(task: Task) {
+    const until = Time.NowUs()+WAIT;
+    while (!task.IsDone() && Time.NowUs() < until) { Time.SleepMs(1); }
+    Assert(task.IsDone() && task.Join());
+}
+
+fn expect(fd: int64, text: string) {
+    var received = "";
+    while (received.Len() < text.Len()) {
+        const chunk = Net.TcpRecv(fd,64);
+        Assert(chunk != "");
+        received += chunk;
+    }
+    AssertEq(received,text);
+}
+
+fn eof(fd: int64) {
+    AssertEq(Net.TryTcpRecvInto(fd,Bytes.New(1),0,1),0);
+    Net.Close(fd);
+}
+
+fn run(frame: string, proxy: string, origin: int64, rule: string, tag: string) {
+    const commands: Channel<int64> = Channel.Create(2);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const task = Worker.LaunchWithLevel(frame,commands,updates,changes,"debug");
+    const view = Monitor.New();
+    view.Apply(next(updates));
+    AssertEq(view.logs.Join("|"),"Listening on "+proxy);
+    AssertEq(view.live.Len()+view.closed.Len(),0);
+
+    const target = Net.LocalAddr(origin);
+    const client = Net.TryTcpOpen(proxy,1000);
+    Assert(client > 0);
+    Net.SetTimeout(client,1500);
+    Net.TcpSend(client,"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    expect(client,"HTTP/1.1 200 Connection Established\r\n\r\n");
+    const until = Time.NowUs()+WAIT;
+    var server = Net.TcpAccept(origin);
+    while (server == -1 && Time.NowUs() < until) {
+        Time.SleepMs(1);
+        server = Net.TcpAccept(origin);
+    }
+    Assert(server > 0);
+    Net.TcpSetNonblocking(server,false);
+    Net.SetTimeout(server,1500);
+    Net.TcpSend(client,tag);
+    expect(server,tag);
+    Net.TcpSend(server,"ack");
+    expect(client,"ack");
+    const due = Time.NowUs()+WAIT;
+    while (view.live.Len() == 0 && Time.NowUs() < due) { view.Apply(next(updates)); }
+    AssertEq(view.live.Len(),1);
+    AssertEq(view.live.Get(0).target,target);
+    AssertEq(view.live.Get(0).route,"DIRECT");
+    AssertEq(view.live.Get(0).rule,rule);
+    Assert(view.logs.Join("|").Contains("Rule #1 TCP CONNECT"));
+
+    // Both peers remain open until the worker itself tears the tunnel down.
+    commands.Send(Worker.Stop);
+    joined(task);
+    while (updates.Len() > 0) { view.Apply(updates.Receive()); }
+    AssertEq(view.live.Len(),0);
+    AssertEq(view.closed.Len(),1);
+    AssertEq(view.up,tag.Len());
+    AssertEq(view.down,3);
+    Assert(view.logs.Join("|").Contains("Listener stopped"));
+    eof(client);
+    eof(server);
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    const origin = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(origin,true);
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const proxy = Net.LocalAddr(guard);
+    // Without the accepted manual selection the first rule would reject.
+    const rule = "DST-PORT,"+Net.LocalAddr(origin).Split(":")[1]+",Gate";
+    const text = "proxy-groups:\n  - \{name: Gate, type: select, proxies: [REJECT, DIRECT]\}\nrules:\n  - "+rule+"\n  - MATCH,REJECT\n";
+    const frame = Worker.Pack(text,"\tGate\tDIRECT","",ParseI64(proxy.Split(":")[1]),"rule");
+    Assert(frame != "");
+    Net.Close(guard);
+    run(frame,proxy,origin,rule,"initial");
+    run(frame,proxy,origin,rule,"restart");
+
+    const occupied = Net.TcpListen(proxy);
+    const commands: Channel<int64> = Channel.Create(2);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const task = Worker.LaunchWithLevel(frame,commands,updates,changes,"debug");
+    Assert(next(updates).StartsWith("error:cannot listen on "+proxy+":"));
+    joined(task);
+    AssertEq(updates.Len(),0);
+    Net.Close(occupied);
+    run(frame,proxy,origin,rule,"recovered");
+    Net.Close(origin);
+    Io.Println("Process: same-port restart, policy and debug level, two-sided EOF, bind failure and recovery passed");
+}

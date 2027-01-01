@@ -1,0 +1,8 @@
+mixed-port: 17771
+proxies:
+  - name: local
+    type: socks5
+    server: 127.0.0.1
+    port: 17770
+rules:
+  - MATCH,PROXY

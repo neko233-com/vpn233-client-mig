@@ -1,0 +1,157 @@
+import OperatingSystem;
+import "Gateway.wang" as Gateway;
+import "Input.wang" as Input;
+import "Policy.wang" as Policy;
+import "Version.wang" as Version;
+
+// Match the active policy before formatting. A missing observation is not
+// the same as a complete query that matches no rule (REJECT).
+fn query(service: Gateway.Gateway, host: string, opt: Input.Options, explain: bool) -> string {
+    const index = service.plan.MatchFlow(host,opt.network,opt.port,opt.source,service.config.listen,opt.inbound);
+    if (index == -2) { return ""; }
+    const id = service.Exit(index);
+    var action = service.plan.Action(index);
+    const group = Policy.PoolIndex(id);
+    if (group >= 0) {
+        const pool = service.pools.Get(group);
+        const name = service.config.graph.groups.Get(group).name;
+        if (opt.network == "UDP" && pool.udp.Len() == 0) {
+            action = "REJECT";
+            if (explain) { action += " (UDP unavailable via " + name + ")"; }
+        } else if (explain) {
+            action += " "+name+" [round-robin TCP="+ToString(pool.tcp.Len())+" UDP="+ToString(pool.udp.Len())+"]";
+        }
+    } else if (id >= 0) {
+        const node = service.config.nodes.Get(id);
+        if (opt.network == "UDP" && (node.kind != "socks5" || !node.udp)) {
+            action = "REJECT";
+            if (explain) { action += " (UDP unavailable via " + node.name + ")"; }
+        } else if (explain) { action += " " + node.name; }
+    }
+    if (explain) { action += " : " + service.Rule(index); }
+    return action;
+}
+
+pub fn Run(args: List<string>, service: Gateway.Gateway, opt: Input.Options) {
+    const cmd = args.Get(0);
+    if (service.error != "") { Input.Fail(service.error); return; }
+    if (cmd == "route" || cmd == "explain") {
+        const answer = query(service,args.Get(1),opt,cmd == "explain");
+        if (answer == "") {
+            Input.Fail("incomplete route context: supply the required --network, --port, --src-port or --in-type");
+            return;
+        }
+        Io.Println(answer);
+        return;
+    }
+    if (cmd == "groups") {
+        Io.Println(service.config.graph.Display().Replace("\t\t","\t[round-robin]\t"));
+        return;
+    }
+    if (cmd == "nodes") { Io.Println(service.config.names); return; }
+    const address = "127.0.0.1:" + ToString(service.config.listen);
+    if (cmd == "check") { Io.Println("OK " + address); return; }
+    if (!service.Start()) { Input.Fail(service.error); return; }
+    Io.Println("VPN233 listening on " + address + " (HTTP / CONNECT / SOCKS5)");
+    while (service.Step(500)) {}
+    service.Close();
+    Input.Fail(service.error);
+}
+
+pub fn Command(args: List<string>) -> int32 {
+    if (args.Len() == 1 && args.Get(0) == "--version") { Io.Println(Version.Label()); return 0; }
+    if (args.Len() == 0 || args.Get(0) == "--help") {
+        Io.Println(Version.Label()+" | Wang loopback TCP and SOCKS5 UDP proxy");
+        Io.Println("vpn233 check|nodes|groups|serve PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]");
+        Io.Println("vpn233 route|explain HOST PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]");
+        Io.Println("    [--network tcp|udp] [--port PORT] [--src-port PORT] [--in-type http|socks]");
+        Io.Println("SERVERS: up to three comma-separated IPv4 addresses or 127.0.0.1:PORT, in priority order");
+        return 0;
+    }
+    const cmd = args.Get(0);
+    var first: int32 = 1;
+    if (cmd == "route" || cmd == "explain") { first = 2; }
+    else if (cmd != "check" && cmd != "nodes" && cmd != "groups" && cmd != "serve") {
+        Input.Fail("unknown command; use --help");
+        return 0;
+    }
+    return first;
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    const first = Command(args);
+    if (first == 0) { return; }
+    const opt = Input.Load(args, first);
+    if (opt.error != "") { Input.Fail(opt.error); return; }
+    if (opt.descriptor != "" || opt.ca.Len() > 0) {
+        Input.Fail("this build has no TLS provider");
+        return;
+    }
+    Run(args, Gateway.Prepare(opt.text, opt.selected, opt.resolver), opt);
+}
+
+@Test
+fn QueryPoolHasNoSelectionSideEffects() {
+    const text = r#"proxies:
+  - {name: alpha, type: http, server: localhost, port: 8101}
+  - {name: beta, type: socks5, server: localhost, port: 8102, udp: true}
+proxy-groups:
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [alpha, beta]}
+  - {name: Web, type: load-balance, strategy: round-robin, proxies: [alpha]}
+rules:
+  - DOMAIN,web.test,Web
+  - MATCH,Pool
+"#;
+    const service = Gateway.Prepare(text,"","");
+    AssertEq(service.error,"");
+    const opt = Input.Local("");
+    AssertEq(query(service,"demo.test",opt,true),"PROXY Pool [round-robin TCP=2 UDP=1] : MATCH,Pool");
+    opt.network = "UDP";
+    AssertEq(query(service,"web.test",opt,true),"REJECT (UDP unavailable via Web) : DOMAIN,web.test,Web");
+    AssertEq(query(service,"web.test",opt,false),"REJECT");
+    AssertEq(query(service,"demo.test",opt,false),"PROXY");
+    AssertEq(service.pools.Get(0).TakeTcp(),0);
+    AssertEq(service.pools.Get(0).TakeUdp(),1);
+}
+
+@Test
+fn QueryShowsSelectedNodeAndUdpSupport() {
+    const text = r#"proxies:
+  - {name: West, type: http, server: localhost, port: 8100}
+  - {name: East, type: socks5, udp: true, server: localhost, port: 8101}
+proxy-groups:
+  - {name: Regional, type: select, proxies: [West, East]}
+rules:
+  - DOMAIN,example.test,Regional
+"#;
+    const normal = Gateway.Prepare(text,"","");
+    const opt = Input.Local("");
+    AssertEq(normal.error,"");
+    AssertEq(query(normal,"example.test",opt,false),"PROXY");
+    AssertEq(query(normal,"example.test",opt,true),"PROXY West : DOMAIN,example.test,Regional");
+    AssertEq(query(normal,"unmatched.test",opt,false),"REJECT");
+    opt.network = "UDP";
+    AssertEq(query(normal,"example.test",opt,false),"REJECT");
+    AssertEq(query(normal,"example.test",opt,true),"REJECT (UDP unavailable via West) : DOMAIN,example.test,Regional");
+    const east = Gateway.Prepare(text,"West\tRegional\tEast","");
+    AssertEq(east.error,"");
+    AssertEq(query(east,"example.test",opt,true),"PROXY East : DOMAIN,example.test,Regional");
+}
+
+@Test
+fn QueryContextKeepsListenerAndClientPortsSeparate() {
+    const rule = "AND,((IN-PORT,7770),(NETWORK,TCP),(IN-TYPE,HTTP),(SRC-PORT,40123),(DST-PORT,443)),DIRECT";
+    const service = Gateway.Prepare("rules:\n  - " + rule + "\n  - MATCH,REJECT\n","","");
+    AssertEq(service.error,"");
+    const opt = Input.Local("");
+    AssertEq(query(service,"example.test",opt,true),"");
+    opt.network = "TCP";
+    opt.inbound = "HTTP";
+    opt.source = 40123;
+    AssertEq(query(service,"example.test",opt,false),"");
+    opt.port = 443;
+    AssertEq(query(service,"example.test",opt,true),"DIRECT : " + rule);
+    opt.port = 80;
+    AssertEq(query(service,"example.test",opt,true),"REJECT : MATCH,REJECT");
+}

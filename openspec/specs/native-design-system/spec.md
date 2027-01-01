@@ -93,3 +93,14 @@
 
 - **WHEN** 鼠标移入侧边栏入口
 - **THEN** 背景在 200 ms 内变化，文字不位移，内容区不重排
+
+### Requirement: Desktop appearance selection
+The Windows x64 and Apple Silicon client SHALL switch between light and dark palettes without changing control geometry, resetting navigation or restarting the network worker. Only appearance and diagnostic preferences may be saved separately. Startup MUST NOT create preferences without a user action.
+
+#### Scenario: Reopen after a change
+- **WHEN** a user selects dark mode and closes the app
+- **THEN** the next launch in the same workspace uses dark colors on all pages
+
+#### Scenario: Preference conflict
+- **WHEN** the preferences cannot be read or have changed outside the running session
+- **THEN** the desktop keeps working without overwriting the unrecognized file

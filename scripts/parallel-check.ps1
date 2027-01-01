@@ -50,11 +50,12 @@ try {
     if ($changed.Count -gt 0) { $changed | ForEach-Object { Write-Host "  $_" } }
 
     if (-not $SkipTests) {
-        & go test ./...
-        if ($LASTEXITCODE -ne 0) { throw "go test failed" }
-
-        & go tool mygo vet .
-        if ($LASTEXITCODE -ne 0) { throw "mygo vet failed" }
+        & wang task check
+        if ($LASTEXITCODE -ne 0) { throw "Wang checks failed" }
+        if ($Lane -eq "L00") {
+            & pwsh -NoProfile -File scripts/check-desktop.ps1
+            if ($LASTEXITCODE -ne 0) { throw "Desktop checks failed" }
+        }
 
         $env:OPENSPEC_CONCURRENCY = "32"
         & openspec validate --all --strict --concurrency 32

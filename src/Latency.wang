@@ -1,0 +1,275 @@
+// Manual, in-memory CONNECT timing. Only the upstream proxy may resolve the
+// fixed destination. Neither a TLS handshake nor a service check is implied.
+import "Dns.wang" as Dns;
+import "Profile.wang" as Profile;
+import "Policy.wang" as Policy;
+import "Upstream.wang" as Upstream;
+
+const PARALLEL = 4;
+const LIMIT = 262144;
+
+fn header(generation: int64, text: string, resolver: string, listen: int64) -> string {
+    if (generation < 0 || listen < 0 || listen > 65535 || text == "" || text.Len() > LIMIT ||
+    (resolver != "" && !Dns.ValidResolvers(resolver))) { return ""; }
+    return "{generation}\t{listen}\t{resolver}";
+}
+
+pub fn Pack(generation: int64, text: string, resolver: string, listen: int64) -> string {
+    const head = header(generation,text,resolver,listen);
+    if (head == "") { return ""; }
+    return head+"\n"+text;
+}
+
+fn scope(names: string) -> Set<string> {
+    const seen: Set<string> = Set.New();
+    if (names == "" || names.Len() > LIMIT) { return seen; }
+    for name in names.Split("\n") {
+        const key = name.ToUpper();
+        if (!Policy.Label(name) || key == "DIRECT" || key == "REJECT" || key == "PROXY" ||
+        key == "NO-RESOLVE" || !seen.Add(name)) { return Set.New(); }
+    }
+    return seen;
+}
+
+// Only the original three-field request means "all". A scoped request has
+// a fourth field giving the character length of its exact-name block.
+pub fn PackOnly(generation: int64, text: string, resolver: string, listen: int64, names: string) -> string {
+    const head = header(generation,text,resolver,listen);
+    if (head == "" || scope(names).Len() == 0) { return ""; }
+    return head+"\t"+ToString(names.Len())+"\n"+names+"\n"+text;
+}
+
+fn decimal(text: string, width: int32) -> bool {
+    if (text == "" || text.Len() > width) { return false; }
+    const bytes = Bytes.FromString(text);
+    for i in 0..bytes.Len() {
+        if (bytes[i] < 48 || bytes[i] > 57) { return false; }
+    }
+    return true;
+}
+
+// A single worker owns all four slots. Each turn advances a bounded amount
+// of DNS or TCP work. No blocking child task must drain before cancellation.
+class Job {
+    name: string;
+    kind: string;
+    port: int64;
+    start: int64;
+    lookup: Dns.Lookup;
+    dial: Upstream.Pending;
+    dialing: bool;
+    result: int64;
+
+    fn close() {
+        self.lookup.Close();
+        self.dial.Close();
+    }
+
+    // Zero means pending. A completed tunnel is never used to carry data.
+    fn step(dns: Dns.Resolver, listen: int64, requests: Channel<string>) -> int64 {
+        if (Time.NowUs()-self.start >= 11000000) { return -1; }
+        if (!self.dialing) {
+            if (!dns.Advance(self.lookup)) { return 0; }
+            const ip = self.lookup.ip;
+            if (ip == "" || ip == "0.0.0.0" || (ip.StartsWith("127.") && self.port == listen) ||
+            requests.Len() > 0) { return -1; }
+            self.dial = Upstream.Begin(self.kind,ip,self.port,"www.gstatic.com",443);
+            self.dialing = true;
+        }
+        const status = self.dial.Advance();
+        if (status <= 0) { return status; }
+        const elapsed = (Time.NowUs()-self.start+999)/1000;
+        if (elapsed < 0 || elapsed > 11000) { return -1; }
+        if (elapsed == 0) { return 1; }
+        return elapsed;
+    }
+}
+
+fn begin(node: Profile.Node, dns: Dns.Resolver) -> Job {
+    const job = new Job {
+        name:node.name,kind:node.kind,port:node.port,start:Time.NowUs(),lookup:Dns.Empty(),
+        dial:Upstream.Empty(),dialing:false,result:0
+    };
+    if (node.kind != "http" && node.kind != "socks5") { job.result = -2; }
+    else { job.lookup = dns.Begin(node.server); }
+    return job;
+}
+
+fn finish(prefix: string, requests: Channel<string>, results: Channel<string>) {
+    while (requests.Len() == 0 && !results.TrySend(prefix+"done")) { Time.SleepMs(2); }
+}
+
+fn batch(packet: string, requests: Channel<string>, results: Channel<string>) {
+    const end = packet.IndexOf("\n");
+    if (end < 0 || end > 33+Dns.MaxList) { return; }
+    const fields = packet.Substr(0,end).Split("\t");
+    if ((fields.Len() != 3 && fields.Len() != 4) || !decimal(fields[0],19) || !decimal(fields[1],5)) { return; }
+    const prefix = fields[0]+"\t";
+    const resolver = fields[2];
+    var listen = ParseI64(fields[1]);
+    if (listen > 65535 || (resolver != "" && !Dns.ValidResolvers(resolver))) { return; }
+    var at = end+1;
+    var requested: Set<string> = Set.New();
+    const scoped = fields.Len() == 4;
+    if (scoped) {
+        if (!decimal(fields[3],6)) { finish(prefix,requests,results); return; }
+        const n = fields[3].ToInt();
+        if (n < 1 || n > LIMIT || at+n >= packet.Len() || packet.Substr(at+n,1) != "\n") {
+            finish(prefix,requests,results);
+            return;
+        }
+        requested = scope(packet.Substr(at,n));
+        if (requested.Len() == 0) { finish(prefix,requests,results); return; }
+        at += n+1;
+    }
+    if (packet.Len()-at > LIMIT) { finish(prefix,requests,results); return; }
+    const cfg = Profile.Parse(packet.Substr(at,packet.Len()-at),"");
+    if (cfg.error != "") { finish(prefix,requests,results); return; }
+    if (listen == 0) { listen = cfg.listen; }
+
+    // Validate the complete scope against concrete nodes before even the
+    // first lookup. A stale group or typo cannot cause a partial test.
+    const indices: List<int32> = List.New();
+    for i in 0..cfg.nodes.Len() {
+        if (!scoped || requested.Has(cfg.nodes.Get(i).name)) { indices.Push(i as int32); }
+    }
+    if (scoped && indices.Len() != requested.Len()) { finish(prefix,requests,results); return; }
+    const dns = Dns.New(resolver);
+    const active: List<Job> = List.New();
+    var next = 0;
+    while (requests.Len() == 0) {
+        while (next < indices.Len() && active.Len() < PARALLEL && requests.Len() == 0) {
+            active.Push(begin(cfg.nodes.Get(indices.Get(next)),dns));
+            next += 1;
+        }
+        if (active.Len() == 0) { finish(prefix,requests,results); return; }
+        var progress = false;
+        var i = 0;
+        while (i < active.Len() && requests.Len() == 0) {
+            const job = active.Get(i);
+            if (job.result == 0) {
+                job.result = job.step(dns,listen,requests);
+                if (job.result != 0) { job.close(); }
+            }
+            if (job.result != 0 && requests.Len() == 0 && results.TrySend(prefix+job.name+"\t"+ToString(job.result))) {
+                active.RemoveAt(i);
+                progress = true;
+            } else { i += 1; }
+        }
+        if (!progress && requests.Len() == 0) { Time.SleepMs(1); }
+    }
+    // Cancellation, replacement and stop all preserve the queued command.
+    for i in 0..active.Len() { active.Get(i).close(); }
+}
+
+fn run(requests: Channel<string>, results: Channel<string>) {
+    while (true) {
+        const packet = requests.Receive();
+        if (packet == "stop") { return; }
+        if (packet != "cancel" && requests.Len() == 0) { batch(packet, requests, results); }
+    }
+}
+
+pub fn Launch(requests: Channel<string>, results: Channel<string>) -> Task {
+    return Task.Launch(run, requests, results);
+}
+
+@Test
+fn LatencyFrames() {
+    const text = "rules:\r\n  - MATCH,DIRECT\r\n";
+    AssertEq(Pack(12, text, "127.0.0.1:1234", 65535), "12\t65535\t127.0.0.1:1234\n" + text);
+    AssertEq(Pack(0, text, "", 0), "0\t0\t\n" + text);
+    AssertEq(Pack(-1, text, "", 0), "");
+    AssertEq(Pack(1, text, "", 65536), "");
+    AssertEq(Pack(1, text, "localhost\n", 0), "");
+    const requests: Channel<string> = Channel.Create(1);
+    const results: Channel<string> = Channel.Create(1);
+    batch("1\tinvalid\t\n" + text, requests, results);
+    AssertEq(results.Len(), 0);
+    batch(Pack(2, text, "", 0), requests, results);
+    AssertEq(results.Receive(), "2\tdone");
+    const full = "127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347";
+    batch(Pack(9223372036854775807,text,full,65535),requests,results);
+    AssertEq(results.ReceiveOr(""),"9223372036854775807\tdone");
+}
+
+@Test
+fn LatencyRejectsUnsafeRoutes() {
+    const requests: Channel<string> = Channel.Create(1);
+    const dns = Dns.New("");
+    const node = new Profile.Node {name:"local",kind:"direct",port:7770,server:"localhost",tlsName:"",udp:false};
+    AssertEq(begin(node,dns).result,-2);
+    node.kind = "https";
+    AssertEq(begin(node,dns).result,-2);
+    node.kind = "http";
+    node.server = "unresolved.test";
+    AssertEq(begin(node,dns).step(dns,0,requests),-1);
+    node.server = "localhost";
+    AssertEq(begin(node,dns).step(dns,7770,requests),-1);
+    node.server = "127.0.0.2";
+    node.kind = "socks5";
+    AssertEq(begin(node,dns).step(dns,7770,requests),-1);
+}
+
+@Test
+fn LatencyLocalBatch() {
+    const guard = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(guard, true);
+    const port = Net.LocalAddr(guard).Split(":")[1];
+    const text = r#"mixed-port: PORT
+proxies:
+  - {name: loop, type: http, server: localhost, port: PORT}
+  - {name: secure, type: https, server: localhost, port: PORT}
+rules:
+  - MATCH,DIRECT
+"#;
+    const requests: Channel<string> = Channel.Create(4);
+    const results: Channel<string> = Channel.Create(4);
+    batch(Pack(7, text.Replace("PORT", port), "", 0), requests, results);
+    AssertEq(results.Len(), 3);
+    const first = results.Receive();
+    const second = results.Receive();
+    Assert(first == "7\tloop\t-1" || second == "7\tloop\t-1");
+    Assert(first == "7\tsecure\t-2" || second == "7\tsecure\t-2");
+    AssertEq(results.Receive(), "7\tdone");
+    AssertEq(Net.TcpAccept(guard), -1);
+    Net.Close(guard);
+}
+
+@Test
+fn LatencyScopeValidation() {
+    const text = r#"proxies:
+  - {name: "上海 一", type: http, server: localhost, port: 12345}
+  - {name: other, type: https, server: localhost, port: 12345}
+  - {name: "东京", type: socks5, server: localhost, port: 12345}
+proxy-groups:
+  - {name: Group, type: select, proxies: [other, DIRECT]}
+rules:
+  - MATCH,Group
+"#;
+    for invalid in ["","\n","\nother","other\n","other\n\n东京","other\nother","other\tbad","x\r",
+    " other","东京 ","bad,key","https://invalid","DIRECT","reject","Proxy","No-resolve"] {
+        AssertEq(PackOnly(1,text,"",12345,invalid),"");
+    }
+    AssertEq(PackOnly(1,text,"invalid",12345,"other"),"");
+    const requests: Channel<string> = Channel.Create(2);
+    const results: Channel<string> = Channel.Create(8);
+    const names = "上海 一\n东京";
+    const resolver = "127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347";
+    batch(PackOnly(8,text,resolver,12345,names),requests,results);
+    AssertEq(results.Len(),3);
+    AssertEq(results.ReceiveOr(""),"8\t上海 一\t-1");
+    AssertEq(results.ReceiveOr(""),"8\t东京\t-1");
+    AssertEq(results.ReceiveOr(""),"8\tdone");
+    for invalid in ["other\nmissing","other\nGroup","Other"] {
+        batch(PackOnly(9,text,"",12345,invalid),requests,results);
+        AssertEq(results.ReceiveOr(""),"9\tdone");
+    }
+    batch(PackOnly(9,text+"unexpected: invalid\n","",12345,"other"),requests,results);
+    AssertEq(results.ReceiveOr(""),"9\tdone");
+    for frame in ["0\n\n","5\nother!","11\nother\nother\n","4\nsome\n","9\nbad\n"] {
+        batch("9\t12345\t\t"+frame+text,requests,results);
+        AssertEq(results.ReceiveOr(""),"9\tdone");
+    }
+    AssertEq(results.Len(),0);
+}

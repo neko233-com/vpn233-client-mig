@@ -1,0 +1,95 @@
+// A connection attempt belongs to one gateway and one selected route.
+// No socket or TLS session is shared with a background task.
+import Binary;
+import "Dns.wang" as Dns;
+import "Upstream.wang" as Upstream;
+import "Relay.wang" as Relay;
+import "Protocol.wang" as Protocol;
+
+const RESOLVING = 0;
+const OPENING = 1;
+const VERIFYING = 2;
+const READY = 3;
+const CLOSED = 4;
+
+pub class Attempt {
+    client: int64;
+    remote: int64;
+    endpoint: Relay.Endpoint;
+    target: string;
+    via: string;
+    chain: string;
+    rule: string;
+    kind: string;
+    request: Protocol.Request;
+    private serverPort: int64;
+    private listen: int64;
+    private identity: string;
+    private phase: int32;
+    private deadline: int64;
+    private lookup: Dns.Lookup;
+    private dial: Upstream.Pending;
+
+    // 0 means pending, 1 transfers to the relay, -1 means cancel.
+    pub fn Advance(resolver: Dns.Resolver,connector: Relay.Connector) -> int32 {
+        if (self.phase == CLOSED || Time.NowUs() >= self.deadline) { return -1; }
+        if (self.phase == RESOLVING) {
+            if (!resolver.Advance(self.lookup)) { return 0; }
+            const ip = self.lookup.ip;
+            self.lookup.Close();
+            if (ip == "" || (ip == "127.0.0.1" && self.serverPort == self.listen)) { return -1; }
+            // For TLS only open the socket here. Never issue a plaintext
+            // CONNECT or forward payload until the protected endpoint is ready.
+            var transport = self.kind;
+            if (transport == "https") { transport = "direct"; }
+            self.dial = Upstream.Begin(transport,ip,self.serverPort,self.request.host,self.request.port);
+            self.phase = OPENING;
+        }
+        if (self.phase == OPENING) {
+            const state = self.dial.Advance();
+            if (state != 1) { return state; }
+            self.remote = self.dial.Take();
+            self.dial.Close();
+            if (self.remote <= 0) { return -1; }
+            if (self.kind == "https") {
+                self.endpoint = connector.Protect(self.remote,self.identity,self.request.host,self.request.port);
+                if (self.endpoint.Handle() != self.remote) { return -1; }
+                self.phase = VERIFYING;
+            } else {
+                self.endpoint = Relay.Socket(self.remote);
+                self.phase = READY;
+            }
+        }
+        if (self.phase == VERIFYING) {
+            const status = self.endpoint.AdvanceOpen();
+            if (status != 1) { return status; }
+            self.phase = READY;
+        }
+        if (self.phase != READY || Time.NowUs() >= self.deadline) { return -1; }
+        return 1;
+    }
+
+    pub fn Cancel(reply: bool) {
+        if (self.phase == CLOSED) { return; }
+        self.phase = CLOSED;
+        self.lookup.Close();
+        self.dial.Close();
+        self.endpoint.Release();
+        if (self.remote > 0) { Net.Close(self.remote); self.remote = 0; }
+        if (reply) { Protocol.Reply(self.client,self.request.kind,5); }
+        Net.Close(self.client);
+        self.client = 0;
+    }
+}
+
+pub fn Begin(client: int64,request: Protocol.Request,kind: string,server: string,port: int64,
+identity: string,listen: int64,resolver: Dns.Resolver,target: string,via: string,chain: string,rule: string) -> Attempt {
+    const head = Bytes.New(request.head.Len());
+    if (head.Len() > 0) { Binary.copy(head,0,request.head,0,head.Len()); }
+    const copy = new Protocol.Request { host:request.host, port:request.port, kind:request.kind, head:head, length:request.length };
+    return new Attempt {
+        client:client, remote:0, endpoint:Relay.Socket(-1), target:target, via:via, chain:chain, rule:rule, kind:kind, request:copy,
+        serverPort:port,listen:listen,identity:identity,phase:RESOLVING,deadline:Time.NowUs()+15000000,
+        lookup:resolver.Begin(server),dial:Upstream.Empty()
+    };
+}

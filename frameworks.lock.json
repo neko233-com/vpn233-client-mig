@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "packages": [
+    {
+      "name": "WangGUI-Canvas",
+      "tag": "v0.1.0",
+      "commit": "d44a31a89d0349288cc6ebbc21ad6575914be175",
+      "sha256": "0bbc8a659dec890f8e126a0b4bf394c76ea9b2bad7a8702661ede9820b622bb9"
+    },
+    {
+      "name": "WangGUI-Controls",
+      "tag": "v0.2.0",
+      "commit": "c30a6dca3d6f14d6a8ddbfdba5a5d5be70a3ffa0",
+      "sha256": "53eab32729e2a3b8f822b986d28c0d66e64db1cf5bc4ae3448d863264e33eaa9"
+    },
+    {
+      "name": "WangGUI-Charts",
+      "tag": "v0.1.0",
+      "commit": "c6554d85f077ae7883dd23f8f73618d64db45056",
+      "sha256": "a5cf730b15a0812efaf75bc22b952d1956236c3ffe6d350fa42ee56637b25984"
+    },
+    {
+      "name": "WangGUI-Window",
+      "tag": "v0.1.0",
+      "commit": "a36ceaea0c614a3e8129c5db1dc1920d3f26df35",
+      "sha256": "9075401ce90a457c45cbe45abaa0c78ee6f804f0d8275b057b832fe3d3ad3cd7"
+    },
+    {
+      "name": "WangGUI-Mono",
+      "tag": "v0.1.0",
+      "commit": "3df256a5e154382597cfa6bda1546e863adc824a",
+      "sha256": "25dd59c631eddaba6b8533287c4710d0c8583c256a3bed08cfea31aec48e61fc"
+    },
+    {
+      "name": "WangGUI-Retro",
+      "tag": "v0.1.0",
+      "commit": "5db4eb89c46d270e03705f45d624e28f4a82fe6d",
+      "sha256": "e9c1f6780c559ee93240c6011584daa26a8efccd77d52c9faae72a117fbe67fe"
+    }
+  ]
+}

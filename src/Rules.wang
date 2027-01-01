@@ -1,0 +1,450 @@
+// Validate once at profile load. Routing never resolves names or opens sockets.
+import Uri;
+import "RuleFields.wang" as Fields;
+
+// Uri.origin validates DNS labels, rejects ambiguous numeric hosts, and
+// expands IPv6 addresses (including dotted tails) to eight hex groups.
+fn canonical(raw: string) -> string {
+    if (raw == "" || raw.Len() > 254 || raw.Contains("/") || raw.Contains("?") || raw.Contains("#")) { return ""; }
+    var authority = raw;
+    if (raw.Contains(":")) {
+        if (raw.StartsWith("[")) {
+            if (!raw.EndsWith("]")) { return ""; }
+        } else {
+            authority = "[" + raw + "]";
+        }
+    }
+    const parsed = Uri.origin("http://" + authority, 261);
+    if (!parsed.ok) { return ""; }
+    if (parsed.host.EndsWith(".")) { return parsed.host.Substr(0, parsed.host.Len() - 1); }
+    return parsed.host;
+}
+
+// Only called with canonical hosts. An empty result denotes a DNS name.
+fn address(host: string) -> bytes {
+    if (host.StartsWith("[")) {
+        const octets = Bytes.New(16);
+        const digits = host.Substr(1, host.Len() - 2).Replace(":", "");
+        var i: int32 = 0;
+        while (i < 16) {
+            const high = "0123456789abcdef".IndexOf(digits.Substr(i * 2, 1));
+            const low = "0123456789abcdef".IndexOf(digits.Substr(i * 2 + 1, 1));
+            octets[i] = high * 16 + low;
+            i += 1;
+        }
+        return octets;
+    }
+    const last = host.Substr(host.Len() - 1, 1);
+    if (!"0123456789".Contains(last)) { return Bytes.New(0); }
+    const parts = host.Split(".");
+    if (parts.Len() != 4) { return Bytes.New(0); }
+    const octets = Bytes.New(4);
+    var i: int32 = 0;
+    while (i < 4) {
+        const octet = decimal(parts[i], 255);
+        if (octet < 0) { return Bytes.New(0); }
+        octets[i] = octet;
+        i += 1;
+    }
+    return octets;
+}
+
+fn decimal(text: string, maximum: int32) -> int32 {
+    if (text == "" || text.Len() > 3 || (text.Len() > 1 && text.StartsWith("0"))) { return -1; }
+    const chars = text.AsBytes();
+    var i: int32 = 0;
+    var count: int32 = 0;
+    while (i < chars.Len()) {
+        const digit = (chars[i] as int32) - 48;
+        if (digit < 0 || digit > 9) { return -1; }
+        count = count * 10 + digit;
+        i += 1;
+    }
+    if (count > maximum) { return -1; }
+    return count;
+}
+
+fn inNetwork(ip: bytes, network: bytes, bits: int32) -> bool {
+    if (ip.Len() != network.Len()) { return false; }
+    var i: int32 = 0;
+    while (i < bits / 8) {
+        if (ip[i] != network[i]) { return false; }
+        i += 1;
+    }
+    if (bits % 8 == 0) { return true; }
+    const divisors: [int32] = [1, 128, 64, 32, 16, 8, 4, 2];
+    return ((ip[i] as int32) / divisors[bits % 8]) == ((network[i] as int32) / divisors[bits % 8]);
+}
+
+// A host-only query does not imply TCP, port 443 or a particular inbound.
+pub const Incomplete: int32 = -2;
+const UNKNOWN = -1;
+const YES = 1;
+const NO = 0;
+const MAX_DEPTH = 8;
+const MAX_TERMS = 64;
+
+class Flow {
+    host: string;
+    ip: bytes;
+    transport: string;
+    inbound: string;
+    destination: int64;
+    source: int64;
+    listen: int64;
+}
+
+fn test(ok: bool) -> int32 {
+    if (ok) { return YES; }
+    return NO;
+}
+
+fn portTest(ranges: List<int32>, port: int64) -> int32 {
+    if (port == 0) { return UNKNOWN; }
+    return test(Fields.Contains(ranges,port));
+}
+
+// Pre-order storage: end skips a complete subtree for short-circuit evaluation.
+class Condition {
+    kind: string;
+    end: int32;
+    value: string;
+    network: bytes;
+    bits: int32;
+    ranges: List<int32>;
+
+    fn matches(flow: Flow) -> int32 {
+        if (self.kind == "MATCH") { return YES; }
+        if (self.kind == "NETWORK") {
+            if (flow.transport == "") { return UNKNOWN; }
+            return test(flow.transport == self.value);
+        }
+        if (self.kind == "IN-TYPE") {
+            if (flow.inbound == "") { return UNKNOWN; }
+            return test(self.value == "BOTH" || self.value == flow.inbound);
+        }
+        if (self.kind == "DST-PORT") { return portTest(self.ranges,flow.destination); }
+        if (self.kind == "SRC-PORT") { return portTest(self.ranges,flow.source); }
+        if (self.kind == "IN-PORT") { return portTest(self.ranges,flow.listen); }
+        const host = flow.host;
+        const ip = flow.ip;
+        if (self.kind == "DOMAIN") { return test(host == self.value); }
+        if (self.kind == "DOMAIN-SUFFIX") { return test(ip.Len() == 0 && (host == self.value || host.EndsWith("." + self.value))); }
+        if (self.kind == "DOMAIN-KEYWORD") { return test(ip.Len() == 0 && host.Contains(self.value)); }
+        if (self.kind == "DOMAIN-WILDCARD") { return test(ip.Len() == 0 && Fields.Wildcard(self.value,host)); }
+        if (self.kind == "IP-CIDR" && host.StartsWith("[0000:0000:0000:0000:0000:ffff:")) {
+            return test(inNetwork(ip.Slice(12,16),self.network,self.bits));
+        }
+        if (self.kind == "IP-CIDR" || self.kind == "IP-CIDR6") { return test(inNetwork(ip,self.network,self.bits)); }
+        return NO;
+    }
+
+    fn leaf(raw: string) -> bool {
+        const kind = self.kind;
+        if (kind == "NETWORK" || kind == "IN-TYPE") {
+            self.value = raw.ToUpper();
+            if (kind == "NETWORK") { return self.value == "TCP" || self.value == "UDP"; }
+            if (self.value == "HTTP/SOCKS" || self.value == "SOCKS/HTTP") { self.value = "BOTH"; return true; }
+            return self.value == "SOCKS" || self.value == "HTTP";
+        }
+        if (kind == "DST-PORT" || kind == "SRC-PORT" || kind == "IN-PORT") {
+            self.ranges = Fields.Ports(raw);
+            return self.ranges.Len() > 0;
+        }
+        if (kind == "IP-CIDR" || kind == "IP-CIDR6") {
+            const options = raw.Split(",");
+            if (options.Len() > 2 || (options.Len() == 2 && options[1].Trim().ToLower() != "no-resolve")) { return false; }
+            const parts = options[0].Trim().Split("/");
+            if (parts.Len() != 2) { return false; }
+            const name = canonical(parts[0]);
+            if (name == "") { return false; }
+            self.network = address(name);
+            if (kind == "IP-CIDR" && self.network.Len() != 4) { return false; }
+            if (kind == "IP-CIDR6" && self.network.Len() != 16) { return false; }
+            self.bits = decimal(parts[1],self.network.Len()*8);
+            return self.bits >= 0;
+        }
+        if (kind == "DOMAIN" || kind == "DOMAIN-SUFFIX") {
+            self.value = canonical(raw);
+            if (self.value == "") { return false; }
+            return kind == "DOMAIN" || address(self.value).Len() == 0;
+        }
+        self.value = raw.ToLower();
+        if (kind == "DOMAIN-KEYWORD") { return keyword(self.value); }
+        if (kind == "DOMAIN-WILDCARD") { return Fields.ValidPattern(self.value); }
+        return false;
+    }
+}
+
+class Entry {
+    source: string;
+    action: string;
+    terms: List<Condition>;
+
+    fn evaluate(flow: Flow,at: int32) -> int32 {
+        const term = self.terms.Get(at);
+        if (term.kind == "NOT") {
+            const value = self.evaluate(flow,at+1);
+            if (value == UNKNOWN) { return UNKNOWN; }
+            return YES-value;
+        }
+        if (term.kind != "AND" && term.kind != "OR") { return term.matches(flow); }
+        var decisive = NO;
+        if (term.kind == "OR") { decisive = YES; }
+        var answer = YES-decisive;
+        var i = at+1;
+        while (i < term.end) {
+            const result = self.evaluate(flow,i);
+            if (result == decisive) { return decisive; }
+            if (result == UNKNOWN) { answer = UNKNOWN; }
+            i = self.terms.Get(i).end;
+        }
+        return answer;
+    }
+
+    fn compileLine() -> bool {
+        const fields = self.source.Split(",");
+        var last = fields.Len()-1;
+        if (last < 1) { return false; }
+        const noResolve = fields[last].Trim().ToLower() == "no-resolve";
+        if (noResolve) {
+            const kind = fields[0].Trim().ToUpper();
+            if (last != 3 || (kind != "IP-CIDR" && kind != "IP-CIDR6")) { return false; }
+            last -= 1;
+        }
+        const action = fields[last].Trim().ToUpper();
+        if (action != "DIRECT" && action != "REJECT" && action != "PROXY") { return false; }
+        self.action = action;
+        // Strip only the policy field. Commas in nested predicates or lists
+        // of ports are part of the expression, not extra actions.
+        const end = self.source.Len()-fields[last].Len()-1;
+        if (noResolve) { return self.add(fields[0]+","+fields[1],0); }
+        return self.add(self.source.Substr(0,end).Trim(),0);
+    }
+
+    fn add(text: string,depth: int32) -> bool {
+        if (depth > MAX_DEPTH || self.terms.Len() >= MAX_TERMS || text == "") { return false; }
+        const comma = text.IndexOf(",") as int32;
+        var kind = text.Trim().ToUpper();
+        if (comma > 0) { kind = text.Substr(0,comma).Trim().ToUpper(); }
+        const term = new Condition {
+            kind:kind,end:(self.terms.Len() as int32)+1,value:"",network:b"",bits:0,ranges:List.New()
+        };
+        self.terms.Push(term);
+        if (kind == "MATCH") { return depth == 0 && comma == -1; }
+        if (comma <= 0) { return false; }
+        const raw = text.Substr(comma+1,text.Len()-comma-1).Trim();
+        if (kind != "AND" && kind != "OR" && kind != "NOT") { return term.leaf(raw); }
+        // Commas inside a child (ports, no-resolve) belong to that child.
+        const data = raw.AsBytes();
+        const last = (data.Len() as int32)-1;
+        if (last < 3 || data[0] != 40 || data[last] != 41) { return false; }
+        var i = 1;
+        var count = 0;
+        while (i < last) {
+            while (i < last && (data[i] == 32 || data[i] == 9)) { i += 1; }
+            if (i >= last || data[i] != 40) { return false; }
+            i += 1;
+            const begin = i;
+            var nesting = 1;
+            while (i < last && nesting > 0) {
+                if (data[i] == 40) { nesting += 1; }
+                if (data[i] == 41) { nesting -= 1; }
+                i += 1;
+            }
+            if (nesting != 0 || !self.add(data.Slice(begin,i-1).AsString().Trim(),depth+1)) { return false; }
+            count += 1;
+            while (i < last && (data[i] == 32 || data[i] == 9)) { i += 1; }
+            if (i == last) { break; }
+            if (data[i] != 44 || i+1 >= last) { return false; }
+            i += 1;
+        }
+        term.end = self.terms.Len() as int32;
+        if (kind == "NOT") { return count == 1; }
+        return count >= 2;
+    }
+}
+
+pub class Plan {
+    ok: bool;
+    entries: List<Entry>;
+
+    pub fn MatchIndex(host: string) -> int32 {
+        return self.MatchFlow(host,"",0,0,0,"");
+    }
+
+    pub fn MatchFlow(host: string,network: string,port: int64,source: int64,listen: int64,inbound: string) -> int32 {
+        if (!self.ok || port < 0 || port > 65535 || source < 0 || source > 65535 || listen < 0 || listen > 65535) { return -1; }
+        if (network != "" && network != "TCP" && network != "UDP") { return -1; }
+        if (inbound != "" && inbound != "HTTP" && inbound != "SOCKS") { return -1; }
+        if (network == "UDP" && inbound == "HTTP") { return -1; }
+        const name = canonical(host);
+        if (name == "") { return -1; }
+        const flow = new Flow {
+            host:name,ip:address(name),transport:network,inbound:inbound,destination:port,source:source,listen:listen
+        };
+        for i in 0..self.entries.Len() {
+            const value = self.entries.Get(i).evaluate(flow,0);
+            if (value == UNKNOWN) { return Incomplete; }
+            if (value == YES) { return i; }
+        }
+        return -1;
+    }
+
+    pub fn Action(index: int32) -> string {
+        if (!self.ok || index < 0 || index >= self.entries.Len()) { return "REJECT"; }
+        return self.entries.Get(index).action;
+    }
+
+    pub fn Source(index: int32) -> string {
+        if (!self.ok || index < 0 || index >= self.entries.Len()) { return "unmatched"; }
+        return self.entries.Get(index).source;
+    }
+
+    pub fn Route(host: string) -> string { return self.Action(self.MatchIndex(host)); }
+}
+
+fn keyword(text: string) -> bool {
+    if (text == "" || text.Len() > 253) { return false; }
+    var i: int32 = 0;
+    while (i < text.Len()) {
+        if (!"abcdefghijklmnopqrstuvwxyz0123456789.-".Contains(text.Substr(i, 1))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn Compile(rules: string) -> Plan {
+    const plan = new Plan {ok: false, entries: List.New()};
+    const lines = rules.Split("\n");
+    var i: int32 = 0;
+    while (i < lines.Len()) {
+        const line = lines[i].Trim();
+        if (line != "" && !line.StartsWith("#")) {
+            if (line.Len() > 512) { return plan; }
+            const entry = new Entry {source:line, action:"", terms:List.New()};
+            if (!entry.compileLine()) { return plan; }
+            plan.entries.Push(entry);
+        }
+        i += 1;
+    }
+    plan.ok = plan.entries.Len() > 0;
+    return plan;
+}
+
+pub fn Valid(rules: string) -> bool { return Compile(rules).ok; }
+
+pub fn Decide(rules: string, host: string) -> string { return Compile(rules).Route(host); }
+
+@Test
+fn orderedRules() {
+    const plan = Compile("# rules\r\n DOMAIN, A.Example.org , DIRECT \r\nDOMAIN-SUFFIX,example.org,PROXY\nmatch,reject\n");
+    Assert(plan.ok);
+    AssertEq(plan.Route("a.example.org."), "DIRECT");
+    AssertEq(plan.Route("example.org"), "PROXY");
+    AssertEq(plan.Route("b.A.EXAMPLE.org"), "PROXY");
+    AssertEq(plan.Route("notexample.org"), "REJECT");
+    AssertEq(Decide("DOMAIN-KEYWORD,Ab,DIRECT", "lab.test"), "DIRECT");
+    AssertEq(Decide("DOMAIN,example.com,DIRECT", "sub.example.com"), "REJECT");
+}
+
+@Test
+fn literalNetworks() {
+    const plan = Compile("IP-CIDR,192.0.2.128/25,DIRECT,no-resolve\nIP-CIDR6,2001:db8::/32,PROXY");
+    Assert(plan.ok);
+    AssertEq(plan.Route("192.0.2.128"), "DIRECT");
+    AssertEq(plan.Route("192.0.2.127"), "REJECT");
+    AssertEq(plan.Route("::ffff:192.0.2.128"), "DIRECT");
+    AssertEq(Decide("IP-CIDR,127.0.0.0/8,REJECT\nMATCH,DIRECT", "::ffff:7f00:1"), "REJECT");
+    AssertEq(plan.Route("[2001:DB8::abcd]"), "PROXY");
+    AssertEq(plan.Route("2001:db9::"), "REJECT");
+    AssertEq(plan.Route("host.test"), "REJECT");
+    AssertEq(Decide("IP-CIDR,0.0.0.0/0,DIRECT", "8.8.8.8"), "DIRECT");
+    AssertEq(Decide("IP-CIDR6,::1/128,DIRECT", "::1"), "DIRECT");
+}
+
+@Test
+fn invalidRules() {
+    Assert(!Valid(""));
+    Assert(!Valid("DOMAIN,,DIRECT"));
+    Assert(!Valid("DOMAIN-SUFFIX,*example.net,PROXY"));
+    Assert(!Valid("DOMAIN-KEYWORD,,REJECT"));
+    Assert(!Valid("IP-CIDR,10.0.0.0/33,REJECT"));
+    Assert(!Valid("IP-CIDR6,:::/1,PROXY"));
+    Assert(!Valid("IP-CIDR,999.1.1.1/8,DIRECT"));
+    Assert(!Valid("IP-CIDR,0.0.0.0/-1,DIRECT"));
+    Assert(!Valid("MATCH,DIRECT,extra"));
+    Assert(!Valid("MATCH,invalid"));
+    AssertEq(Decide("MATCH,DIRECT\nunknown", "host.test"), "REJECT");
+}
+
+@Test
+fn rejectAmbiguousHosts() {
+    const plan = Compile("MATCH,DIRECT");
+    AssertEq(plan.Route(""), "REJECT");
+    AssertEq(plan.Route("127.1"), "REJECT");
+    AssertEq(plan.Route("host1"), "DIRECT");
+    AssertEq(plan.Route("srv.vpn.net.host1"), "DIRECT");
+    AssertEq(plan.Route("host.test:80"), "REJECT");
+    AssertEq(plan.Route("example.org/path"), "REJECT");
+    AssertEq(plan.Route("user@host.test"), "REJECT");
+}
+
+@Test
+fn TransportLogicAndMissingEvidence() {
+    const plan = Compile("AND,((NETWORK,udp),(NOT,((IN-TYPE,HTTP))),(DST-PORT,53/400-500,8888)),PROXY\nOR,((SRC-PORT,80),(DOMAIN,safe.test)),DIRECT\nMATCH,REJECT");
+    Assert(plan.ok);
+    AssertEq(plan.MatchFlow("a.test","UDP",443,52000,7770,"SOCKS"),0);
+    AssertEq(plan.MatchFlow("a.test","UDP",8888,52000,7770,"SOCKS"),0);
+    AssertEq(plan.MatchFlow("a.test","UDP",401,80,7770,"SOCKS"),0);
+    AssertEq(plan.MatchFlow("a.test","UDP",501,80,7770,"SOCKS"),1);
+    AssertEq(plan.MatchFlow("a.test","TCP",443,52000,7770,"HTTP"),2);
+    AssertEq(plan.MatchFlow("a.test","TCP",443,0,7770,"HTTP"),Incomplete);
+    AssertEq(plan.MatchFlow("safe.test","TCP",0,0,7770,""),1);
+    AssertEq(plan.MatchFlow("safe.test","UDP",53,80,7770,""),Incomplete);
+    AssertEq(plan.MatchIndex("safe.test"),Incomplete);
+    AssertEq(plan.Route("safe.test"),"REJECT");
+    AssertEq(plan.MatchFlow("a.test","UDP",53,80,7770,"HTTP"),-1);
+    AssertEq(plan.MatchFlow("a.test","TCP",65536,80,7770,"HTTP"),-1);
+    AssertEq(plan.MatchFlow("a.test","TCP",443,65536,7770,"HTTP"),-1);
+    AssertEq(plan.MatchFlow("a.test","ICMP",443,80,7770,"HTTP"),-1);
+}
+
+@Test
+fn ContextShortCircuitAndCanonicalHosts() {
+    const expression = "OR,((AND,((DST-PORT,443),(IP-CIDR,192.0.2.0/24,no-resolve))),(DOMAIN-WILDCARD,Api?.*.test)),DIRECT";
+    const plan = Compile(expression+"\nIN-TYPE,SOCKS/HTTP,PROXY\nMATCH,REJECT");
+    Assert(plan.ok);
+    AssertEq(plan.Source(0),expression);
+    AssertEq(plan.MatchIndex("API1.EU.Sub.TEST."),0);
+    AssertEq(plan.MatchIndex("192.0.2.1"),Incomplete);
+    AssertEq(plan.MatchFlow("192.0.2.1","TCP",443,51000,7770,"HTTP"),0);
+    AssertEq(plan.MatchFlow("::ffff:192.0.2.1","UDP",443,51000,7770,"SOCKS"),0);
+    AssertEq(plan.MatchFlow("api12.eu.test","TCP",443,51000,7770,"HTTP"),1);
+    AssertEq(plan.MatchFlow("a.test","TCP",443,51000,7770,"SOCKS"),1);
+    AssertEq(Decide("DOMAIN-WILDCARD,*,DIRECT","192.0.2.1"),"REJECT");
+    AssertEq(Decide("DOMAIN-WILDCARD,*,DIRECT","2001:db8::1"),"REJECT");
+    AssertEq(Decide("AND,((NETWORK,TCP),(DOMAIN,private.test)),REJECT\nMATCH,DIRECT","other.test"),"DIRECT");
+}
+
+@Test
+fn RefuseMalformedConditions() {
+    const invalid = [
+    "NETWORK,tcp/udp","NETWORK,icmp","IN-TYPE,BOTH","IN-TYPE,HTTP/FTP","IN-TYPE,",
+    "SRC-PORT,0","IN-PORT,65536","DST-PORT,1-0","DST-PORT,443/","DST-PORT,80,,81",
+    "DOMAIN-WILDCARD,","DOMAIN-WILDCARD,ht*p://a","DOMAIN-WILDCARD,*.bad..test",
+    "AND,()","AND,((NETWORK,UDP))","OR,((NETWORK,TCP),)","NOT,((NETWORK,TCP),(NETWORK,UDP))",
+    "AND,((NETWORK,UDP)(DST-PORT,53))","NOT,(NETWORK,TCP)","NOT,((DOMAIN,ok.test)))",
+    "NOT,((MATCH))","AND,((DST-PORT,53),(BAD,wrong))","OR,((NETWORK,TCP),(NETWORK,UDP))extra",
+    "NOT,((NETWORK,TCP,DIRECT))","AND,((NETWORK,TCP),(DST-PORT,80), )"
+    ];
+    for i in 0..invalid.Len() {
+        const plan = Compile("MATCH,DIRECT\n"+invalid[i]+",REJECT");
+        Assert(!plan.ok);
+        AssertEq(plan.Route("example.org"),"REJECT");
+    }
+    var expression = "NETWORK,TCP";
+    for i in 0..8 { expression = "NOT,(("+expression+"))"; }
+    Assert(Valid(expression+",DIRECT"));
+    Assert(!Valid("NOT,(("+expression+")),DIRECT"));
+}

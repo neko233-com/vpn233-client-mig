@@ -1,0 +1,41 @@
+// Shared test fixture. TCP and UDP ephemeral allocations need not use the
+// same free range. Alternate which protocol asks the OS for a free port:
+// a contiguous block of UDP candidates can all be occupied on TCP (or
+// vice versa). Never release a port between allocation and actual use.
+pub class Pair {
+    tcp: int64;
+    udp: int64;
+}
+
+pub fn Bind() -> Pair {
+    const reservations: List<int64> = List.New();
+    const pair = new Pair {tcp:0,udp:0};
+    for i in 0..32 {
+        var udp: int64 = 0;
+        var tcp: int64 = 0;
+        if (i%2 == 0) {
+            udp = Result.UnwrapOr(Net.TryUdpBind("127.0.0.1:0"),0 as int64);
+            if (udp <= 0) { continue; }
+            tcp = Result.UnwrapOr(Net.TryTcpListen(Net.LocalAddr(udp)),0 as int64);
+        } else {
+            tcp = Result.UnwrapOr(Net.TryTcpListen("127.0.0.1:0"),0 as int64);
+            if (tcp <= 0) { continue; }
+            udp = Result.UnwrapOr(Net.TryUdpBind(Net.LocalAddr(tcp)),0 as int64);
+        }
+        if (tcp > 0 && udp > 0) {
+            const address = Net.LocalAddr(udp);
+            Assert(address.StartsWith("127.0.0.1:") && address != "127.0.0.1:0");
+            AssertEq(Net.LocalAddr(tcp),address);
+            Net.TcpSetNonblocking(tcp,true);
+            Net.UdpSetNonblocking(udp,true);
+            pair.udp = udp;
+            pair.tcp = tcp;
+            break;
+        }
+        if (udp > 0) { reservations.Push(udp); }
+        if (tcp > 0) { reservations.Push(tcp); }
+    }
+    while (reservations.Len() > 0) { Net.Close(reservations.Pop()); }
+    if (pair.tcp <= 0 || pair.udp <= 0) { Panic("Cannot reserve a shared UDP/TCP loopback endpoint"); }
+    return pair;
+}

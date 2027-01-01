@@ -1,0 +1,11 @@
+[package]
+name = "vpn233"
+version = "0.10.0-dev"
+entry = "src/Main.wang"
+
+[dependencies]
+Canvas = { path = ".packages/ui/WangGUI-Canvas" }
+Controls = { path = ".packages/ui/WangGUI-Controls" }
+NativeWindow = { path = ".packages/ui/WangGUI-Window" }
+Style = { path = ".packages/ui/WangGUI-Mono" }
+Charts = { path = ".packages/ui/WangGUI-Charts" }

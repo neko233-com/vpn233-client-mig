@@ -1,0 +1,175 @@
+// Native transport metadata, not simulated matches. All sockets are loopback.
+// Advance the real gateway here so we know each TCP client's ephemeral port
+// before installing the rules and can inspect the original matched text.
+import Binary;
+import "LoopbackPair.wang" as Pair;
+import "../src/Gateway.wang" as Gateway;
+
+fn port(socket: int64) -> int32 {
+    const addr = Net.LocalAddr(socket);
+    Assert(addr.StartsWith("127.0.0.1:"));
+    const p = addr.Split(":")[1].ToInt();
+    Assert(p > 0 && p <= 65535);
+    return p;
+}
+
+fn open(proxy: string) -> int64 {
+    const fd = Net.TryTcpOpen(proxy,1000);
+    Assert(fd > 0);
+    Net.SetTimeout(fd,1500);
+    return fd;
+}
+
+fn read(fd: int64, size: int32) -> bytes {
+    const data = Bytes.New(size);
+    var at = 0;
+    while (at < size) {
+        const n = Net.TryTcpRecvInto(fd,data,at,size-at);
+        Assert(n > 0);
+        at += n;
+    }
+    return data;
+}
+
+fn handshake(service: Gateway.Gateway) {
+    const before = service.monitor.logs.Len();
+    const until = Time.NowUs()+2000000;
+    while (service.monitor.logs.Len() == before && Time.NowUs() < until) {
+        Assert(service.Step(10));
+    }
+    Assert(service.monitor.logs.Len() > before);
+}
+
+fn tcp(service: Gateway.Gateway, client: int64, target: int64, http: bool, rule: string) {
+    const p = port(target);
+    if (http) { Net.TcpSend(client,"CONNECT localhost:{p} HTTP/1.1\r\n\r\n"); }
+    else {
+        const request = Crypto.HexDecodeBytes("05010005010003096c6f63616c686f73740000");
+        request[17] = p/256;
+        request[18] = p%256;
+        AssertEq(Net.TryTcpSendWindow(client,request,0,request.Len()),request.Len());
+    }
+    handshake(service);
+    const allow = rule != "";
+    if (http) {
+        var response = "HTTP/1.1 403";
+        if (allow) { response = "HTTP/1.1 200"; }
+        AssertEq(read(client,12).AsString(),response);
+    } else {
+        var response = "050005020001000000000000";
+        if (allow) { response = "050005000001000000000000"; }
+        AssertEq(Crypto.HexEncode(read(client,12)),response);
+    }
+    if (allow) {
+        AssertEq(service.monitor.live.Len(),1);
+        AssertEq(service.monitor.live.Get(0).rule,rule);
+        const peer = Net.TcpAccept(target);
+        Assert(peer > 0);
+        Net.TcpSetNonblocking(peer,false);
+        Net.SetTimeout(peer,1500);
+        Net.TcpSend(client,"x");
+        const until = Time.NowUs()+1500000;
+        while (service.monitor.live.Get(0).up == 0 && Time.NowUs() < until) {
+            Assert(service.Step(10));
+        }
+        AssertEq(Net.TcpRecv(peer,1),"x");
+        service.DisconnectAll();
+        Net.Close(peer);
+    } else {
+        AssertEq(service.monitor.live.Len(),0);
+        AssertEq(Net.TcpAccept(target),-1);
+    }
+    Net.Close(client);
+}
+
+fn datagram(service: Gateway.Gateway, client: int64, relay: bytes, target: int64, allow: bool) {
+    const frame = Bytes.New(17);
+    const header = Crypto.HexDecodeBytes("00000003096c6f63616c686f7374");
+    Assert(Binary.copy(frame,0,header,0,14));
+    frame[14] = port(target)/256;
+    frame[15] = port(target)%256;
+    frame[16] = 123;
+    AssertEq(Net.TryUdpSendTo(client,frame,0,17,relay),17);
+    const sender = Bytes.New(8);
+    const data = Bytes.New(64);
+    var n = -1;
+    var wait: int64 = 250000;
+    if (allow) { wait = 1500000; }
+    const until = Time.NowUs()+wait;
+    while (n == -1 && Time.NowUs() < until) {
+        Assert(service.Step(10));
+        n = Net.TryUdpRecvFrom(target,data,0,64,sender);
+    }
+    if (!allow) { AssertEq(n,-1); return; }
+    AssertEq(n,1);
+    AssertEq(data[0],123);
+}
+
+fn main() {
+    const service = Gateway.Prepare("rules:\n  - MATCH,REJECT\n","","");
+    service.config.listen = 0;
+    Assert(service.Start());
+    const mixed = port(service.listener);
+    service.config.listen = mixed;
+    const proxy = Net.LocalAddr(service.listener);
+    const shared = Pair.Bind();
+    const other = Pair.Bind();
+    const a = port(shared.tcp);
+    const b = port(other.tcp);
+    const socks = open(proxy);
+    const source = port(socks);
+    // Reserve the second source simultaneously so its port cannot be recycled.
+    const different = open(proxy);
+    const control = open(proxy);
+    const client = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(client,true);
+    var udp = client;
+    if (port(control) == port(client)) {
+        udp = Net.UdpBind("127.0.0.1:0");
+        Net.UdpSetNonblocking(udp,true);
+        Net.Close(client);
+    }
+    const src = port(udp);
+    Assert(src != port(control));
+    const httpRule = "AND,((NETWORK,TCP),(IN-TYPE,HTTP),(OR,((DST-PORT,1-2/{a}),(DOMAIN,unused.test))),(DOMAIN-WILDCARD,lo?al*st)),DIRECT";
+    const socksRule = "AND,((IN-TYPE,SOCKS),(DST-PORT,{b}),(SRC-PORT,{source}),(NOT,((NETWORK,UDP)))),DIRECT";
+    const udpRule = "AND,((NETWORK,UDP),(IN-PORT,{mixed}),(IN-TYPE,SOCKS),(SRC-PORT,{src}),(DST-PORT,{a})),DIRECT";
+    const text = "mixed-port: {mixed}\nrules:\n  - {httpRule}\n  - {socksRule}\n  - NETWORK,TCP,REJECT\n  - {udpRule}\n  - MATCH,REJECT\n";
+    AssertEq(service.Reconfigure(text,"","",0,"rule"),"");
+
+    Io.Println("Rules: HTTP and SOCKS clients, source and destination ports");
+    tcp(service,socks,other.tcp,false,socksRule);
+    tcp(service,different,other.tcp,false,"");
+    tcp(service,open(proxy),shared.tcp,true,httpRule);
+    tcp(service,open(proxy),other.tcp,true,"");
+    tcp(service,open(proxy),shared.tcp,false,"");
+
+    Io.Println("Rules: mixed listener and wildcard UDP client source binding");
+    Net.TcpSendHex(control,"05010005030001000000000000");
+    handshake(service);
+    const answer = read(control,12);
+    AssertEq(Crypto.HexEncode(answer.Slice(0,10)),"0500050000017f000001");
+    const relay = Bytes.New(8);
+    Assert(Binary.copy(relay,0,answer,6,6));
+    datagram(service,udp,relay,shared.udp,true);
+    AssertEq(service.monitor.live.Get(0).rule,udpRule);
+    datagram(service,udp,relay,other.udp,false);
+
+    // Even a disabled rule list must reject unsupported nested conditions.
+    const invalid = text.Replace("DOMAIN,unused.test","UNKNOWN,unused.test");
+    Assert(service.Reconfigure(invalid,"","",0,"direct") != "");
+    AssertEq(service.mode,"rule");
+    AssertEq(Net.LocalAddr(service.listener),proxy);
+    datagram(service,udp,relay,other.udp,false);
+    datagram(service,udp,relay,shared.udp,true);
+    AssertEq(service.monitor.live.Get(0).up,2);
+
+    service.Close();
+    Net.Close(control);
+    Net.Close(udp);
+    Net.Close(shared.tcp);
+    Net.Close(shared.udp);
+    Net.Close(other.tcp);
+    Net.Close(other.udp);
+    Io.Println("Rules: TCP/UDP decisions, socket metadata and rejected reconfiguration passed");
+}

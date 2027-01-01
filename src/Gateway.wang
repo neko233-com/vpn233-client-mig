@@ -1,0 +1,586 @@
+import Binary;
+import "Monitor.wang" as Monitor;
+import "Profile.wang" as Profile;
+import "Policy.wang" as Policy;
+import "Rotation.wang" as Rotation;
+import "Rules.wang" as Rules;
+import "RuleFields.wang" as Fields;
+import "Protocol.wang" as Protocol;
+import "Opening.wang" as Opening;
+import "Relay.wang" as Relay;
+import "Dns.wang" as Dns;
+import "Udp.wang" as Udp;
+import "Datagram.wang" as Wire;
+
+// One listener + two descriptors per active stream, at most 256 poll records.
+const CAPACITY = 127;
+
+// The listener binds IPv4 only. Use the accepted socket, not the current
+// profile, because a live listener replacement can race a pending handshake.
+fn socketPort(address: string) -> int64 {
+    const parts = address.Split(":");
+    if (parts.Len() != 2) { return 0; }
+    return Fields.Port(parts[1]);
+}
+
+fn loops(ip: string, port: int64, listen: int64) -> bool {
+    return ip == "127.0.0.1" && port == listen;
+}
+
+// Keep TLS imports out of builds targeting the Windows CPU-window runtime.
+// A connector that cannot satisfy the requested protocol must fail closed.
+pub class Gateway {
+    connector: Relay.Connector;
+    config: Profile.Config;
+    pools: List<Rotation.Pool>;
+    plan: Rules.Plan;
+    resolver: string;
+    private dns: Dns.Resolver;
+    mode: string;
+    private secure: bool;
+    listener: int64;
+    error: string;
+    streams: List<Relay.Tunnel>;
+    pending: List<Protocol.Handshake>;
+    private opening: List<Opening.Attempt>;
+    private nextOpening: int32;
+    associations: List<Udp.Association>;
+    private nextUdp: int32;
+    poll: bytes;
+    transferred: int64;
+    monitor: Monitor.Tracker;
+
+    pub fn Start() -> bool {
+        if (self.error != "" || self.listener > 0) { return false; }
+        const address = "127.0.0.1:" + ToString(self.config.listen);
+        const bound = Net.TryTcpListen(address);
+        self.listener = Result.UnwrapOr(bound, 0 as int64);
+        if (self.listener <= 0) {
+            self.error = "cannot listen on " + address + ": " + Result.ErrorOr(bound, "bind failed");
+            return false;
+        }
+        Net.TcpSetNonblocking(self.listener, true);
+        Binary.write_le(self.poll, 0, 8, self.listener);
+        Binary.write_le(self.poll, 8, 4, 1);
+        return true;
+    }
+
+    // The network owner calls this between polls. No live state, including
+    // the listener, is touched until parsing and a potential new bind succeed.
+    pub fn Reconfigure(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
+        const candidate = prepare(text, selected, resolver, self.secure, port, mode);
+        if (candidate.error != "") { return candidate.error; }
+        if (self.listener > 0 && candidate.config.listen != self.config.listen) {
+            if (!candidate.Start()) { return "replacement port unavailable"; }
+            const previous = self.listener;
+            self.listener = candidate.listener;
+            candidate.listener = 0;
+            self.poll = candidate.poll;
+            Net.Close(previous);
+        }
+        // Established tunnels keep their original endpoints, monitor IDs,
+        // route descriptions and counters. New handshakes use the new plan.
+        self.cancelOpening(true);
+        for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
+        self.config = candidate.config;
+        self.pools = candidate.pools;
+        self.plan = candidate.plan;
+        self.resolver = candidate.resolver;
+        self.dns = candidate.dns;
+        self.mode = candidate.mode;
+        self.error = "";
+        self.monitor.Log("Applied " + mode + " mode on 127.0.0.1:" + ToString(self.config.listen));
+        return "";
+    }
+
+    // Scheduled updates may change future routing but never the locally
+    // published socket. Retain the old plan on any incompatible change.
+    pub fn Refresh(text: string, selected: string) -> bool {
+        if (self.listener <= 0 || self.error != "" || !self.secure) { return false; }
+        var choice = selected;
+        if (self.config.name != "") { choice = Policy.Choose(selected, "", self.config.name); }
+        const next = prepare(text, choice, self.resolver, true, 0, self.mode);
+        if (next.error != "" || next.config.listen != self.config.listen) { return false; }
+        self.cancelOpening(true);
+        for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
+        self.config = next.config;
+        self.dns = next.dns;
+        self.pools = next.pools;
+        self.plan = next.plan;
+        self.monitor.Log("Subscription updated");
+        return true;
+    }
+
+    // Read-only: route/explain and monitoring must never consume a turn.
+    pub fn Exit(index: int32) -> int32 {
+        if (index < 0 || self.plan.Action(index) != "PROXY") { return -1; }
+        if (self.mode == "global") { return self.config.graph.Default(); }
+        if (index >= self.config.targets.Len()) { return -1; }
+        return self.config.targets.Get(index);
+    }
+
+    pub fn Rule(index: int32) -> string {
+        if (self.mode == "rule" && index >= 0 && index < self.config.sources.Len()) {
+            return self.config.sources.Get(index);
+        }
+        return self.plan.Source(index);
+    }
+
+    // Statistics use the concrete node, while connection details retain
+    // the pool name. Never infer the node by parsing a display string.
+    fn via(id: int32) -> string {
+        const node = self.config.nodes.Get(id);
+        return node.kind+" / "+node.name;
+    }
+
+    fn chain(label: string, pool: int32) -> string {
+        if (pool >= 0) { return label+" · "+self.config.graph.groups.Get(pool).name; }
+        return label;
+    }
+
+    fn acceptClient() {
+        const client = Net.TcpAccept(self.listener);
+        if (client <= 0) { return; }
+        if (self.streams.Len() + self.associations.Len() + self.pending.Len() + self.opening.Len() >= CAPACITY) { Net.Close(client); return; }
+        const handshake = Protocol.Begin(client);
+        if (handshake.Advance()) { self.connect(client, handshake.request); }
+        else { self.pending.Push(handshake); }
+    }
+
+    fn associate(client: int64,request: Protocol.Request) {
+        if (self.associations.Len() < Udp.LIMIT) {
+            const flow = Udp.Open(client,request.host,request.port);
+            if (flow.control > 0) {
+                flow.inbound = socketPort(Net.LocalAddr(client));
+                flow.record = self.monitor.Open("UDP","SOCKS5 UDP","-","-",Time.NowMs());
+                self.associations.Push(flow);
+                return;
+            }
+        }
+        Protocol.Reply(client,"socks",1);
+        Net.Close(client);
+    }
+
+    fn dropAssociation(index: int32) {
+        const flow = self.associations.RemoveAt(index);
+        self.monitor.Close(self.monitor.Index(flow.record),Time.NowMs());
+        flow.Close();
+    }
+
+    fn pump(flow: Udp.Association,until: int64) {
+        const row = self.monitor.Index(flow.record);
+        var up: int64 = 0;
+        for i in 0..Udp.BURST {
+            if (Time.NowUs() >= until) { break; }
+            if (!flow.Pending()) {
+                const n = flow.Read();
+                if (n < 0) { break; }
+                if (n == 0) { continue; }
+                const frame = Wire.Parse(flow.packet,n);
+                if (frame.offset == 0) { continue; }
+                flow.Pin();
+                const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
+                self.monitor.Trace(index,"udp");
+                const route = self.plan.Action(index);
+                var via = route;
+                var chain = route;
+                if (route == "DIRECT") {
+                    flow.BeginDirect(n,frame,self.dns);
+                } else if (route == "PROXY") {
+                    var id = self.Exit(index);
+                    const pool = Policy.PoolIndex(id);
+                    if (pool >= 0) { id = flow.Member(pool,self.pools.Get(pool)); }
+                    if (id < 0 || id >= self.config.nodes.Len()) { continue; }
+                    const node = self.config.nodes.Get(id);
+                    if (node.kind != "socks5" || !node.udp) { continue; }
+                    flow.BeginProxy(n,id,node.server,node.port,self.dns,self.config.listen);
+                    via = self.via(id);
+                    chain = self.chain(via,pool);
+                } else { continue; }
+                if (!flow.Pending()) { continue; }
+                var host = frame.host;
+                if (host.Contains(":")) { host = "["+host+"]"; }
+                flow.Describe(frame.host,host+":"+ToString(frame.port),via,chain,self.Rule(index),n-frame.offset);
+            }
+            const status = flow.Advance(self.dns);
+            if (status == 0) { break; }
+            if (status < 0) { continue; }
+            up += flow.size;
+            self.monitor.TransferTo(row,flow.host,flow.via,flow.size,0);
+            const item = self.monitor.live.Get(row);
+            if (item.target == "UDP") {
+                item.target = flow.target;
+                item.route = flow.chain;
+                item.rule = flow.rule;
+            } else if (item.target != flow.target || item.route != flow.chain || item.rule != flow.rule) {
+                item.target = "多个目标";
+                if (item.route != flow.chain) { item.route = "UDP"; }
+                if (item.rule != flow.rule) { item.rule = "按目标分流"; }
+            }
+        }
+        // Always drain established replies even if an outbound packet waits.
+        const down = flow.Replies(self.monitor,row);
+        self.transferred += up+down;
+    }
+
+    fn connect(client: int64, request: Protocol.Request) {
+        if (request.kind == "") { Net.Close(client); return; }
+        if (request.kind == "udp") { self.associate(client,request); return; }
+        var inbound = "HTTP";
+        if (request.kind == "socks") { inbound = "SOCKS"; }
+        const index = self.plan.MatchFlow(request.host,"TCP",request.port,
+        socketPort(Net.PeerAddr(client)),socketPort(Net.LocalAddr(client)),inbound);
+        self.monitor.Trace(index,request.kind);
+        const route = self.plan.Action(index);
+        var address = request.host;
+        if (address.Contains(":")) { address = "[" + address + "]"; }
+        const target = address + ":" + ToString(request.port);
+        if (route == "REJECT") {
+            self.monitor.Log("Reject " + target + " : " + self.Rule(index));
+            Protocol.Reply(client, request.kind, 2);
+            Net.Close(client);
+            return;
+        }
+        var kind = "direct";
+        var server = request.host;
+        var serverPort = request.port;
+        var identity = "";
+        var via = route;
+        var chain = route;
+        if (route == "PROXY") {
+            var id = self.Exit(index);
+            const pool = Policy.PoolIndex(id);
+            if (pool >= 0) { id = self.pools.Get(pool).TakeTcp(); }
+            if (id < 0 || id >= self.config.nodes.Len()) {
+                Protocol.Reply(client,request.kind,5);
+                Net.Close(client);
+                return;
+            }
+            const node = self.config.nodes.Get(id);
+            kind = node.kind;
+            server = node.server;
+            serverPort = node.port;
+            identity = node.tlsName;
+            via = self.via(id);
+            chain = self.chain(via,pool);
+        } else if (route != "DIRECT") {
+            Protocol.Reply(client,request.kind,2);
+            Net.Close(client);
+            return;
+        }
+        // Only the server name is eligible for local DNS on a proxied route.
+        self.opening.Push(Opening.Begin(client,request,kind,server,serverPort,identity,
+        self.config.listen,self.dns,target,via,chain,self.Rule(index)));
+    }
+
+    fn established() {
+        const job = self.opening.RemoveAt(self.nextOpening);
+        const request = job.request;
+        const tunnel = Relay.Start(job.client,job.remote);
+        if (request.kind == "forward" && !tunnel.Forward(request.head,request.length)) {
+            job.Cancel(true);
+            return;
+        }
+        if (!Protocol.Reply(job.client,request.kind,0)) {
+            job.Cancel(false);
+            return;
+        }
+        tunnel.server = job.endpoint;
+        tunnel.buffered = job.kind == "https";
+        self.streams.Push(tunnel);
+        tunnel.record = self.monitor.Open(job.target,request.kind,job.chain,job.rule,Time.NowMs());
+        self.monitor.Attribute(self.monitor.Index(tunnel.record),request.host,job.via);
+    }
+
+    fn cancelOpening(reply: bool) {
+        while (self.opening.Len() > 0) { self.opening.Pop().Cancel(reply); }
+        self.nextOpening = 0;
+    }
+
+    fn advanceOpening() {
+        const count = self.opening.Len();
+        if (count == 0) { return; }
+        const until = Time.NowUs()+5000;
+        for i in 0..count {
+            if (self.nextOpening >= self.opening.Len()) { self.nextOpening = 0; }
+            const job = self.opening.Get(self.nextOpening);
+            const result = job.Advance(self.dns,self.connector);
+            if (result == 0) { self.nextOpening += 1; }
+            else if (result == 1) { self.established(); }
+            else {
+                self.opening.RemoveAt(self.nextOpening);
+                self.monitor.Log("Dial failed "+job.target+" via "+job.chain);
+                job.Cancel(true);
+            }
+            if (Time.NowUs() >= until) { break; }
+        }
+    }
+
+    fn dropStream(index: int32) {
+        const tunnel = self.streams.RemoveAt(index);
+        self.monitor.Close(self.monitor.Index(tunnel.record), Time.NowMs());
+        tunnel.server.Release();
+        Net.Close(tunnel.client);
+        Net.Close(tunnel.remote);
+    }
+
+    pub fn Step(waitMs: int32) -> bool {
+        if (self.listener <= 0) { return false; }
+        const count = self.streams.Len() as int32;
+        var timeout = waitMs;
+        // Pending opens use zero-wait finish/read/write operations. Keep
+        // polling existing tunnels while checking setup progress frequently.
+        if (self.opening.Len() > 0 && (timeout > 2 || timeout < 0)) { timeout = 2; }
+        // TCP and UDP have distinct poll providers. Limit blocking while
+        // datagram sockets are active, without spinning when idle.
+        if (self.associations.Len() > 0 && (timeout > 5 || timeout < 0)) { timeout = 5; }
+        var i: int32 = 0;
+        while (i < count) {
+            // Authenticated plaintext may still be queued after a TLS
+            // record drained the underlying socket's readability edge.
+            if (self.streams.Get(i).buffered && timeout > 10) { timeout = 10; }
+            self.streams.Get(i).Watch(self.poll, 16 + i * 32);
+            i += 1;
+        }
+        const base = 16 + count * 32;
+        var j: int32 = 0;
+        while (j < self.pending.Len()) {
+            Binary.write_le(self.poll, base + j * 16, 8, self.pending.Get(j).client);
+            Binary.write_le(self.poll, base + j * 16 + 8, 4, 1);
+            j += 1;
+        }
+        const ready = Net.TcpPoll(self.poll, 0, 1 + count * 2 + j, timeout);
+        if (ready < 0 || self.poll[12] >= 4) {
+            self.error = "listener poll failed";
+            return false;
+        }
+        // Compact backwards so each record still corresponds to its owner.
+        while (i > 0) {
+            i -= 1;
+            const tunnel = self.streams.Get(i);
+            const before = tunnel.total;
+            const uploaded = tunnel.uploaded;
+            const live = tunnel.Advance(self.poll, 16 + i * 32);
+            const delta = tunnel.total - before;
+            if (delta > 0) {
+                const up = tunnel.uploaded - uploaded;
+                self.monitor.Transfer(self.monitor.Index(tunnel.record), up, delta - up);
+                self.transferred += delta;
+            }
+            if (!live) { self.dropStream(i); }
+        }
+        // Bound the work of a round even if DNS or initial SOCKS negotiation
+        // was slow. Resume at the next association, not always the first.
+        if (self.associations.Len() > 0) {
+            const until = Time.NowUs()+5000;
+            const total = self.associations.Len();
+            for k in 0..total {
+                if (self.nextUdp >= self.associations.Len()) { self.nextUdp = 0; }
+                const flow = self.associations.Get(self.nextUdp);
+                if (!flow.Alive()) { self.dropAssociation(self.nextUdp); }
+                else {
+                    self.pump(flow,until);
+                    self.nextUdp += 1;
+                }
+                if (Time.NowUs() >= until) { break; }
+            }
+        }
+        while (j > 0) {
+            j -= 1;
+            const handshake = self.pending.Get(j);
+            if (self.poll[base + j * 16 + 12] == 0 && Time.NowMs() < handshake.deadline) { continue; }
+            if (handshake.Advance()) {
+                self.pending.RemoveAt(j);
+                self.connect(handshake.client, handshake.request);
+            }
+        }
+        if (self.poll[12] == 1) { self.acceptClient(); }
+        self.advanceOpening();
+        return true;
+    }
+
+    // A stale UI row must never close its replacement.
+    pub fn Disconnect(id: int64) -> bool {
+        if (id <= 0) { return false; }
+        for i in 0..self.associations.Len() {
+            if (self.associations.Get(i).record == id) { self.dropAssociation(i); return true; }
+        }
+        for i in 0..self.streams.Len() {
+            if (self.streams.Get(i).record == id) {
+                self.dropStream(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn DisconnectAll() {
+        self.cancelOpening(false);
+        while (self.associations.Len() > 0) { self.dropAssociation(self.associations.Len()-1); }
+        while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
+    }
+
+    pub fn Close() {
+        self.dns.Clear();
+        while (self.pending.Len() > 0) { Net.Close(self.pending.Pop().client); }
+        self.DisconnectAll();
+        if (self.listener > 0) { Net.Close(self.listener); self.listener = 0; }
+    }
+}
+
+pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
+    return PrepareFor(text, selected, resolver, false);
+}
+
+pub fn PrepareFor(text: string, selected: string, resolver: string, secure: bool) -> Gateway {
+    return prepare(text, selected, resolver, secure, 0, "rule");
+}
+
+pub fn PrepareDesktop(text: string, selected: string, resolver: string, port: int64, mode: string) -> Gateway {
+    return prepare(text, selected, resolver, false, port, mode);
+}
+
+fn prepare(text: string, selected: string, resolver: string, secure: bool, port: int64, mode: string) -> Gateway {
+    const cfg = Profile.Parse(text, selected);
+    var plan = Rules.Compile(cfg.rules);
+    var error = cfg.error;
+    if (error == "" && !plan.ok) { error = "invalid routing rule"; }
+    if (port < 0 || port > 65535) { error = "invalid port override"; }
+    else if (port > 0) { cfg.listen = port; }
+    if (mode != "rule" && mode != "global" && mode != "direct") { error = "invalid routing mode"; }
+    if (error == "" && mode == "global" && cfg.kind == "") { error = "global mode requires a proxy"; }
+    if (error == "" && resolver != "" && !Dns.ValidResolvers(resolver)) { error = "expected an IPv4 DNS resolver list"; }
+    if (error == "") {
+        // Validate each enabled path just once. Inactive members may need a
+        // different DNS/transport configuration when explicitly selected.
+        const used: Set<int32> = Set.New();
+        if (cfg.graph.Default() >= 0) { used.Add(cfg.graph.Default()); }
+        if (mode == "rule") {
+            for i in 0..cfg.targets.Len() {
+                const target = cfg.targets.Get(i);
+                if (!used.Add(target)) { continue; }
+                const pool = Policy.PoolIndex(target);
+                if (pool >= 0) {
+                    // Validate every possible exit before accepting the new
+                    // listener, not only the pool's first concrete member.
+                    const members = cfg.graph.groups.Get(pool).exits;
+                    for j in 0..members.Len() { used.Add(members.Get(j)); }
+                }
+            }
+        }
+        for i in 0..cfg.nodes.Len() {
+            if (!used.Has(i)) { continue; }
+            const node = cfg.nodes.Get(i);
+            if (node.kind == "https" && !secure) { error = "HTTPS node requires a TLS-capable build and --ca ROOT.der"; break; }
+            const ip = Dns.Resolve(node.server, "");
+            if (ip == "" && (resolver == "" || node.server.Contains(":"))) {
+                error = "upstream requires IPv4, localhost or an explicit IPv4 DNS resolver";
+                break;
+            }
+            if (loops(ip, node.port, cfg.listen)) { error = "upstream points to this listener"; break; }
+        }
+    }
+    // Always validate original rules before applying a mode override.
+    if (error == "" && mode == "direct") { plan = Rules.Compile("MATCH,DIRECT"); }
+    if (error == "" && mode == "global") { plan = Rules.Compile("MATCH,PROXY"); }
+    return new Gateway {
+        connector: Relay.PlainConnector(), config: cfg, pools: Rotation.Build(cfg), plan: plan, resolver: resolver, dns:Dns.New(resolver),
+        mode: mode, secure:secure, listener: 0, error: error,
+        opening:List.New(),nextOpening:0,streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
+    };
+}
+
+@Test
+fn ValidateEntireEnabledPoolBeforeActivation() {
+    const text = r#"mixed-port: 18000
+proxies:
+  - {name: a, type: http, server: localhost, port: 8101}
+  - {name: b, type: http, server: localhost, port: 8102}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [Pool, a]}
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [a, b]}
+rules:
+  - MATCH,Pick
+"#;
+    const service = Prepare(text,"","");
+    AssertEq(service.error,"");
+    AssertEq(service.pools.Get(1).TakeTcp(),0);
+    const encrypted = text.Replace("name: b, type: http","name: b, type: https");
+    Assert(service.Reconfigure(encrypted,"","",0,"rule").Contains("TLS"));
+    Assert(service.Reconfigure(text.Replace("8102","18000"),"","",0,"rule").Contains("listener"));
+    Assert(service.Reconfigure(text.Replace("localhost, port: 8102","dns.test, port: 8102"),"","",0,"rule") != "");
+    AssertEq(service.pools.Get(1).TakeTcp(),1);
+    AssertEq(service.Reconfigure(encrypted,"a\tPick\ta","",0,"rule"),"");
+    AssertEq(service.Exit(0),0);
+    Assert(service.Reconfigure(encrypted,"a\tPick\tPool","",0,"rule") != "");
+    AssertEq(service.Exit(0),0);
+    AssertEq(service.Reconfigure(text,"b","",0,"global"),"");
+    AssertEq(service.Exit(0),1);
+    AssertEq(service.Reconfigure(text,"b","",0,"rule"),"");
+    AssertEq(service.pools.Get(1).TakeTcp(),0);
+}
+
+@Test
+fn DesktopModeValidation() {
+    const rules = "mixed-port: 17801\nrules:\n  - MATCH,REJECT\n";
+    const base = PrepareDesktop(rules, "", "", 0, "rule");
+    AssertEq(base.error, "");
+    AssertEq(base.config.listen, 17801);
+    AssertEq(base.plan.Route("local.test"), "REJECT");
+    Assert(PrepareDesktop(rules, "", "", 0, "global").error != "");
+    Assert(PrepareDesktop(rules, "", "", 0, "other").error != "");
+    Assert(PrepareDesktop(rules, "", "", -1, "direct").error != "");
+    Assert(PrepareDesktop(rules, "", "", 65536, "direct").error != "");
+    Assert(PrepareDesktop(rules, "", "nonsense", 0, "direct").error != "");
+    Assert(PrepareDesktop(rules + "  - BAD,invalid,DIRECT\n", "", "", 0, "direct").error != "");
+    const direct = PrepareDesktop(rules, "", "", 17802, "direct");
+    AssertEq(direct.config.listen, 17802);
+    AssertEq(direct.plan.Route("local.test"), "DIRECT");
+    AssertEq(direct.config.rules, "MATCH,REJECT");
+    AssertEq(direct.plan.Route("bad:host"), "REJECT");
+}
+
+@Test
+fn DesktopNodeAndPort() {
+    const text = "mixed-port: 18080\nproxies:\n  - name: test\n    type: http\n    server: localhost\n    port: 18080\nrules:\n  - MATCH,REJECT\n";
+    Assert(PrepareDesktop(text, "test", "", 0, "global").error != "");
+    const g = PrepareDesktop(text, "test", "", 18081, "global");
+    AssertEq(g.error, "");
+    AssertEq(g.plan.Route("local.test"), "PROXY");
+    AssertEq(g.mode, "global");
+    Assert(g.Reconfigure(text, "missing", "", 18081, "direct") != "");
+    Assert(g.Reconfigure(text, "test", "", 0, "direct") != "");
+    Assert(g.Reconfigure(text.Replace("http", "https"), "test", "", 18081, "direct") != "");
+    Assert(g.Reconfigure(text.Replace("MATCH", "BAD"), "test", "", 18081, "global") != "");
+    AssertEq(g.config.listen, 18081);
+    AssertEq(g.plan.Route("local.test"), "PROXY");
+    AssertEq(g.error, "");
+    AssertEq(g.Reconfigure(text, "test", "127.0.0.1:5354", 18082, "rule"), "");
+    AssertEq(g.config.listen, 18082);
+    AssertEq(g.plan.Route("local.test"), "REJECT");
+    AssertEq(g.resolver, "127.0.0.1:5354");
+    AssertEq(g.listener, 0);
+}
+
+@Test
+fn RefreshKeepsListenerAndSelection() {
+    const profile = "proxies:\n  - \{name: tea, type: https, server: localhost, port: 8091\}\n  - \{name: milk, type: https, server: localhost, port: 8092\}\nrules:\n  - MATCH,PROXY\n";
+    const proxy = PrepareFor(profile, "milk", "", true);
+    proxy.config.listen = 0;
+    Assert(proxy.Start());
+    const original = proxy.listener;
+    const port = Net.LocalAddr(original).Split(":")[1];
+    proxy.config.listen = ParseI64(port);
+    const newText = "mixed-port: " + port + "\n" + profile.Replace("MATCH,PROXY","MATCH,REJECT");
+    Assert(!proxy.Refresh(newText.Replace("name: milk", "name: water"),""));
+    Assert(!proxy.Refresh(newText.Replace("mixed-port: "+port,"mixed-port: 1"),""));
+    Assert(!proxy.Refresh("invalid",""));
+    AssertEq(proxy.plan.Route("example.test"),"PROXY");
+    AssertEq(proxy.listener,original);
+    Assert(proxy.Refresh(newText,""));
+    AssertEq(proxy.listener,original);
+    AssertEq(proxy.plan.Route("example.test"),"REJECT");
+    AssertEq(proxy.config.name,"milk");
+    proxy.Close();
+    Assert(!proxy.Refresh(newText,""));
+}

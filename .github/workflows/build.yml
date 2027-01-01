@@ -1,191 +1,60 @@
-name: build
+name: Wang desktop preview
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  contents: read
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+  native:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: windows-amd64
-            os: ubuntu-24.04
-            platform: windows/amd64
-            artifact: windows-amd64
-          - name: darwin-universal
-            os: macos-latest
-            platform: darwin/universal
-            artifact: darwin-universal
-          - name: linux-amd64
-            os: ubuntu-latest
-            platform: linux/amd64
-            artifact: linux-amd64
+          - runner: windows-2025
+            target: windows-x64
+            tag: v1.1.0-windows-x64
+            asset: wang-1.1.0-x86_64-pc-windows-msvc.msi
+            sha256: 809101941812b88826fdb382d5d55879a2b15947f4a4ee897d9574e412574bf0
+          - runner: macos-15
+            target: macos-arm64
+            tag: v1.1.0-macos-arm64
+            asset: wang-1.1.0-aarch64-apple-darwin.tar.gz
+            sha256: dcaa2b132033a474f923e611d51934e6d48604c8fae2b6150afeb1809fe5251f
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Check tag matches mygo.json
-        if: startsWith(github.ref, 'refs/tags/')
-        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version mygo.json)"
-
-      - name: Bundle vpn233-engine (clash-rs)
-        run: |
-          set -euo pipefail
-          version="v0.12.0"
-          base="https://github.com/Watfaq/clash-rs/releases/download/$version"
-          case "${{ matrix.platform }}" in
-            windows/amd64)
-              mkdir -p resources/windows-amd64
-              curl -fsSL "$base/clash-rs-x86_64-pc-windows-msvc-static-crt.exe" -o resources/windows-amd64/vpn233-engine.exe
-              ;;
-            linux/amd64)
-              mkdir -p resources/linux-amd64
-              curl -fsSL "$base/clash-rs-x86_64-unknown-linux-musl" -o resources/linux-amd64/vpn233-engine
-              chmod +x resources/linux-amd64/vpn233-engine
-              ;;
-            darwin/universal)
-              mkdir -p resources/darwin-arm64 resources/darwin-amd64
-              curl -fsSL "$base/clash-rs-aarch64-apple-darwin-static-crt" -o resources/darwin-arm64/vpn233-engine
-              curl -fsSL "$base/clash-rs-x86_64-apple-darwin-static-crt" -o resources/darwin-amd64/vpn233-engine
-              chmod +x resources/darwin-arm64/vpn233-engine resources/darwin-amd64/vpn233-engine
-              ;;
-            *) echo "unsupported platform ${{ matrix.platform }}" >&2; exit 1 ;;
-          esac
-          ls -lh resources/*/vpn233-engine*
-
-      - name: Bundle rule databases
-        run: |
-          set -euo pipefail
-          # Country.mmdb / geosite.dat / geoip.metadb: without them the core
-          # downloads a MMDB before its API listens and dies on blocked networks.
-          base="https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
-          mkdir -p resources/geo
-          for f in Country.mmdb geosite.dat geoip.metadb; do
-            curl -fsSL "$base/$f" -o "resources/geo/$f"
-          done
-          ls -lh resources/geo
-
-      - name: Build
-        env:
-          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: go tool mygo build -platform "${{ matrix.platform }}" -skip-installer
-
-      - name: Verify signed update artifact
-        run: |
-          test -n "$(find build -type f -name 'update-*.json' -print -quit)" || {
-            echo "no signed update manifest: MYGO_UPDATER_PRIVATE_KEY is missing or invalid" >&2
-            exit 1
-          }
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact }}
-          path: build/*
-          include-hidden-files: true
-          if-no-files-found: error
-
-  windows-msi:
-    name: windows-msi
-    needs: build
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v7
-        with:
-          name: windows-amd64
-          path: build
-
-      - name: Build MSI
+      - name: Verify Wang and exercise native desktop
         shell: pwsh
-        run: |
-          $version = (Get-Content mygo.json -Raw | ConvertFrom-Json).version
-          ./scripts/build-msi.ps1 -Version "v$version" -SourceDir build/windows-amd64 -OutDir out
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windows-msi
-          path: out/*.msi
-          include-hidden-files: true
-          if-no-files-found: error
-
-  release:
-    name: release
-    needs: [build, windows-msi]
-    if: startsWith(github.ref, 'refs/tags/') && !cancelled()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          path: dist
-
-      - name: Upload installers to the GitHub release
         env:
-          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
+          TAG: ${{ matrix.tag }}
+          EXPECTED: ${{ matrix.sha256 }}
         run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-              --title "VPN233 $tag" --generate-notes
-          fi
-
-          # Publish only user-facing artifacts and signed update files. The
-          # build tree also contains .app internals, icons, desktop entries and
-          # bare binaries; uploading them creates duplicate asset names and
-          # violates the release contract.
-          shopt -s nullglob
-          files=(
-            dist/*/windows-amd64/*.tar.gz
-            dist/*/darwin-universal/*.dmg
-            dist/*/darwin-universal/*.tar.gz
-            dist/*/linux-amd64/*.deb
-            dist/*/linux-amd64/*.rpm
-            dist/*/linux-amd64/*.tar.gz
-            dist/*/*.msi
-            dist/*/*/update-*.json
-            dist/*/*/*.delta
-          )
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "no build files matched" >&2
-            exit 1
-          fi
-          manifests=()
-          updates=()
-          for f in "${files[@]}"; do
-            case "$(basename "$f")" in
-              update-*.json) updates+=("$f") ;;
-              *) manifests+=("$f") ;;
-            esac
-          done
-          if [ ${#updates[@]} -eq 0 ]; then
-            echo "no update manifests to publish" >&2
-            exit 1
-          fi
-          printf '%s\n' "${manifests[@]}"
-          : > dist/checksums.txt
-          for f in "${files[@]}"; do
-            h=$(sha256sum "$f" | awk '{print $1}')
-            printf '%s  %s\n' "$h" "$(basename "$f")" >> dist/checksums.txt
-          done
-          gh release upload "$tag" "${manifests[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-          for f in "${updates[@]}"; do
-            gh release upload "$tag" "$f" --clobber --repo "$GITHUB_REPOSITORY"
-          done
-          gh release upload "$tag" dist/checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $file = Join-Path $env:RUNNER_TEMP $env:ASSET
+          $tools = Join-Path $env:RUNNER_TEMP 'wang-toolchain'
+          New-Item -Type Directory -Path $tools | Out-Null
+          Invoke-WebRequest "https://github.com/neko233-com/wang-lang/releases/download/$env:TAG/$env:ASSET" -OutFile $file
+          if ((Get-FileHash $file).Hash -ne $env:EXPECTED) { throw 'Unexpected compiler hash' }
+          if ($IsWindows) {
+              $argsMsi = '/a "{0}" /qn TARGETDIR="{1}"' -f $file, $tools
+              $process = Start-Process msiexec.exe -WindowStyle Hidden -ArgumentList $argsMsi -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw 'Wang MSI extraction failed' }
+              $exe = Get-ChildItem $tools -Recurse -File -Filter wang.exe | Select-Object -First 1
+          } else {
+              tar -xzf $file -C $tools wang
+              $exe = Get-Item "$tools/wang"
+          }
+          if (!$exe) { throw 'Wang compiler missing' }
+          $env:WANG_EXE = $exe.FullName
+          $env:PATH = $exe.DirectoryName + [IO.Path]::PathSeparator + $env:PATH
+          $env:CWANG = "0"
+          wang task native

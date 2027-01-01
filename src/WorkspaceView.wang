@@ -1,0 +1,1496 @@
+import Canvas;
+import Checksum;
+import "DelayBoard.wang" as Delays;
+import "Latency.wang" as Latency;
+import "Atlas.wang" as Atlas;
+import Controls;
+import "Appearance.wang" as UI;
+import "RuleList.wang" as RuleList;
+import "Workspace.wang" as Workspace;
+import "Catalog.wang" as Catalog;
+import "ProfilePicker.wang" as Picker;
+import "NodeForm.wang" as Form;
+import "Dns.wang" as Dns;
+
+pub const Nodes = 1;
+pub const Rules = 2;
+pub const Profiles = 6;
+pub const DNS = 7;
+pub const Settings = 8;
+pub const World = 9;
+pub const Processes = 10;
+pub const LightMode = 254;
+pub const DarkMode = 255;
+
+pub fn PageName(page: int32) -> string {
+    const labels = ["首页","节点","规则","连接","流量","日志","订阅","DNS","设置","地图","进程"];
+    if (page < 0 || page >= labels.Len()) { return ""; }
+    return labels[page];
+}
+
+// Stored IDs and number keys stay stable regardless of sidebar position.
+pub fn NavPage(i: int32) -> int32 {
+    const order = [0,Profiles,Nodes,World,3,4,Rules,5,DNS,Processes,Settings];
+    return order[i];
+}
+
+fn following(page: int32) -> int32 {
+    for i in 0..Catalog.PageCount {
+        if (NavPage(i) == page) { return NavPage((i+1)%Catalog.PageCount); }
+    }
+    return 0;
+}
+
+const nodeCount = 12;
+const ruleCount = 12;
+const groupCount = 8;
+const profileCount = 6;
+
+fn mapGroup() -> UI.Box { return UI.Bounds(240,88,328,36); }
+fn mapTest() -> UI.Box { return UI.Bounds(580,88,80,36); }
+fn testButton() -> UI.Box { return UI.Bounds(880,102,84,32); }
+fn testGroup(page: int32) -> UI.Box {
+    if (page == World) { return UI.Bounds(668,88,80,36); }
+    return UI.Bounds(788,102,84,32);
+}
+fn ordering(i: int32) -> UI.Box { return UI.Bounds(436+i*64,542,64,32); }
+const TEST_ALL = 270;
+const TEST_GROUP = 274;
+const ORDER = 285;
+const TEST_ONE = 440;
+fn nodeBox(i: int32) -> UI.Box {
+    return UI.Bounds(436+(i%2)*269,152+(i/2)*64,259,56);
+}
+fn testOne(i: int32) -> UI.Box {
+    const b = nodeBox(i);
+    return UI.Bounds(b.x+165,b.y+3,87,24);
+}
+fn groupRow(i: int32) -> UI.Box { return UI.Bounds(233,133+i*49,168,46); }
+fn prevGroup() -> UI.Box { return UI.Bounds(236,542,72,32); }
+fn nextGroup() -> UI.Box { return UI.Bounds(326,542,72,32); }
+fn search() -> UI.Box { return UI.Bounds(224,88,360,34); }
+fn clear() -> UI.Box { return UI.Bounds(898,88,80,34); }
+fn sortRule(i: int32) -> UI.Box { return UI.Bounds(595+i*50,89,50,32); }
+fn ruleRow(i: int32) -> UI.Box { return UI.Bounds(225,140+i*33,752,33); }
+fn dismissRule() -> UI.Box { return UI.Bounds(874,151,86,32); }
+fn groupSearch() -> UI.Box { return UI.Bounds(570,102,151,32); }
+fn groupClear() -> UI.Box { return UI.Bounds(729,102,51,32); }
+fn previous() -> UI.Box { return UI.Bounds(802,542,76,32); }
+fn next() -> UI.Box { return UI.Bounds(888,542,76,32); }
+const BROWSE = 208;
+const DESIGN_NODE = 209;
+fn pathInput() -> UI.Box { return UI.Bounds(224,88,354,34); }
+fn browse() -> UI.Box { return UI.Bounds(588,88,78,34); }
+fn newNode() -> UI.Box { return UI.Bounds(676,88,86,34); }
+fn emptyBrowse() -> UI.Box { return UI.Bounds(482,369,114,34); }
+fn emptyNode() -> UI.Box { return UI.Bounds(606,369,114,34); }
+fn add() -> UI.Box { return UI.Bounds(882,88,96,34); }
+fn reload() -> UI.Box { return UI.Bounds(772,88,100,34); }
+fn profileBox(i: int32) -> UI.Box {
+    return UI.Bounds(224+(i%2)*383,166+(i/2)*124,371,114);
+}
+fn forget(i: int32) -> UI.Box {
+    const box = profileBox(i);
+    return UI.Bounds(box.x+297,box.y+73,60,30);
+}
+fn resolver() -> UI.Box { return UI.Bounds(240,164,574,36); }
+fn reset() -> UI.Box { return UI.Bounds(826,164,136,36); }
+fn save() -> UI.Box { return UI.Bounds(848,542,130,36); }
+fn port() -> UI.Box { return UI.Bounds(381,149,90,34); }
+fn standard() -> UI.Box { return UI.Bounds(479,149,100,34); }
+fn routing(i: int32) -> UI.Box { return UI.Bounds(697 + i*88,315,88,34); }
+fn startup() -> UI.Box { return UI.Bounds(821,149,141,34); }
+fn appearance(index: int32) -> UI.Box { return UI.Bounds(823+index*68,204,68,29); }
+fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(349,225,504,194)); }
+
+fn actionBox(center: int32) -> UI.Box { return UI.Bounds(center-56,369,112,34); }
+
+fn centerText(c: Canvas.Canvas, cx: int32, y: int32, title: string, ink: int32, size: int32, bold: bool) {
+    UI.Text(c,cx-UI.Width(title,size,bold)/2,y,title,ink,size,bold);
+}
+
+fn disabled(c: Canvas.Canvas, box: UI.Box, label: string) {
+    c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,7);
+    centerText(c,box.x+box.w/2,box.y+(box.h-13)/2,label,UI.Muted,13,false);
+}
+
+fn delayInk(ms: int64) -> int32 {
+    if (ms == -1 || ms >= 350) { return UI.Danger; }
+    if (ms >= 150) { return UI.Warning; }
+    if (ms > 0) { return UI.Success; }
+    return UI.Muted;
+}
+
+fn right(c: Canvas.Canvas, x: int32, y: int32, value: string, ink: int32) {
+    UI.Text(c,x-UI.Width(value,12,false),y,value,ink,12,false);
+}
+
+fn pill(c: Canvas.Canvas, x: int32, y: int32, name: string, selected: bool) {
+    var bg = UI.Highlight;
+    var ink = UI.Muted;
+    if (selected) { bg = UI.Accent; ink = UI.Surface; }
+    const w = UI.Width(name,12,false)+16;
+    UI.Bounds(x,y,w,20).Dot(c,bg);
+    UI.Text(c,x+8,y+4,name,ink,12,false);
+}
+
+fn empty(c: Canvas.Canvas, cx: int32, icon: string, title: string, hint: string, action: string) {
+    c.Rect(cx-19,251,38,38,UI.BlueTint,12);
+    UI.Icon(c,cx-8,262,icon,UI.Accent);
+    centerText(c,cx,304,title,UI.Ink,16,true);
+    centerText(c,cx,336,hint,UI.Muted,13,false);
+    actionBox(cx).Button(c,action,true);
+}
+
+fn switchLabel(next: string) -> string {
+    if (next == "global") { return "切换到全局模式？将忽略全部规则，包括拒绝规则。"; }
+    if (next == "direct") { return "切换到直连模式？将忽略全部规则，包括拒绝规则。"; }
+    return "切换到规则模式？新连接将按订阅中的规则分流。";
+}
+
+pub fn Notice(message: string) -> string {
+    if (message == "Listing local profiles...") { return "正在读取本地文件列表…"; }
+    if (message == "Creating local profile...") { return "正在新建本地配置…"; }
+    if (message == "Local profile already exists.") { return "同名配置已存在，请更换名称，或从本地文件选择。"; }
+    if (message == "Cannot create local profile.") { return "无法新建配置，请检查 vpn233-profiles 目录和写入权限。"; }
+    if (message == "Applied") { return "已应用"; }
+    if (message == "Saved") { return "已保存"; }
+    if (message == "Applied. Saving choices...") { return "已应用，正在保存…"; }
+    if (message == "Waiting for the proxy...") { return "正在等待代理确认…"; }
+    if (message == "Reading profile...") { return "正在读取本地订阅…"; }
+    if (message == "Active for this session only. Save failed." || message == "Session only: check the workspace file.") {
+        return "本次更改仅在当前会话生效，请检查工作区文件和写入权限。";
+    }
+    if (message == "Cannot load the workspace. Original file kept.") { return "无法打开工作区，已保留原文件。"; }
+    if (message == "Cannot read this local YAML file." || message == "Saved profile missing. Import a local file.") { return "无法读取本地订阅，请检查文件路径后重新导入。"; }
+    if (message == "Enter a relative .yaml or .yml path.") { return "请填写工作目录下 .yaml 或 .yml 文件的相对路径。"; }
+    if (message == "Stop the active proxy before removing it." || message == "Stop the proxy first.") { return "请先停止本地代理，再移除当前订阅。"; }
+    if (message == "Cannot add this profile to the workspace.") { return "无法添加订阅，请检查文件路径及订阅数量。"; }
+    if (message == "Workspace exceeds its size limit.") { return "工作区已满，请先移除不用的订阅。"; }
+    if (message == "Invalid DNS resolver list." || message == "expected an IPv4 DNS resolver list") {
+        return "请填写 1 到 3 个不同的 IPv4 地址，用英文逗号分隔。仅 127.0.0.1 可指定端口。";
+    }
+    if (message == "Invalid port or initial page.") { return "请输入 1 到 65535 的端口号，留空则沿用订阅设置。"; }
+    if (message == "Select a proxy node first." || message == "global mode requires a proxy") { return "请先添加可用节点，再切换至全局模式。"; }
+    if (message == "Proxy stopped. Change was not applied.") { return "代理已停止，更改未生效。"; }
+    if (message == "replacement port unavailable") { return "端口不可用，仍使用原端口。"; }
+    if (message == "upstream requires IPv4, localhost or an explicit IPv4 DNS resolver") { return "节点使用域名，请先在 DNS 页设置 IPv4 解析器。"; }
+    if (message == "upstream points to this listener") { return "节点地址指向本地监听端口，请检查订阅。"; }
+    if (message.StartsWith("HTTPS node requires")) { return "桌面版暂不支持 HTTPS 节点。"; }
+    if (message == "unsupported profile field") { return "订阅包含不支持的配置项，请检查本地文件。"; }
+    if (message == "invalid routing rule") { return "分流规则有误，请检查订阅。"; }
+    if (message == "expected an explicit round-robin pool") { return "负载均衡组仅支持显式 round-robin 策略和静态节点列表。"; }
+    if (message == "round-robin groups cannot be selected manually") { return "轮询组自动分配节点，不支持手动指定成员。"; }
+    if (message == "round-robin pool requires concrete nodes") { return "轮询组只能包含订阅中已声明的具体代理节点。"; }
+    if (message == "duplicate or invalid member") { return "策略组成员重复或名称无效。"; }
+    if (message == "unknown or cyclic group member") { return "策略组包含未知成员或循环引用。"; }
+    if (message == "invalid select group fields") { return "策略组类型或字段不受支持。"; }
+    if (message == "expected a non-empty rules list") { return "订阅缺少有效的 rules 列表。"; }
+    return message;
+}
+
+fn mode(i: int32) -> string {
+    if (i == 1) { return "global"; }
+    if (i == 2) { return "direct"; }
+    return "rule";
+}
+
+fn listen(value: string) -> int64 {
+    if (value == "") { return 0; }
+    if (value.StartsWith("0") || value.Len() > 5) { return -1; }
+    const raw = Bytes.FromString(value);
+    var n: int64 = 0;
+    for i in 0..raw.Len() {
+        if (raw[i] < 48 || raw[i] > 57) { return -1; }
+        n = n*10 + (raw[i] as int64) - 48;
+    }
+    if (n > 65535) { return -1; }
+    return n;
+}
+
+pub class Panel {
+    state: Workspace.State;
+    private picker: Picker.Picker;
+    private form: Form.Form;
+    private fileDialog: int32;
+    private inventoryRevision: int64;
+    samples: Delays.Board;
+    atlas: Atlas.Atlas;
+    private order: int32;
+    private scope: string;
+    offset: int32;
+    editor: Controls.Editor;
+    private query: Controls.Filter;
+    private table: RuleList.Table;
+    private index: List<int32>;
+    private items: [string];
+    private group: int32;
+    private groupName: string;
+    private pools: Set<string>;
+    private railOffset: int32;
+    private requested: string;
+    private picked: string;
+    private currentMode: string;
+    private initial: int32;
+    private question: string;
+    private removing: int32;
+    private revision: int64;
+
+    pub fn EditingFile() -> bool { return self.fileDialog != 0; }
+    pub fn Modal() -> bool { return self.question != "" || self.table.detail >= 0 || self.EditingFile(); }
+    pub fn Focused() -> bool { return self.editor.focused || self.query.focused; }
+
+    pub fn RequestMode(value: string) {
+        if (self.state.Busy() || self.Modal() || value == self.state.book.mode) { return; }
+        if (value != "rule" && value != "global" && value != "direct") { return; }
+        self.requested = value;
+        self.removing = -1;
+        self.question = switchLabel(value);
+    }
+
+    pub fn DrawModal(c: Canvas.Canvas) {
+        if (self.fileDialog == BROWSE) { self.picker.Draw(c,self.state.Busy()); }
+        else if (self.fileDialog == DESIGN_NODE) {
+            var hint = Notice(self.state.message);
+            if (hint == "" && self.state.book.mode == "direct") { hint = "当前为直连模式，切换到规则或全局模式后才使用节点。"; }
+            self.form.Draw(c,self.state.Busy(),hint);
+        }
+        else if (self.table.detail >= 0) { self.ruleDetail(c); }
+        else if (self.Modal()) { dialog().Draw(c,self.question,"取消","确认"); }
+    }
+
+    fn groups() -> int32 {
+        if (self.state.groups == "") { return 1; }
+        return 1 + self.state.groups.Split("\n").Len();
+    }
+
+    fn rotating() -> bool { return self.group > 0 && self.pools.Has(self.groupName); }
+
+    fn rebuild(page: int32) {
+        self.scope = "";
+        if (page == Rules) {
+            self.index = self.table.Filter(self.state.rules,self.query.text);
+            if (self.offset >= self.index.Len()) { self.offset = 0; }
+            return;
+        }
+        self.index.Clear();
+        if (page == Nodes || page == World) {
+            self.groupName = "";
+            self.picked = self.state.selected;
+            self.items = self.state.names.Split("\n");
+            const groups = self.state.groups.Split("\n");
+            if (self.group > groups.Len() || self.state.groups == "") { self.group = 0; }
+            if (self.group > 0) {
+                const fields = groups[self.group-1].Split("\t");
+                self.groupName = fields[0];
+                self.picked = fields[1];
+                const names: List<string> = List.New();
+                for i in 2..fields.Len() { names.Push(fields[i]); }
+                self.items = names.Join("\n").Split("\n");
+            }
+        }
+        else { return; }
+        // Freeze matching direct members across all pages, without aliases.
+        const members: List<string> = List.New();
+        for i in 0..self.items.Len() {
+            const name = self.items[i];
+            if (name == "" || !self.query.Matches(name)) { continue; }
+            self.index.Push(i);
+            if (self.samples.Has(name)) { members.Push(name); }
+        }
+        self.scope = members.Join("\n");
+        if (page == World) { self.atlas.Bind(self.items, self.picked, self.samples); }
+        if (page == Nodes && self.order != 0 && (self.order != 1 || !self.samples.busy)) {
+            self.index = self.samples.Sorted(self.items,self.index,self.order);
+        }
+        if (self.offset >= self.index.Len()) { self.offset = 0; }
+    }
+
+    fn bind() {
+        self.revision = self.state.revision;
+        // Only a named pool has an empty selection field. The default
+        // node list is still manual even before any profile is loaded.
+        self.pools = Set.New();
+        for row in self.state.groups.Split("\n") {
+            const fields = row.Split("\t");
+            if (fields.Len() >= 3 && fields[1] == "") { self.pools.Add(fields[0]); }
+        }
+        if (self.samples.Bind(self.state.text, self.state.ActivePath(), self.state.book.resolver, self.state.listen, self.state.names)) {
+            self.group = 0;
+            self.railOffset = 0;
+        }
+    }
+
+    pub fn Enter(page: int32) {
+        self.bind();
+        self.closeFiles();
+        self.atlas.Cancel();
+        self.table.detail = -1;
+        self.offset = 0;
+        self.question = "";
+        self.requested = "";
+        self.railOffset = (self.group/groupCount)*groupCount;
+        self.removing = -1;
+        self.query.Clear();
+        self.query.Focus(false);
+        self.editor = Controls.NewEditor(256);
+        if (page == DNS) {
+            self.editor = Controls.NewEditor(Dns.MaxList);
+            self.editor.Set(self.state.book.resolver);
+        } else if (page == Settings) {
+            self.editor = Controls.NewEditor(5);
+            if (self.state.book.port > 0) { self.editor.Set(ToString(self.state.book.port)); }
+            self.currentMode = self.state.book.mode;
+            self.initial = self.state.book.page;
+        } else if (page == Profiles && self.state.book.active >= 0) {
+            self.offset = (self.state.book.active/profileCount)*profileCount;
+        }
+        self.rebuild(page);
+    }
+
+    pub fn Sync(page: int32) -> bool {
+        if (self.inventoryRevision != self.state.inventoryRevision) {
+            self.inventoryRevision = self.state.inventoryRevision;
+            if (self.fileDialog == BROWSE) { self.picker.Load(self.state.inventory); }
+            self.state.inventory = "";
+            return true;
+        }
+        if (self.fileDialog == DESIGN_NODE && self.state.failed && self.state.createdPath != "") {
+            self.editor.Set(self.state.createdPath);
+            self.closeFiles();
+            self.state.Status("配置文件已新建，但未切换。"+Notice(self.state.message),true);
+            return true;
+        }
+        if (self.revision == self.state.revision) { return false; }
+        self.bind();
+        if (page == Nodes || page == Rules || page == World) { self.rebuild(page); }
+        else { self.Enter(page); }
+        return true;
+    }
+
+    pub fn Measurements(page: int32) -> bool {
+        if (!self.samples.Drain()) { return false; }
+        if (!self.samples.busy) {
+            if (page == Nodes) { self.rebuild(page); }
+            if (page == World) { self.atlas.Rank(self.samples); }
+        }
+        return page == Nodes || page == World;
+    }
+
+    fn test(page: int32, action: int32) {
+        if (page != Nodes && page != World) { return; }
+        if (self.samples.busy) {
+            if (action != TEST_ALL) { return; }
+            self.samples.Cancel();
+        } else if (!self.state.Busy() && self.state.Ready() && self.samples.total > 0) {
+            const next = self.samples.generation+1;
+            const dns = self.state.book.resolver;
+            const port = self.state.listen;
+            var accepted = false;
+            if (action == TEST_ALL) {
+                accepted = self.samples.Start(Latency.Pack(next,self.state.text,dns,port));
+            } else {
+                var names = self.scope;
+                if (action != TEST_GROUP) {
+                    const row = action-TEST_ONE;
+                    if (page != Nodes || row < 0 || row >= nodeCount || self.offset+row >= self.index.Len()) { return; }
+                    names = self.items[self.index.Get(self.offset+row)];
+                    if (!self.samples.Has(names)) { return; }
+                }
+                if (names == "") { return; }
+                const frame = Latency.PackOnly(next,self.state.text,dns,port,names);
+                accepted = self.samples.StartOnly(frame,names);
+            }
+            if (!accepted) { self.samples.notice = "无法开始测试，请稍后重试。"; }
+        }
+        if (page == World) { self.atlas.Rank(self.samples); self.atlas.message = ""; }
+        if (page == Nodes && !self.samples.busy) { self.rebuild(page); }
+    }
+
+    fn mapHint() -> string {
+        if (!self.rotating()) { return self.atlas.Hint(); }
+        if (self.atlas.Count() == 0) { return "轮询组自动分配节点，暂无可定位的成员。"; }
+        return "轮询组自动分配节点，选择地区仅预览，不会切换出口。";
+    }
+
+    fn applyMap(name: string, running: bool) {
+        if (self.rotating()) { self.atlas.message = self.mapHint(); return; }
+        if (self.state.Busy() || self.samples.busy || name == "") { return; }
+        if (self.picked == name) { self.atlas.message = "当前已选择该节点"; return; }
+        self.state.ChooseIn(self.groupName, name, running);
+    }
+
+    pub fn ReleaseMap(x: int32, y: int32, running: bool) {
+        self.applyMap(self.atlas.Release(x,y,Time.NowUs()/1000), running);
+    }
+
+    fn size(page: int32) -> int32 {
+        if (page == Profiles) { return profileCount; }
+        if (page == Rules) { return ruleCount; }
+        return nodeCount;
+    }
+
+    fn count(page: int32) -> int32 {
+        if (page == Profiles) { return self.state.book.paths.Len() as int32; }
+        return self.index.Len() as int32;
+    }
+
+    pub fn Page(page: int32, delta: int32) {
+        if (self.fileDialog == BROWSE && !self.state.Busy()) { self.picker.Page(delta); return; }
+        if (self.Modal() || self.Focused()) { return; }
+        if (page == World) { self.atlas.Page(delta); return; }
+        const size = self.size(page);
+        const count = self.count(page);
+        if (delta < 0 && self.offset >= size) { self.offset -= size; }
+        if (delta > 0 && self.offset+size < count) { self.offset += size; }
+    }
+
+    pub fn Hit(page: int32, x: int32, y: int32) -> int32 {
+        if (self.fileDialog == BROWSE) {
+            const id = self.picker.Hit(x,y);
+            if (self.state.Busy() && id != Picker.CANCEL) { return 0; }
+            return id;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (self.state.Busy()) { return 0; }
+            return self.form.Hit(x,y);
+        }
+        if (self.table.detail >= 0) {
+            if (dismissRule().Contains(x,y)) { return 280; }
+            return 0;
+        }
+        if (self.Modal()) {
+            const d = dialog();
+            if (d.cancel.Contains(x,y)) { return 201; }
+            if (d.confirm.Contains(x,y)) { return 202; }
+            return 0;
+        }
+        if (page == World) {
+            if (mapGroup().Contains(x,y) && self.state.groups != "") { return 232; }
+            if (mapTest().Contains(x,y)) {
+                if (self.samples.total == 0) { return 27; }
+                return TEST_ALL;
+            }
+            if (testGroup(World).Contains(x,y) && !self.samples.busy && self.scope != "") { return TEST_GROUP; }
+            return self.atlas.Hit(x,y);
+        }
+        if (page == Profiles || page == Nodes || page == Rules) {
+            if (self.offset > 0 && previous().Contains(x,y)) { return 203; }
+            if (self.offset+self.size(page) < self.count(page) && next().Contains(x,y)) { return 204; }
+        }
+        if (page == Profiles) {
+            if (pathInput().Contains(x,y)) { return 205; }
+            if (browse().Contains(x,y)) { return BROWSE; }
+            if (newNode().Contains(x,y)) { return DESIGN_NODE; }
+            if (add().Contains(x,y)) { return 206; }
+            if (reload().Contains(x,y) && self.state.ActivePath() != "") { return 207; }
+            if (self.count(page) == 0 && emptyBrowse().Contains(x,y)) { return BROWSE; }
+            if (self.count(page) == 0 && emptyNode().Contains(x,y)) { return DESIGN_NODE; }
+            for row in 0..profileCount {
+                if (row + self.offset >= self.count(page)) { break; }
+                if (forget(row).Contains(x,y)) { return 220 + row; }
+                if (profileBox(row).Contains(x,y)) { return 210 + row; }
+            }
+        }
+        if (page == Nodes || page == Rules) {
+            var center = 601;
+            if (page == Nodes) { center = 700; }
+            if (self.index.Len() == 0 && actionBox(center).Contains(x,y)) {
+                if (self.query.text != "") { return 231; }
+                return 27;
+            }
+            if (page == Rules) {
+                if (search().Contains(x,y)) { return 230; }
+                if (clear().Contains(x,y)) { return 231; }
+                for i in 0..4 {
+                    if (sortRule(i).Contains(x,y)) { return 281+i; }
+                }
+                for i in 0..ruleCount {
+                    if (self.offset+i < self.index.Len() && ruleRow(i).Contains(x,y)) { return 500+i; }
+                }
+            } else {
+                if (groupSearch().Contains(x,y)) { return 230; }
+                if (groupClear().Contains(x,y)) { return 231; }
+                if (testButton().Contains(x,y) && self.samples.total > 0) { return TEST_ALL; }
+                if (testGroup(Nodes).Contains(x,y) && !self.samples.busy && self.scope != "") { return TEST_GROUP; }
+                if (self.index.Len() > 0) {
+                    for i in 0..4 { if (ordering(i).Contains(x,y)) { return ORDER+i; } }
+                }
+                const groups = self.groups();
+                if (self.railOffset > 0 && prevGroup().Contains(x,y)) { return 272; }
+                if (self.railOffset+groupCount < groups && nextGroup().Contains(x,y)) { return 273; }
+                for i in 0..groupCount {
+                    if (self.railOffset+i < groups && groupRow(i).Contains(x,y)) { return 400+i; }
+                }
+                for i in 0..nodeCount {
+                    if (self.offset+i >= self.index.Len() || !nodeBox(i).Contains(x,y)) { continue; }
+                    if (testOne(i).Contains(x,y) && self.samples.Has(self.items[self.index.Get(self.offset+i)])) {
+                        // A disabled timing control must not fall through to selection.
+                        if (self.samples.busy) { return 0; }
+                        return TEST_ONE+i;
+                    }
+                    if (!self.rotating()) { return 420+i; }
+                }
+            }
+        }
+        if (page == DNS || page == Settings) {
+            if (save().Contains(x,y)) { return 250; }
+            if (page == DNS) {
+                if (resolver().Contains(x,y)) { return 205; }
+                if (reset().Contains(x,y)) { return 251; }
+            } else {
+                if (port().Contains(x,y)) { return 205; }
+                if (standard().Contains(x,y)) { return 251; }
+                if (startup().Contains(x,y)) { return 252; }
+                if (appearance(0).Contains(x,y)) { return LightMode; }
+                if (appearance(1).Contains(x,y)) { return DarkMode; }
+                for i in 0..3 { if (routing(i).Contains(x,y)) { return 260+i; } }
+            }
+        }
+        return 0;
+    }
+
+    fn closeFiles() {
+        if (self.fileDialog == BROWSE) { self.picker = Picker.New(); }
+        if (self.fileDialog == DESIGN_NODE) { self.form = Form.New(); }
+        self.fileDialog = 0;
+    }
+
+    fn openFiles(id: int32) {
+        self.closeFiles();
+        self.editor.Focus(false);
+        self.fileDialog = id;
+        if (id == BROWSE) { self.state.Browse(); }
+        else { self.state.Status("",false); }
+    }
+
+    fn fileAction(action: string) {
+        if (action == "") { return; }
+        if (action == "cancel") {
+            self.closeFiles();
+            if (!self.state.Busy()) { self.state.Status("",false); }
+            return;
+        }
+        if (self.state.Busy()) { return; }
+        if (self.fileDialog == BROWSE) {
+            if (action == "refresh") { self.state.Browse(); }
+            else if (action == "create") { self.openFiles(DESIGN_NODE); }
+            else if (action.StartsWith("vpn233-profiles/")) {
+                self.closeFiles();
+                self.editor.Set(action);
+                self.state.Import(action);
+            }
+        } else if (self.fileDialog == DESIGN_NODE && action == "create") {
+            self.state.CreateNode(self.form.name.text,self.form.kind,self.form.host.text,
+            self.form.port.text,self.form.udp);
+        }
+    }
+
+    pub fn Choose(page: int32, id: int32, running: bool) {
+        if (self.fileDialog == BROWSE) {
+            if (!self.state.Busy() || id == Picker.CANCEL) { self.fileAction(self.picker.Choose(id)); }
+            return;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (!self.state.Busy()) { self.fileAction(self.form.Choose(id)); }
+            return;
+        }
+        if (self.table.detail >= 0) {
+            if (id == 280) { self.table.detail = -1; }
+            return;
+        }
+        if (!self.Modal() && id == TEST_ALL && self.samples.busy) { self.test(page,id); return; }
+        if (self.state.Busy()) { return; }
+        if (self.Modal()) {
+            self.question = "";
+            if (id == 202) {
+                if (self.removing >= 0) { self.state.Forget(self.removing, running); }
+                else if (self.requested != "") {
+                    const book = self.state.book;
+                    self.state.Settings(book.resolver,book.port,self.requested,book.page,running);
+                } else { self.state.Settings(self.state.book.resolver, listen(self.editor.text), self.currentMode, self.initial, running); }
+            }
+            self.removing = -1;
+            self.requested = "";
+            return;
+        }
+        self.editor.Focus(id == 205);
+        self.query.Focus(id == 230);
+        if (page == Rules && id >= 281 && id < 285) {
+            self.table.mode = id-281;
+            self.offset = 0;
+            self.rebuild(page);
+            return;
+        }
+        if (page == Rules && id >= 500 && id < 500+ruleCount && self.offset+id-500 < self.index.Len()) {
+            self.table.detail = self.index.Get(self.offset+id-500);
+            return;
+        }
+        if (id == 203) { self.Page(page, -1); }
+        if (id == 204) { self.Page(page, 1); }
+        if (page == Profiles && (id == BROWSE || id == DESIGN_NODE)) { self.openFiles(id); return; }
+        if (id == 206) {
+            if (self.editor.text == "") { self.openFiles(BROWSE); }
+            else { self.state.Import(self.editor.text); }
+        }
+        if (id == 207) {
+            if (self.state.ActivePath() != "") { self.state.Import(self.state.ActivePath()); }
+            else { self.state.Status("请选择要重新载入的本地订阅。", true); }
+        }
+        if (id >= 210 && id < 216) {
+            const index = self.offset + id-210;
+            if (index < self.state.book.paths.Len()) { self.state.Import(self.state.book.paths.Get(index)); }
+        }
+        if (id >= 220 && id < 226 && self.offset+id-220 < self.state.book.paths.Len()) {
+            self.removing = self.offset + id-220;
+            self.question = "移除订阅「" + UI.Clip(self.state.book.paths.Get(self.removing),188,16,true) + "」？原文件会保留。";
+        }
+        if (id >= 300 && page == World) { self.applyMap(self.atlas.Choose(id), running); return; }
+        if (id == TEST_ALL || id == TEST_GROUP || (id >= TEST_ONE && id < TEST_ONE+nodeCount)) { self.test(page,id); return; }
+        if (page == Nodes && id >= ORDER && id < ORDER+4) {
+            self.order = id-ORDER;
+            self.offset = 0;
+            self.rebuild(page);
+            return;
+        }
+        if (id == 272 && self.railOffset > 0) { self.railOffset -= groupCount; }
+        if (id == 273 && self.railOffset+groupCount < self.groups()) { self.railOffset += groupCount; }
+        if (page == Nodes && id >= 400 && id < 400+groupCount && self.railOffset+id-400 < self.groups()) {
+            self.group = self.railOffset+id-400;
+            self.query.Clear();
+            self.offset = 0;
+            self.rebuild(page);
+        }
+        if (id == 232 && (page == Nodes || page == World)) {
+            self.group = (self.group+1) % self.groups();
+            self.railOffset = (self.group/groupCount)*groupCount;
+        }
+        if (id == 231 || id == 232) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
+        if (page == Nodes && id >= 420 && id < 420+nodeCount && self.offset + id-420 < self.index.Len()) {
+            if (self.rotating()) { return; }
+            const name = self.items[self.index.Get(self.offset+id-420)];
+            if (self.picked != name) { self.state.ChooseIn(self.groupName, name, running); }
+        }
+        if (id == 251) { self.editor.Set(""); }
+        if (id == 252) { self.initial = following(self.initial); }
+        if (id >= 260 && id < 263) { self.currentMode = mode(id-260); }
+        if (id == 250) {
+            const book = self.state.book;
+            if (page == DNS) {
+                var servers = self.editor.text;
+                if (servers.Trim() == "") { servers = ""; }
+                self.state.Settings(servers, book.port, book.mode, book.page, running);
+            } else if (self.currentMode != book.mode && self.currentMode != "rule") {
+                self.question = switchLabel(self.currentMode);
+            } else {
+                self.state.Settings(book.resolver, listen(self.editor.text), self.currentMode, self.initial, running);
+            }
+        }
+    }
+
+    pub fn Key(page: int32, vk: int32, running: bool) -> bool {
+        if (self.fileDialog == BROWSE) {
+            if (!self.state.Busy() || vk == 27) { self.fileAction(self.picker.Key(vk)); }
+            return true;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (!self.state.Busy()) { self.fileAction(self.form.Key(vk)); }
+            return true;
+        }
+        if (self.table.detail >= 0) {
+            if (vk == 27 || vk == 13) { self.Choose(page,280,running); }
+            return true;
+        }
+        if (self.Modal()) {
+            if (vk == 27) { self.Choose(page, 201, running); }
+            if (vk == 13) { self.Choose(page, 202, running); }
+            return true;
+        }
+        if (self.query.focused) {
+            if (self.query.Key(vk)) { self.offset = 0; self.rebuild(page); }
+            return true;
+        }
+        if (self.editor.focused) {
+            self.editor.Key(vk);
+            if (vk == 13) {
+                if (page == Profiles) { self.Choose(page, 206, running); }
+                else { self.Choose(page, 250, running); }
+            }
+            return true;
+        }
+        if (page == World) {
+            if (vk == 37) { self.atlas.Rotate(-15.0); return true; }
+            if (vk == 39) { self.atlas.Rotate(15.0); return true; }
+            if (vk == 36) { self.atlas.Reset(); return true; }
+        }
+        if ((page == World || page == Nodes) && vk == 27 && self.samples.busy) {
+            self.test(page,TEST_ALL);
+            return true;
+        }
+        if (page == Nodes && (vk == 37 || vk == 39) && self.index.Len() > 0) {
+            var delta = 1;
+            if (vk == 37) { delta = 3; }
+            self.Choose(page,ORDER+(self.order+delta)%4,running);
+            return true;
+        }
+        if (page == Rules && (vk == 37 || vk == 39)) {
+            var delta = 1;
+            if (vk == 37) { delta = 3; }
+            self.Choose(page,281+(self.table.mode+delta)%4,running);
+            return true;
+        }
+        if (vk == 9 && page != World) {
+            if (page == Nodes || page == Rules) { self.query.Focus(true); }
+            else if (page >= Profiles) { self.editor.Focus(true); }
+            return true;
+        }
+        if (vk == 33 || vk == 34) {
+            if (vk == 33) { self.Page(page, -1); }
+            else { self.Page(page, 1); }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn Input(page: int32, text: string) -> bool {
+        if (self.state.Busy()) { return false; }
+        if (self.fileDialog == BROWSE) { return self.picker.Input(text); }
+        if (self.fileDialog == DESIGN_NODE) { return self.form.Input(text); }
+        if (self.Modal()) { return false; }
+        if (self.query.Input(text)) { self.offset = 0; self.rebuild(page); return true; }
+        return self.editor.Input(text);
+    }
+
+    fn testLabel() -> string {
+        if (self.samples.busy) { return "取消测试"; }
+        return "测试全部";
+    }
+
+    fn scopeButton(c: Canvas.Canvas, page: int32) {
+        const b = testGroup(page);
+        var label = "测试本组";
+        if (self.query.text != "") { label = "测试筛选"; }
+        if (self.scope == "" || self.samples.busy || self.state.Busy()) { disabled(c,b,label); }
+        else { b.Button(c,label,false); }
+    }
+
+    fn pager(c: Canvas.Canvas, page: int32) {
+        const total = self.count(page);
+        const size = self.size(page);
+        if (total <= size) { return; }
+        right(c,785,552,ToString(self.offset/size+1)+" / "+ToString((total+size-1)/size),UI.Muted);
+        if (self.offset > 0) { previous().Button(c,"上一页",false); }
+        if (self.offset+size < total) { next().Button(c,"下一页",false); }
+    }
+
+    fn rail(c: Canvas.Canvas) {
+        UI.Bounds(224,88,186,500).Card(c);
+        UI.Text(c,239,103,"策略组",UI.Ink,14,true);
+        const count = self.groups();
+        right(c,393,105,ToString(count),UI.Muted);
+        const rows = self.state.groups.Split("\n");
+        for i in 0..groupCount {
+            const index = self.railOffset+i;
+            if (index >= count) { break; }
+            var name = "默认节点";
+            var value = self.state.selected;
+            var total = self.samples.total;
+            if (index > 0) {
+                const fields = rows[index-1].Split("\t");
+                name = fields[0];
+                value = fields[1];
+                total = (fields.Len()-2) as int32;
+            }
+            if (value == "") { value = "未选择"; }
+            const row = groupRow(i);
+            var ink = UI.Muted;
+            if (index == self.group) {
+                ink = UI.Accent;
+                c.Rect(row.x,row.y,row.w,row.h,UI.BlueTint,8);
+            }
+            UI.Icon(c,row.x+7,row.y+5,"nodes",ink);
+            UI.Text(c,row.x+29,row.y+6,UI.Clip(name,98,13,true),UI.Ink,13,true);
+            right(c,row.x+row.w-8,row.y+7,ToString(total),ink);
+            var summary = "手动 · "+value;
+            if (index > 0 && self.pools.Has(name)) { summary = "轮询 · 自动分配"; }
+            UI.Text(c,row.x+9,row.y+26,UI.Clip(summary,149,12,false),UI.Muted,12,false);
+        }
+        if (self.railOffset > 0) { prevGroup().Button(c,"上一组",false); }
+        if (self.railOffset+groupCount < count) { nextGroup().Button(c,"下一组",false); }
+    }
+
+    fn drawNode(c: Canvas.Canvas, i: int32, title: string) {
+        const card = nodeBox(i);
+        const active = title == self.picked;
+        var border = UI.Border;
+        var fill = UI.Background;
+        if (active) { border = UI.Accent; fill = UI.BlueTint; }
+        card.Frame(c,8,border,fill);
+        const ms = self.samples.Delay(title);
+        var label = "—";
+        var color = delayInk(ms);
+        var kind = "策略组";
+        if (self.state.kinds.Has(title)) {
+            kind = self.state.kinds.Get(title).ToUpper();
+            if (ms != 0) { label = Delays.Label(ms); }
+            else if (self.samples.Pending(title)) { label = "测试中"; }
+            else { label = "测速"; }
+        } else if (self.pools.Has(title)) { kind = "轮询组"; }
+        else if (title.ToUpper() == "DIRECT" || title.ToUpper() == "REJECT") { kind = "策略"; }
+        UI.Bounds(card.x+10,card.y+13,6,6).Dot(c,color);
+        var available = 225;
+        if (self.samples.Has(title)) { available = 136; }
+        UI.Text(c,card.x+23,card.y+9,UI.Clip(title,available,13,true),UI.Ink,13,true);
+        if (self.samples.Has(title)) {
+            const b = testOne(i);
+            if (!self.samples.busy && !self.state.Busy()) {
+                b.Frame(c,6,UI.Border,UI.Surface);
+                if (ms == 0) { color = UI.Ink; }
+                UI.Icon(c,b.x+4,b.y+4,"bolt",color);
+            }
+            right(c,b.x+b.w-6,b.y+6,label,color);
+        }
+        pill(c,card.x+10,card.y+28,kind,false);
+        if (self.state.udp.Has(title)) { UI.UdpBadge(c,card.x+84,card.y+28); }
+        if (active) { pill(c,card.x+card.w-55,card.y+28,"当前",true); }
+    }
+
+    fn drawNodes(c: Canvas.Canvas) {
+        self.rail(c);
+        UI.Bounds(422,88,556,500).Card(c);
+        var title = self.groupName;
+        if (title == "") { title = "默认节点"; }
+        UI.Text(c,436,100,UI.Clip(title,127,14,true),UI.Ink,14,true);
+        var count = ToString(self.index.Len())+" 个成员";
+        if (self.rotating()) { count = "轮询 · "+count; }
+        UI.Text(c,436,122,count,UI.Muted,12,false);
+        groupSearch().Field(c,self.query.text,"搜索节点",self.query.focused);
+        groupClear().Button(c,"清空",false);
+        self.scopeButton(c,Nodes);
+        if (self.samples.busy || (self.samples.total > 0 && !self.state.Busy())) { testButton().Button(c,self.testLabel(),false); }
+        else { disabled(c,testButton(),"测试全部"); }
+        c.Rect(436,143,528,1,UI.Border,0);
+        if (self.index.Len() == 0) {
+            if (self.query.text == "") {
+                empty(c,700,"nodes","尚未添加节点","请先导入包含节点的本地订阅。","去添加订阅");
+            } else {
+                empty(c,700,"search","没有匹配的节点","请更换关键词或清空搜索条件。","清空搜索");
+            }
+            return;
+        }
+        for i in 0..nodeCount {
+            if (i + self.offset >= self.index.Len()) { break; }
+            self.drawNode(c,i,self.items[self.index.Get(i+self.offset)]);
+        }
+        const labels = ["默认","延迟","名称","地区"];
+        UI.Bounds(435,541,258,34).Frame(c,7,UI.Border,UI.Surface);
+        for i in 0..4 {
+            const box = ordering(i);
+            if (self.order == i) { c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.Highlight,6); }
+            centerText(c,box.x+box.w/2,box.y+9,labels[i],UI.Ink,13,self.order == i);
+        }
+        self.pager(c,Nodes);
+    }
+
+    fn drawMap(c: Canvas.Canvas) {
+        if (self.state.groups == "") {
+            UI.Section(c,240,93,"nodes","默认节点",UI.Accent,UI.BlueTint);
+        } else {
+            var name = self.groupName;
+            if (name == "") { name = "默认节点"; }
+            var kind = "策略组";
+            if (self.rotating()) { kind = "轮询组"; }
+            mapGroup().Button(c,kind+" · "+UI.Clip(name,208,14,true)+"  >",false);
+        }
+        self.scopeButton(c,World);
+        if (self.samples.total == 0) { mapTest().Button(c,"添加订阅",false); }
+        else { mapTest().Button(c,self.testLabel(),false); }
+        self.atlas.Draw(c);
+    }
+
+    fn policyPill(c: Canvas.Canvas, end: int32, y: int32, policy: string) {
+        var bg = UI.Highlight;
+        var ink = UI.Muted;
+        const upper = policy.ToUpper();
+        if (upper == "DIRECT") { ink = UI.Success; bg = UI.GreenTint; }
+        if (upper == "REJECT" || upper == "REJECT-DROP") { ink = UI.Danger; bg = UI.RedTint; }
+        const target = UI.Clip(policy,138,12,false);
+        const w = UI.Width(target,12,false)+16;
+        UI.Bounds(end-w,y,w,20).Dot(c,bg);
+        UI.Text(c,end-w+8,y+4,target,ink,12,false);
+    }
+
+    fn rule(c: Canvas.Canvas, index: int32, y: int32) {
+        const row = self.table.rows.Get(index);
+        var value = row.value;
+        if (value == "") { value = "其余请求"; }
+        right(c,274,y,ToString(index+1),UI.Muted);
+        UI.Text(c,286,y,UI.Clip(value,360,13,false),UI.Ink,13,false);
+        UI.Text(c,656,y,UI.Clip(row.kind,140,12,false),UI.Muted,12,false);
+        self.policyPill(c,963,y-4,row.policy);
+    }
+
+    fn ruleDetail(c: Canvas.Canvas) {
+        const index = self.table.detail;
+        const row = self.table.rows.Get(index);
+        UI.Bounds(224,134,754,454).Card(c);
+        UI.Section(c,242,154,"rules","规则 #"+ToString(index+1),UI.Purple,UI.PurpleTint);
+        UI.Text(c,390,161,row.kind,UI.Muted,13,false);
+        self.policyPill(c,854,157,row.policy);
+        dismissRule().Button(c,"返回列表",false);
+        c.Rect(242,198,718,1,UI.Border,0);
+        UI.Text(c,242,219,"订阅原文",UI.Muted,13,false);
+        const text = row.raw;
+        var start = 0;
+        var width = 0;
+        var y = 249;
+        for i in 0..text.Len() {
+            const step = UI.Width(text.Substr(i,1),13,false);
+            if (width+step > 710) {
+                UI.Text(c,242,y,text.Substr(start,i-start),UI.Ink,13,false);
+                y += 22;
+                start = i;
+                width = 0;
+            }
+            width += step;
+        }
+        UI.Text(c,242,y,text.Substr(start,text.Len()-start),UI.Ink,13,false);
+    }
+
+    fn rules(c: Canvas.Canvas) {
+        search().Field(c,self.query.text,"过滤类型、域名或策略",self.query.focused);
+        clear().Button(c,"清空",false);
+        const labels = ["默认","类型","策略","域名"];
+        UI.Bounds(594,88,202,34).Card(c);
+        for i in 0..4 {
+            const box = sortRule(i);
+            const selected = i == self.table.mode;
+            if (selected) { c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.Highlight,7); }
+            centerText(c,box.x+box.w/2,box.y+9,labels[i],UI.Ink,13,selected);
+        }
+        right(c,882,99,ToString(self.index.Len())+" / "+ToString(self.table.rows.Len()),UI.Muted);
+        UI.Bounds(224,134,754,454).Card(c);
+        if (self.index.Len() == 0) {
+            if (self.query.text == "") {
+                empty(c,601,"rules","还没有分流规则","导入本地订阅后，可在这里查看规则和对应策略。","去添加订阅");
+            } else {
+                empty(c,601,"search","没有匹配的规则","请更换关键词或清空搜索条件。","清空搜索");
+            }
+            return;
+        }
+        for i in 0..ruleCount {
+            if (self.offset+i >= self.index.Len()) { break; }
+            self.rule(c,self.index.Get(self.offset+i),ruleRow(i).y+10);
+        }
+        self.pager(c,Rules);
+    }
+
+    fn fileCard(c: Canvas.Canvas, i: int32, index: int32) {
+        const box = profileBox(i);
+        const path = self.state.book.paths.Get(index);
+        const parts = path.Split("/");
+        const file = parts[parts.Len()-1];
+        var suffix = 5;
+        if (file.ToLower().EndsWith(".yml")) { suffix = 4; }
+        const active = index == self.state.book.active;
+        if (active) {
+            box.Frame(c,10,UI.Accent,UI.BlueTint);
+            var marker = "使用中";
+            if (!self.state.Ready()) { marker = "不可用"; }
+            pill(c,box.x+246,box.y+11,marker,true);
+        } else { box.Card(c); }
+        pill(c,box.x+312,box.y+11,"本地",false);
+        UI.Icon(c,box.x+14,box.y+13,"layers",UI.Accent);
+        UI.Text(c,box.x+36,box.y+14,UI.Clip(file.Substr(0,file.Len()-suffix),198,14,true),UI.Ink,14,true);
+        UI.Text(c,box.x+14,box.y+41,UI.Clip(path,341,12,false),UI.Muted,12,false);
+        c.Rect(box.x+14,box.y+63,box.w-28,1,UI.Border,0);
+        var action = "使用";
+        if (active) { action = "重新载入"; }
+        UI.Bounds(box.x+14,box.y+73,88,30).Button(c,action,false);
+        forget(i).Button(c,"移除",false);
+    }
+
+    fn files(c: Canvas.Canvas) {
+        pathInput().Edit(c,self.editor,"输入 YAML 相对路径，或浏览本地文件");
+        browse().Button(c,"浏览",false);
+        newNode().Button(c,"新建节点",false);
+        add().Button(c,"导入文件",true);
+        if (self.state.ActivePath() == "") { disabled(c,reload(),"载入当前"); }
+        else { reload().Button(c,"载入当前",false); }
+        const count = self.count(Profiles);
+        if (count == 0) {
+            UI.Bounds(224,138,754,450).Card(c);
+            c.Rect(582,251,38,38,UI.BlueTint,12);
+            UI.Icon(c,593,262,"layers",UI.Accent);
+            centerText(c,601,304,"还没有订阅",UI.Ink,16,true);
+            centerText(c,601,336,"选择已有的 YAML 配置，或直接填写节点信息。",UI.Muted,13,false);
+            emptyBrowse().Button(c,"选择文件",true);
+            emptyNode().Button(c,"新建节点",false);
+            return;
+        }
+        UI.Text(c,224,138,ToString(count)+" 个订阅",UI.Ink,13,true);
+        for i in 0..profileCount {
+            if (self.offset+i >= count) { break; }
+            self.fileCard(c,i,self.offset+i);
+        }
+        self.pager(c,Profiles);
+    }
+
+    fn dns(c: Canvas.Canvas) {
+        UI.Bounds(224,88,754,178).Card(c);
+        UI.Section(c,240,103,"dns","DNS 服务器",UI.Accent,UI.BlueTint);
+        c.Rect(240,143,722,1,UI.Border,0);
+        resolver().Edit(c,self.editor,"填写 1 到 3 个 IPv4 地址，用英文逗号分隔，留空关闭");
+        reset().Button(c,"清空地址",false);
+        UI.Text(c,240,224,"按主备顺序填写，默认使用 53 端口。本地转发器可写为 127.0.0.1:端口。",UI.Muted,13,false);
+
+        // Show only the acknowledged list, never an unsaved edit or pending change.
+        UI.Bounds(224,280,306,238).Card(c);
+        UI.Section(c,240,295,"server","当前生效顺序",UI.Muted,UI.Highlight);
+        c.Rect(240,335,274,1,UI.Border,0);
+        const current = self.state.book.resolver;
+        if (current == "") {
+            centerText(c,377,389,"本地 DNS 已关闭",UI.Ink,14,true);
+            centerText(c,377,419,"直连目标与节点服务器仅可使用",UI.Muted,12,false);
+            centerText(c,377,440,"IPv4 地址或 localhost",UI.Muted,12,false);
+        } else {
+            const servers = current.Split(",");
+            const names = ["主服务器","备用 1","备用 2"];
+            for i in 0..3 {
+                const y = 358+i*58;
+                UI.Text(c,240,y,names[i],UI.Ink,13,false);
+                if (i < servers.Len()) { right(c,514,y,servers[i],UI.Ink); }
+                else { right(c,514,y,"未设置",UI.Muted); }
+                if (i < 2) { c.Rect(240,y+35,274,1,UI.Border,0); }
+            }
+        }
+
+        UI.Bounds(542,280,436,238).Card(c);
+        UI.Section(c,558,295,"globe","解析规则",UI.Muted,UI.Highlight);
+        const labels = ["查询方式","切换备用","内存缓存","代理目标"];
+        const details = ["先用 UDP，响应截断后向同一服务器改用 TCP",
+        "仅超时、网络失败或 SERVFAIL 时按顺序切换",
+        "仅缓存成功结果，按 TTL 到期，最长 300 秒",
+        "由代理节点解析，不在本地查询"];
+        for i in 0..4 {
+            const y = 335+i*44;
+            c.Rect(558,y,404,1,UI.Border,0);
+            UI.Text(c,558,y+15,labels[i],UI.Ink,13,false);
+            right(c,962,y+16,details[i],UI.Muted);
+        }
+        var hint = "本地 DNS 仅用于直连目标和节点服务器。";
+        if (self.editor.text != current && !self.state.Busy()) { hint = "地址已编辑，保存后生效。"; }
+        UI.Text(c,224,553,hint,UI.Muted,13,false);
+        save().Button(c,"保存并应用",true);
+    }
+
+    fn settings(c: Canvas.Canvas, dark: bool, failed: bool) {
+        UI.Bounds(224,88,371,172).Card(c);
+        UI.Section(c,240,103,"server","网络",UI.Muted,UI.Highlight);
+        c.Rect(240,139,339,1,UI.Border,0);
+        UI.Text(c,240,159,"混合端口",UI.Ink,14,false);
+        port().Edit(c,self.editor,"自动");
+        standard().Button(c,"沿用订阅",false);
+        c.Rect(240,193,339,1,UI.Border,0);
+        UI.Text(c,240,216,"本地监听地址",UI.Muted,13,false);
+        var address = "未载入订阅";
+        if (self.state.Ready()) { address = "127.0.0.1:"+ToString(self.state.listen); }
+        right(c,579,217,address,UI.Ink);
+
+        UI.Bounds(607,88,371,172).Card(c);
+        UI.Section(c,623,103,"settings","客户端",UI.Muted,UI.Highlight);
+        c.Rect(623,139,339,1,UI.Border,0);
+        UI.Text(c,623,159,"启动页",UI.Ink,14,false);
+        startup().Button(c,PageName(self.initial)+"   >",false);
+        c.Rect(623,193,339,1,UI.Border,0);
+        UI.Text(c,623,211,"外观",UI.Ink,14,false);
+        if (failed) { UI.Text(c,664,212,"仅本次生效",UI.Danger,12,false); }
+        UI.Bounds(821,202,141,33).Card(c);
+        const modes = ["浅色","深色"];
+        for i in 0..2 {
+            const box = appearance(i);
+            const selected = (i == 1) == dark;
+            if (selected) { c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6); }
+            centerText(c,box.x+box.w/2,box.y+8,modes[i],UI.Ink,13,selected);
+        }
+
+        UI.Bounds(224,274,754,139).Card(c);
+        UI.Section(c,240,289,"globe","代理模式",UI.Accent,UI.BlueTint);
+        UI.Text(c,240,332,"新连接的出口选择",UI.Ink,14,false);
+        const labels = ["规则","全局","直连"];
+        UI.Bounds(696,314,266,36).Card(c);
+        for i in 0..3 {
+            const box = routing(i);
+            const selected = mode(i) == self.currentMode;
+            if (selected) { c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.Highlight,7); }
+            centerText(c,box.x+box.w/2,box.y+10,labels[i],UI.Ink,14,selected);
+        }
+        var hint = "按订阅中的规则依次匹配，使用首条命中的策略。";
+        if (self.currentMode == "global") { hint = "所有请求使用默认节点，忽略全部规则，包括拒绝规则。"; }
+        if (self.currentMode == "direct") { hint = "所有请求直接连接，忽略全部规则，包括拒绝规则。"; }
+        UI.Text(c,240,376,hint,UI.Muted,13,false);
+
+        UI.Bounds(224,427,754,92).Card(c);
+        UI.Section(c,240,441,"shield","系统",UI.Muted,UI.Highlight);
+        UI.Text(c,240,484,"系统代理",UI.Ink,14,false);
+        right(c,566,485,"未接管",UI.Muted);
+        c.Rect(601,479,1,24,UI.Border,0);
+        UI.Text(c,636,484,"TUN 模式",UI.Ink,14,false);
+        right(c,962,485,"暂不支持",UI.Muted);
+        UI.Text(c,224,553,"外观即时切换。代理设置只影响新连接，启动页在下次打开时生效。",UI.Muted,13,false);
+        save().Button(c,"保存并应用",true);
+    }
+
+    pub fn Draw(c: Canvas.Canvas, page: int32, dark: bool, failed: bool) {
+        if (self.EditingFile()) { return; }
+        if (page == World) { self.drawMap(c); }
+        else if (page == Profiles) { self.files(c); }
+        else if (page == DNS) { self.dns(c); }
+        else if (page == Settings) { self.settings(c,dark,failed); }
+        else if (page == Rules) { self.rules(c); }
+        else { self.drawNodes(c); }
+        var hint = Notice(self.state.message);
+        var color = UI.Muted;
+        if (self.state.failed) { color = UI.Danger; }
+        else if (!self.state.Busy()) {
+            if (page == Nodes) {
+                hint = "";
+                if (self.samples.total > 0) { hint = self.samples.Summary(); }
+                if (self.rotating()) { hint = "轮询组自动分配节点，排序仅影响显示。  "+hint; }
+            }
+            if (page == World) {
+                hint = self.mapHint();
+                if (self.samples.busy) { hint = self.samples.Summary(); }
+            }
+            if (page == Rules && self.state.Ready()) {
+                hint = "按订阅顺序匹配，排序不影响优先级。点击规则可查看原文。";
+                if (self.state.book.mode != "rule") { hint = "当前不使用分流规则，请切换至规则模式。"; }
+                if (self.table.detail >= 0) { hint = "按 Esc 或 Enter 返回列表。"; }
+            }
+            if (page == Profiles) { hint = "仅引用本地 YAML 文件，移除订阅不会删除原文件。"; }
+        }
+        UI.Text(c,224,616,UI.Clip(hint,754,13,false),color,13,false);
+    }
+}
+
+pub fn New() -> Panel {
+    return new Panel {
+        picker:Picker.New(),form:Form.New(),fileDialog:0,inventoryRevision:0,
+        state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), order:1,scope:"", offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
+        table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", pools:Set.New(), railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
+    };
+}
+
+@Test
+fn DnsDraftAndCommittedOrdering() {
+    const p = New();
+    const full = "127.0.0.1:12345,127.0.0.1:23456,127.0.0.1:34567";
+    AssertEq(full.Len(),47);
+    p.Enter(DNS);
+    AssertEq(p.Hit(DNS,295,184),205);
+    AssertEq(p.Hit(DNS,918,558),250);
+    AssertEq(p.Hit(DNS,917,178),251);
+    p.Choose(DNS,205,false);
+    Assert(p.Input(DNS,full));
+    Assert(!p.Input(DNS,"0"));
+    AssertEq(p.editor.text,full);
+    Assert(p.Key(DNS,27,false));
+    AssertEq(p.editor.text,"");
+    p.state.book.resolver = full;
+    p.Enter(DNS);
+    AssertEq(p.editor.text,full);
+    const c = UI.Themed(1000,660,true);
+    p.dns(c);
+    const live = Checksum.crc32(c.pixels.Slice(336000,518000));
+    p.Choose(DNS,251,false);
+    AssertEq(p.editor.text,"");
+    AssertEq(p.state.book.resolver,full);
+    p.dns(c);
+    AssertEq(Checksum.crc32(c.pixels.Slice(336000,518000)),live);
+    p.state.book.resolver = "127.0.0.1:34567,127.0.0.1:23456,127.0.0.1:12345";
+    p.dns(c);
+    Assert(Checksum.crc32(c.pixels.Slice(336000,518000)) != live);
+    p.state.book.resolver = "";
+    p.dns(c);
+    Assert(Checksum.crc32(c.pixels.Slice(336000,518000)) != live);
+    const error = Notice("Invalid DNS resolver list.");
+    Assert(error.Contains("英文逗号") && error == Notice("expected an IPv4 DNS resolver list"));
+    Assert(UI.Width(error,13,false) <= 754);
+}
+
+@Test
+fn StartupOrderFollowsSidebar() {
+    const p = New();
+    p.Enter(Settings);
+    for i in 0..Catalog.PageCount {
+        AssertEq(p.initial,NavPage(i));
+        Assert(PageName(p.initial) != "");
+        p.Choose(Settings,252,false);
+    }
+    AssertEq(p.initial,0);
+    p.state.Settings("",0,"rule",Processes,false);
+    AssertEq(p.state.book.page,Processes);
+}
+
+@Test
+fn HeaderModeDoesNotApplyDraftSettings() {
+    const panel = New();
+    panel.Enter(Settings);
+    panel.editor.Set("21300");
+    panel.Choose(Settings,252,false);
+    panel.RequestMode("direct");
+    Assert(panel.Modal());
+    AssertEq(panel.Hit(Settings,900,560),0);
+    panel.Key(Settings,27,false);
+    AssertEq(panel.state.book.mode,"rule");
+    AssertEq(panel.editor.text,"21300");
+    panel.RequestMode("direct");
+    panel.Key(Settings,13,false);
+    Assert(!panel.Modal());
+    AssertEq(panel.state.book.mode,"direct");
+    AssertEq(panel.state.book.port,0);
+    AssertEq(panel.state.book.page,0);
+}
+
+@Test
+fn WorkspaceEmptyActionsAndProfileCardBounds() {
+    const panel = New();
+    panel.Enter(Nodes);
+    AssertEq(panel.Hit(Nodes,710,387),27);
+    AssertEq(panel.Hit(Nodes,910,116),0);
+    panel.Choose(Nodes,panel.Hit(Nodes,620,116),false);
+    Assert(panel.Input(Nodes,"未知"));
+    AssertEq(panel.Hit(Nodes,710,387),231);
+    panel.Enter(Rules);
+    AssertEq(panel.Hit(Rules,610,387),27);
+    panel.Enter(Profiles);
+    AssertEq(panel.Hit(Profiles,620,387),DESIGN_NODE);
+    AssertEq(panel.Hit(Profiles,534,387),BROWSE);
+    AssertEq(panel.Hit(Profiles,800,103),0);
+    panel.state.Open("本地.yml","rules:\n  - MATCH,DIRECT\n","","");
+    Assert(panel.state.Ready());
+    panel.Enter(Profiles);
+    AssertEq(panel.Hit(Profiles,274,252),210);
+    AssertEq(panel.Hit(Profiles,543,252),220);
+    panel.Choose(Profiles,220,false);
+    Assert(panel.Modal());
+    panel.Key(Profiles,27,false);
+    AssertEq(panel.state.ActivePath(),"本地.yml");
+}
+
+@Test
+fn NodeTimingLabelsFit() {
+    AssertEq(delayInk(0),UI.Muted);
+    AssertEq(delayInk(149),UI.Success);
+    AssertEq(delayInk(150),UI.Warning);
+    AssertEq(delayInk(349),UI.Warning);
+    AssertEq(delayInk(350),UI.Danger);
+    AssertEq(delayInk(-1),UI.Danger);
+    Assert(UI.Width(Delays.Label(11000),12,false)+30 <= testOne(0).w);
+}
+
+@Test
+fn ScopedTimingAcrossPagesAndFilters() {
+    const p = New();
+    const names: List<string> = List.New();
+    for i in 0..14 { names.Push("Tokyo "+ToString(i)); }
+    const group = names.Join("\t");
+    names.Push("London");
+    p.state.text = "local";
+    p.state.names = names.Join("\n");
+    p.state.groups = "Asia\tTokyo 0\tDIRECT\t"+group+"\tNested\tREJECT\nNested\tLondon\tLondon";
+    p.Enter(Nodes);
+    p.Choose(Nodes,p.Hit(Nodes,270,205),false);
+    AssertEq(p.groupName,"Asia");
+    AssertEq(p.Hit(Nodes,651,166),420);
+    p.Choose(Nodes,p.Hit(Nodes,610,117),false);
+    Assert(p.Input(Nodes,"Tokyo"));
+    p.Choose(Nodes,p.Hit(Nodes,827,116),false);
+    AssertEq(p.samples.planned,14);
+    Assert(p.samples.Pending("Tokyo 13") && !p.samples.Pending("London"));
+    Assert(!p.samples.Pending("DIRECT") && !p.samples.Pending("Nested"));
+    const packet = p.samples.requests.ReceiveOr("");
+    AssertEq(packet,Latency.PackOnly(p.samples.generation,"local","",0,group.Replace("\t","\n")));
+    p.Choose(Nodes,p.Hit(Nodes,275,254),false);
+    AssertEq(p.groupName,"Nested");
+    Assert(p.samples.Pending("Tokyo 0") && !p.samples.Pending("London"));
+    AssertEq(p.Hit(Nodes,828,115),0);
+    Assert(p.Key(Nodes,27,false));
+    AssertEq(p.samples.requests.ReceiveOr(""),"cancel");
+    Assert(!p.samples.busy);
+    p.Choose(Nodes,p.Hit(Nodes,610,117),false);
+    Assert(p.Input(Nodes,"missing"));
+    AssertEq(p.Hit(Nodes,827,116),0);
+    p.Choose(Nodes,TEST_GROUP,false);
+    Assert(!p.samples.busy && p.samples.requests.Len() == 0);
+}
+
+@Test
+fn PoolNavigationIsReadOnlyButMeasurable() {
+    const p = New();
+    const source = r#"proxies:
+  - {name: Tokyo A, type: http, server: localhost, port: 8100}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8101}
+proxy-groups:
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [Tokyo A, Tokyo B]}
+  - {name: Manual, type: select, proxies: [Tokyo A, Pool]}
+rules:
+  - MATCH,Manual
+"#;
+    p.state.Open("local.yaml",source,"","");
+    Assert(p.state.Ready());
+    AssertEq(p.state.groups,"Pool\t\tTokyo A\tTokyo B\nManual\tTokyo A\tTokyo A\tPool");
+    const original = p.state.groups;
+    p.Enter(Nodes);
+    Assert(!p.rotating());
+    AssertEq(p.Hit(Nodes,793,183),421);
+    p.Choose(Nodes,p.Hit(Nodes,307,201),true);
+    Assert(p.rotating() && p.picked == "" && p.index.Len() == 2);
+    AssertEq(p.Hit(Nodes,793,183),0);
+    p.Choose(Nodes,421,true);
+    Assert(!p.state.Busy() && !p.state.failed);
+    p.Choose(Nodes,p.Hit(Nodes,617,116),true);
+    Assert(p.Input(Nodes,"absent"));
+    AssertEq(p.index.Len(),0);
+    AssertEq(p.Hit(Nodes,697,385),231);
+    p.Choose(Nodes,231,true);
+    Assert(p.rotating() && p.index.Len() == 2);
+    p.Choose(Nodes,p.Hit(Nodes,916,111),true);
+    Assert(p.samples.busy && p.samples.requests.Len() == 1);
+    p.samples.requests.Receive();
+    const prefix = ToString(p.samples.generation)+"\t";
+    p.samples.results.Send(prefix+"Tokyo A\t50");
+    p.samples.results.Send(prefix+"Tokyo B\t20");
+    p.samples.results.Send(prefix+"done");
+    Assert(p.Measurements(Nodes));
+    AssertEq(p.index.Get(0),1);
+    p.Choose(Nodes,p.Hit(Nodes,499,556),true);
+    AssertEq(p.index.Get(0),0);
+    AssertEq(p.Hit(Nodes,493,174),0);
+    p.Enter(World);
+    Assert(p.rotating() && p.mapHint().Contains("轮询"));
+    const region = p.Hit(World,800,193);
+    Assert(region >= 310);
+    p.Choose(World,region,true);
+    Assert(p.atlas.yaw > 139.0 && p.atlas.yaw < 141.0);
+    p.Choose(World,region,true);
+    Assert(p.atlas.message.Contains("轮询"));
+    Assert(!p.state.Busy() && !p.state.failed && p.state.groups == original);
+    p.Choose(World,p.Hit(World,330,104),true);
+    Assert(!p.rotating() && !p.mapHint().Contains("轮询"));
+    p.Enter(Nodes);
+    AssertEq(p.groupName,"Manual");
+    AssertEq(p.Hit(Nodes,793,183),421);
+    p.Choose(Nodes,421,true);
+    Assert(p.state.Busy() && p.state.groups == original);
+    const req: Channel<string> = Channel.Create(1);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    p.state.Tick(req,res,changes,true);
+    Assert(changes.Receive().StartsWith("Tokyo A\tManual\tPool\n"));
+    p.state.Acknowledge("applied");
+    Assert(p.Sync(Nodes));
+    AssertEq(p.picked,"Pool");
+    AssertEq(p.state.book.nodes.Get(0),"Tokyo A\tManual\tPool");
+    Assert(p.state.groups.StartsWith("Pool\t\t"));
+}
+
+@Test
+fn PoolFlagsFollowCommittedGroupRows() {
+    const p = New();
+    p.state.text = "test";
+    p.state.names = "Custom";
+    p.state.groups = "Switch\t\tCustom";
+    p.Enter(World);
+    p.Choose(World,232,false);
+    Assert(p.rotating() && p.atlas.Count() == 0);
+    Assert(p.mapHint().Contains("暂无"));
+    p.state.groups = "Switch\tCustom\tCustom";
+    p.state.revision += 1;
+    Assert(p.Sync(World));
+    Assert(!p.rotating() && p.picked == "Custom");
+    p.Enter(Nodes);
+    AssertEq(p.Hit(Nodes,480,173),420);
+}
+
+@Test
+fn RailAndNodePagesHaveSeparateOffsets() {
+    const panel = New();
+    const groups: List<string> = List.New();
+    const names: List<string> = List.New();
+    for i in 0..13 {
+        names.Push(ToString(i));
+        groups.Push("组"+ToString(i)+"\t0\t0\t1");
+    }
+    panel.state.groups = groups.Join("\n");
+    panel.state.names = names.Join("\n");
+    panel.Enter(Nodes);
+    panel.Choose(Nodes,panel.Hit(Nodes,919,560),false);
+    AssertEq(panel.offset,12);
+    AssertEq(panel.Hit(Nodes,786,184),0);
+    panel.Choose(Nodes,panel.Hit(Nodes,354,556),false);
+    AssertEq(panel.offset,12);
+    panel.Choose(Nodes,panel.Hit(Nodes,290,155),false);
+    AssertEq(panel.offset,0);
+    AssertEq(panel.Hit(Nodes,786,184),421);
+    AssertEq(panel.Hit(Nodes,919,560),0);
+}
+
+@Test
+fn SortedRulesRetainOriginalIndicesAndDetails() {
+    const p = New();
+    const rows: List<string> = List.New();
+    for i in 0..13 { rows.Push("DOMAIN,host"+ToString(100-i)+".test,DIRECT"); }
+    rows.Push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+    const source = rows.Join("\n");
+    p.state.rules = source;
+    p.Enter(Rules);
+    AssertEq(p.index.Len(),14);
+    p.Key(Rules,34,false);
+    AssertEq(p.offset,12);
+    p.Choose(Rules,p.Hit(Rules,665,105),false);
+    AssertEq(p.offset,0);
+    AssertEq(p.table.mode,1);
+    AssertEq(p.Hit(Rules,340,139),0);
+    AssertEq(p.Hit(Rules,340,140),500);
+    p.Choose(Rules,p.Hit(Rules,340,156),false);
+    Assert(p.Modal());
+    AssertEq(p.table.detail,13);
+    AssertEq(p.Hit(Rules,618,105),0);
+    Assert(!p.Input(Rules,"test"));
+    p.Key(Rules,34,false);
+    AssertEq(p.offset,0);
+    p.Key(Rules,27,false);
+    Assert(!p.Modal());
+    p.Key(Rules,39,false);
+    AssertEq(p.table.mode,2);
+    AssertEq(p.index.Get(0),0);
+    p.Key(Rules,9,false);
+    Assert(p.Input(Rules,"443"));
+    AssertEq(p.index.Len(),1);
+    AssertEq(p.index.Get(0),13);
+    p.Key(Rules,13,false);
+    p.Choose(Rules,p.Hit(Rules,800,150),false);
+    AssertEq(p.table.detail,13);
+    p.Choose(Rules,p.Hit(Rules,917,165),false);
+    Assert(!p.Modal());
+    p.Choose(Rules,p.Hit(Rules,937,106),false);
+    AssertEq(p.index.Len(),14);
+    p.Key(Rules,37,false);
+    AssertEq(p.table.mode,1);
+    p.Choose(Rules,p.Hit(Rules,617,105),false);
+    for i in 0..rows.Len() { AssertEq(p.index.Get(i),i); }
+    AssertEq(p.state.rules,source);
+    Assert(!p.state.Busy());
+    p.Choose(Rules,p.Hit(Rules,340,150),false);
+    p.Enter(Nodes);
+    Assert(!p.Modal());
+    p.Enter(Rules);
+    p.Key(Rules,9,false);
+    Assert(p.Input(Rules,"none.invalid"));
+    AssertEq(p.index.Len(),0);
+    AssertEq(p.Hit(Rules,340,156),0);
+    AssertEq(p.Hit(Rules,610,387),231);
+    p.Key(Rules,27,false);
+    AssertEq(p.index.Len(),14);
+}

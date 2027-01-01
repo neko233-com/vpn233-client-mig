@@ -1,0 +1,180 @@
+// Test-only TLS endpoint for a disposable native loopback test.
+import OperatingSystem;
+// It cannot dial a destination. CONNECT goes to an in-process byte echo only.
+const WINDOW = 16384;
+
+class Peer {
+    fd: int64;
+    listen: string;
+    gateway: string;
+    session: int64;
+    incoming: bytes;
+    outgoing: bytes;
+    begin: int32;
+    end: int32;
+    deadline: int64;
+
+    fn flush() -> bool {
+        while ((Time.NowUs()/1000) < self.deadline) {
+            const n = Net.TlsDrain(self.session, self.outgoing, 0, WINDOW);
+            if (n == -1) { return true; }
+            if (n <= 0) { return false; }
+            var sent: int32 = 0;
+            while (sent < n) {
+                if ((Time.NowUs()/1000) >= self.deadline) { return false; }
+                const wrote = Net.TryTcpSendWindow(self.fd, self.outgoing, sent, n - sent);
+                if (wrote == -1) { Time.SleepMs(1); continue; }
+                if (wrote <= 0) { return false; }
+                sent += wrote;
+            }
+        }
+        return false;
+    }
+
+    fn feed() -> bool {
+        while ((Time.NowUs()/1000) < self.deadline) {
+            if (self.begin < self.end) {
+                const n = Net.TlsFeed(self.session, self.incoming, self.begin as int64, (self.end - self.begin) as int64);
+                if (n <= 0) { return false; }
+                self.begin += n;
+                return true;
+            }
+            const got = Net.TryTcpRecvInto(self.fd, self.incoming, 0, WINDOW);
+            if (got == -1) { Time.SleepMs(1); continue; }
+            if (got == 0) { Net.TlsTransportEof(self.session); }
+            if (got <= 0) { return false; }
+            self.begin = 0;
+            self.end = got;
+        }
+        return false;
+    }
+
+    fn handshake() -> bool {
+        while (self.flush()) {
+            const state = Net.TlsStatus(self.session);
+            if (state < 0 || state % 32 >= 16) { return false; }
+            if (state % 4 >= 2) { return true; }
+            if (!self.feed()) { break; }
+        }
+        return false;
+    }
+
+    fn write(data: bytes, length: int32) -> bool {
+        var pos: int32 = 0;
+        while (pos < length) {
+            if (!self.flush()) { return false; }
+            const n = Net.TlsWrite(self.session, data, pos as int64, (length-pos) as int64);
+            if (n <= 0) { return false; }
+            pos += n;
+        }
+        return self.flush();
+    }
+
+    fn send(text: string) -> bool {
+        const data = Bytes.FromString(text);
+        return self.write(data, data.Len());
+    }
+
+    // Read exactly through the header; leave any pipelined payload inside TLS.
+    fn header() -> string {
+        const data = Bytes.New(WINDOW);
+        var pos: int32 = 0;
+        while (pos < WINDOW && (Time.NowUs()/1000) < self.deadline) {
+            const n = Net.TlsRead(self.session, data, pos as int64, 1);
+            if (n == -1) {
+                if (!self.flush() || !self.feed()) { return ""; }
+                continue;
+            }
+            if (n != 1 || data[pos] > 127) { return ""; }
+            pos += 1;
+            if (pos >= 4 && data[pos-4] == 13 && data[pos-3] == 10 && data[pos-2] == 13 && data[pos-1] == 10) {
+                return data.Slice(0, pos).AsString();
+            }
+        }
+        return "";
+    }
+
+    fn echo() -> bool {
+        if (!self.send("HTTP/1.1 200 Connection Established\r\n\r\n")) { return false; }
+        const data = Bytes.New(WINDOW);
+        while ((Time.NowUs()/1000) < self.deadline) {
+            const n = Net.TlsRead(self.session, data, 0, WINDOW);
+            if (n == 0) { return true; }
+            if (n == -1) {
+                if (!self.flush() || !self.feed()) { return false; }
+                continue;
+            }
+            if (n < 0 || !self.write(data, n)) { return false; }
+        }
+        return false;
+    }
+
+    fn respond() -> bool {
+        const request = self.header();
+        if (request == "") { return false; }
+        const line = request.Split("\r\n")[0];
+        if (line == "CONNECT echo.test:443 HTTP/1.1") { return self.echo(); }
+        if (line == "CONNECT early.test:443 HTTP/1.1") {
+            var padding = "";
+            for i in 0..24 { padding += "0123456789abcdef"; }
+            // A multi-turn header and the first byte in one TLS write.
+            return self.send("HTTP/1.1 200 OK\r\nX-Padding: {padding}\r\n\r\n!");
+        }
+        if (line == "CONNECT reject.test:443 HTTP/1.1") {
+            return self.send("HTTP/1.1 403 Forbidden\r\n\r\n");
+        }
+        if (line == "CONNECT short.test:443 HTTP/1.1") {
+            return self.send("HTTP/1.1 200 OK\r\n");
+        }
+        if (line == "GET /config HTTP/1.1") {
+            // Fragment a chunk boundary across separate application writes.
+            const prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" +
+            "Subscription-Userinfo: upload=123; download=456; total=9999; expire=2000000000\r\n" +
+            "Connection: close\r\n\r\n1b\r\nmixed-port: {self.gateway}\nproxies:\n\r\n5";
+            const rest = "e\r\n  - name: secure\n    type: https\n    server: localhost\n    port: {self.listen}\nrules:\n  - MATCH,PROXY\n\r\n0\r\n\r\n";
+            return self.send(prefix) && self.send(rest);
+        }
+        if (line == "GET /invalid HTTP/1.1") {
+            return self.send("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrules: [\n");
+        }
+        if (line == "GET /redirect HTTP/1.1") {
+            return self.send("HTTP/1.1 302 Found\r\nLocation: https://localhost:{self.listen}/config\r\nContent-Length: 0\r\n\r\n");
+        }
+        if (line == "GET /truncated HTTP/1.1") {
+            return self.send("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nrules:\n  - MATCH,DIRECT\n");
+        }
+        return self.send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    }
+}
+
+fn serve(config: int64, fd: int64, listen:string, gateway:string) {
+    const session = Net.TlsOpenServer(config);
+    if (session <= 0) { return; }
+    Net.TcpSetNonblocking(fd, true);
+    const peer = new Peer {
+        fd:fd, listen:listen, gateway:gateway, session:session, incoming:Bytes.New(WINDOW), outgoing:Bytes.New(WINDOW),
+        begin:0, end:0, deadline:(Time.NowUs()/1000)+10000
+    };
+    // Authentication failures from the negative test cases are expected.
+    if (peer.handshake() && peer.respond() && Net.TlsCloseNotify(session) == 1) {
+        peer.flush();
+    }
+    Net.TlsCloseSession(session);
+}
+
+fn main() {
+    const config = Net.TlsServerConfig(Sys.FsReadByteBuf("cert/server.der"), Sys.FsReadByteBuf("cert/server.key"));
+    Assert(config > 0);
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 2 && args.Get(0).Len() == 5 && args.Get(1).Len() == 5);
+    const listener = Net.TcpListen("127.0.0.1:" + args.Get(0));
+    Io.Println("TLS test peer ready");
+    while (true) {
+        const client = Net.TcpAccept(listener);
+        if (client <= 0) { break; }
+        serve(config, client, args.Get(0), args.Get(1));
+        Net.Close(client);
+    }
+    Net.Close(listener);
+    Net.TlsCloseConfig(config);
+}

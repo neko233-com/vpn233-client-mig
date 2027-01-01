@@ -1,0 +1,30 @@
+import "Gallery.wang" as Gallery;
+import NativeWindow as Window;
+
+fn main() {
+    const app = Gallery.New();
+    const handle = Window.Open(Gallery.Width, Gallery.Height, "WangGUI / Counter", true);
+    Assert(handle > 0);
+    var cursor: int64 = 0;
+    var dirty = true;
+    var closing = false;
+    while (!closing) {
+        const frame = Window.Poll(handle, cursor);
+        if (!frame.ok) { break; }
+        cursor = frame.cursor;
+        if (frame.reset) { app.pointer.Cancel(); dirty = true; }
+        for i in 0..frame.Count() {
+            const e = frame.EventAt(i, Gallery.Width, Gallery.Height);
+            if (e.kind == Window.CloseRequest) { closing = true; break; }
+            if (e.kind >= 10) { app.pointer.Cancel(); dirty = true; }
+            if (e.kind == Window.Down && e.primary) { app.Press(e.x, e.y); }
+            if (e.kind == Window.Up && e.primary && app.Release(e.x, e.y)) { dirty = true; }
+        }
+        if (frame.visible && dirty && !closing) {
+            if (!frame.Present(app.Draw())) { break; }
+            dirty = false;
+        }
+        Time.SleepMs(16);
+    }
+    Window.Close(handle);
+}

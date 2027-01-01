@@ -1,0 +1,243 @@
+import Uri;
+
+// The request target is private: query parameters and paths may be credentials.
+// Only call Request() after authenticating the peer against this source's host.
+pub class Source {
+    readonly error: string;
+    readonly host: string;
+    readonly port: int64;
+    readonly intervalMs: int64;
+    private readonly target: string;
+
+    pub fn Request() -> bytes {
+        if (self.error != "") { return Bytes.New(0); }
+        var authority = self.host;
+        if (self.port != 443) { authority += ":" + ToString(self.port); }
+        // Keep the previous subscription format selector, not a browser UA.
+        return Bytes.FromString("GET " + self.target + " HTTP/1.1\r\nHost: " + authority +
+        "\r\nUser-Agent: mihomo/v1.19.34\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    }
+}
+
+fn refused(reason: string) -> Source {
+    return new Source {error: reason, host: "", port: 0, intervalMs: 0, target: ""};
+}
+
+const HOUR: int64 = 3600000;
+
+pub fn IntervalLabel(ms: int64) -> string {
+    if (ms == 6 * HOUR) { return "6h"; }
+    if (ms == 12 * HOUR) { return "12h"; }
+    if (ms == 24 * HOUR) { return "24h"; }
+    if (ms == 72 * HOUR) { return "3d"; }
+    if (ms == 168 * HOUR) { return "7d"; }
+    return "off";
+}
+
+fn interval(setting: string) -> int64 {
+    if (setting == "refresh=6h") { return 6 * HOUR; }
+    if (setting == "refresh=12h") { return 12 * HOUR; }
+    if (setting == "refresh=24h") { return 24 * HOUR; }
+    if (setting == "refresh=3d") { return 72 * HOUR; }
+    if (setting == "refresh=7d") { return 168 * HOUR; }
+    return -1;
+}
+
+// Do not decode/re-encode signed query parameters. Uri validates the percent
+// escapes themselves; additionally prohibit escaped controls and DEL.
+fn safeAscii(url: string) -> bool {
+    const raw = Bytes.FromString(url);
+    for i in 0..raw.Len() {
+        if (raw[i] < 33 || raw[i] > 126) { return false; }
+        if (raw[i] == 37) {
+            if (i + 2 >= raw.Len()) { return false; }
+            const high = raw[i + 1];
+            const low = raw[i + 2];
+            if (high == 48 || high == 49 || (high == 55 && (low == 70 || low == 102))) { return false; }
+        }
+    }
+    return true;
+}
+
+pub fn Parse(descriptor: string) -> Source {
+    // Limit splitting and accept a single optional final LF or CRLF. No
+    // trimming of request data or arbitrary extra lines.
+    if (descriptor.Len() > 8210) { return refused("subscription descriptor too large"); }
+    const parts = descriptor.Split("\n");
+    const lines: List<string> = List.New();
+    if (parts.Len() > 3) { return refused("invalid subscription descriptor"); }
+    for i in 0..parts.Len() {
+        const line = parts[i];
+        if (i+1 < parts.Len() && line.EndsWith("\r")) { lines.Push(line.Substr(0, line.Len()-1)); }
+        else { lines.Push(line); }
+    }
+    var count = lines.Len();
+    if (count > 0 && lines[count - 1] == "") { count -= 1; }
+    if (count < 1 || count > 2) { return refused("invalid subscription descriptor"); }
+    var refresh: int64 = 0;
+    if (count == 2) {
+        refresh = interval(lines[1]);
+        if (refresh < 0) { return refused("invalid subscription refresh interval"); }
+    }
+    const raw = lines[0];
+    const reason = "invalid HTTPS subscription address";
+    if (raw.Len() > 8192 || !safeAscii(raw)) { return refused(reason); }
+    const address = Uri.parse(raw);
+    const host = address.host.ToLower();
+    if (!address.ok || address.scheme.ToLower() != "https" || host == "" ||
+    host.StartsWith("[") || host.EndsWith(".") || address.has_fragment ||
+    address.port.StartsWith("0") || address.path.StartsWith("//")) { return refused(reason); }
+    // Uri.parse validates dotted IPv4. Disallow numeric DNS suffixes and
+    // hexadecimal address spellings without importing IPv6 normalization.
+    const labels = host.Split(".");
+    const suffix = labels[labels.Len()-1];
+    if (suffix.StartsWith("0x")) { return refused(reason); }
+    const bytes = Bytes.FromString(suffix);
+    var numeric = true;
+    for i in 0..bytes.Len() {
+        if (bytes[i] < 48 || bytes[i] > 57) { numeric = false; }
+    }
+    if (numeric) {
+        if (labels.Len() != 4) { return refused(reason); }
+        for i in 0..4 {
+            const n = decimal(labels[i]);
+            if (n < 0 || n > 255 || ToString(n) != labels[i]) { return refused(reason); }
+        }
+    }
+    var port: int64 = 443;
+    if (address.port != "") { port = decimal(address.port); }
+    if (port < 1 || port > 65535) { return refused(reason); }
+    var target = address.path;
+    if (target == "") { target = "/"; }
+    if (address.has_query) { target += "?" + address.query; }
+    return new Source {
+        error: "", host: host, port: port, intervalMs: refresh, target: target
+    };
+}
+
+pub class Quota {
+    valid: bool;
+    upload: int64;
+    download: int64;
+    total: int64;
+    expire: int64;
+}
+
+fn unavailable() -> Quota {
+    return new Quota {valid: false, upload: 0, download: 0, total: 0, expire: 0};
+}
+
+fn decimal(text: string) -> int64 {
+    const data = Bytes.FromString(text);
+    if (data.Len() == 0 || data.Len() > 19) { return -1; }
+    var value: int64 = 0;
+    for i in 0..data.Len() {
+        const digit = data[i] as int64 - 48;
+        if (digit < 0 || digit > 9 || value > (9223372036854775807 - digit) / 10) { return -1; }
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+// Parse metadata independently from the profile: absence or ambiguity of
+// a field never invalidates an otherwise usable download. No partial results.
+pub fn Usage(value: string) -> Quota {
+    if (value == "" || value.Len() > 2048) { return unavailable(); }
+    const raw = Bytes.FromString(value);
+    for i in 0..raw.Len() {
+        if ((raw[i] < 32 && raw[i] != 9) || raw[i] > 126) { return unavailable(); }
+    }
+    const fields = value.Split(";");
+    const seen: Set<string> = Set.New();
+    const quota = unavailable();
+    for i in 0..fields.Len() {
+        const part = fields[i].Trim();
+        if (part == "" && i == fields.Len() - 1) { break; }
+        const pair = part.Split("=");
+        if (pair.Len() != 2) { return unavailable(); }
+        const key = pair[0].Trim().ToLower();
+        if (key == "" || !seen.Add(key)) { return unavailable(); }
+        if (key != "upload" && key != "download" && key != "total" && key != "expire") {
+            continue;
+        }
+        const amount = decimal(pair[1].Trim());
+        if (amount < 0) { return unavailable(); }
+        if (key == "upload") { quota.upload = amount; }
+        if (key == "download") { quota.download = amount; }
+        if (key == "total") { quota.total = amount; }
+        if (key == "expire") { quota.expire = amount; }
+        quota.valid = true;
+    }
+    if (quota.upload > 9223372036854775807 - quota.download) { return unavailable(); }
+    return quota;
+}
+
+@Test
+fn SourceRequestSpelling() {
+    const source = Parse("HTTPS://ExAmple.test:8443/profiles/home?tag=foo%2Bbar&tag=abc+def&flag=\r\nrefresh=3d\r\n");
+    AssertEq(source.error, "");
+    AssertEq(source.host, "example.test");
+    AssertEq(source.port, 8443);
+    AssertEq(source.intervalMs, 259200000);
+    AssertEq(source.Request().AsString(),
+    "GET /profiles/home?tag=foo%2Bbar&tag=abc+def&flag= HTTP/1.1\r\nHost: example.test:8443\r\nUser-Agent: mihomo/v1.19.34\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    const source2 = Parse("https://127.0.0.1:443?one\n");
+    AssertEq(source2.port, 443);
+    AssertEq(source2.intervalMs, 0);
+    Assert(source2.Request().AsString().StartsWith("GET /?one HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+    Assert(Parse("https://localhost").Request().AsString().StartsWith("GET / HTTP/1.1\r\n"));
+}
+
+@Test
+fn SourceIntervals() {
+    AssertEq(IntervalLabel(0), "off");
+    const labels = ["6h", "12h", "24h", "3d", "7d"];
+    const hours = [6, 12, 24, 72, 168];
+    for i in 0..labels.Len() {
+        const source = Parse("https://example.test/config\nrefresh=" + labels[i]);
+        AssertEq(source.error, "");
+        AssertEq(source.intervalMs, hours[i] * HOUR);
+        AssertEq(IntervalLabel(source.intervalMs), labels[i]);
+    }
+}
+
+@Test
+fn SourceRejectsAmbiguityAndInjection() {
+    const invalid = [
+    "", "\n", "http://example.test/", "https:/example.test/", "//example.test",
+    " https://example.test", "https://u:p@example.test/", "https://a.test/#", "https://a.test:0",
+    "https://a.test:00443", "https://a.test:65536", "https://[::1]", "https://127.1/",
+    "https://127.01.0.1/", "https://0x7f000001/", "https://name.9999999999999999999999/", "https://bad..test/", "https://bad.test./",
+    "https://a.test//evil", "https://a.test/%zz", "https://a.test/%00", "https://a.test/a%0d%0AX:x",
+    "https://a.test/a\tb", "https://a.test/a\rX:x", "https://a.test/#x", "https://a.test/猫",
+    "https://a.test/\nX: ignored", "https://a.test/\nrefresh=1h", "https://a.test/\nrefresh=6h\nrefresh=6h",
+    "https://a.test/\n\n", "https://a.test/\nhttps://b.test/", "https://a.test:4321/ \r\n"
+    ];
+    for i in 0..invalid.Len() {
+        const source = Parse(invalid[i]);
+        Assert(source.error != "");
+        AssertEq(source.host, "");
+        AssertEq(source.Request().Len(), 0);
+        Assert(!source.error.Contains("a.test"));
+    }
+}
+
+@Test
+fn SubscriptionUsage() {
+    const quota = Usage("UPLOAD = 123; download=456; total=9999; expire=2000000000; ext=bytes;");
+    Assert(quota.valid);
+    AssertEq(quota.upload, 123);
+    AssertEq(quota.download, 456);
+    AssertEq(quota.total, 9999);
+    AssertEq(quota.expire, 2000000000);
+    Assert(Usage("upload=0; total=9223372036854775807").valid);
+    Assert(Usage("expire=0").valid);
+    const invalid = ["", "upload=3; Upload=3", "upload=-1", "upload=", "download=+1", "total=5.4",
+    "upload=9223372036854775807; download=1", "total=9223372036854775808", "expire=2\r\n",
+    "upload=2; total=bad", "upload=3; broken", "x=1"];
+    for i in 0..invalid.Len() {
+        const rejected = Usage(invalid[i]);
+        Assert(!rejected.valid);
+        AssertEq(rejected.upload, 0);
+    }
+}

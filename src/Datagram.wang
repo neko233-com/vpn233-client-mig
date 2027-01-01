@@ -1,0 +1,161 @@
+// SOCKS5 UDP framing, RFC 1928 section 7. No fragmentation or payload
+// decoding. An empty datagram payload is distinct from a malformed header.
+import Binary;
+import Uri;
+import "Dns.wang" as Dns;
+import "Protocol.wang" as Protocol;
+
+pub class Frame {
+    host: string;
+    port: int64;
+    offset: int32;
+}
+
+fn invalid() -> Frame {
+    return new Frame { host:"", port:0, offset:0 };
+}
+
+fn domain(data: bytes, end: int32) -> string {
+    // Reject delimiters and arbitrary binary before treating ATYP 3 as text.
+    for i in 5..end {
+        const c = data[i] as int32;
+        if (c == 45 || c == 46 || (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { continue; }
+        return "";
+    }
+    const parsed = Uri.origin("http://" + data.Slice(5,end).AsString(),261);
+    if (!parsed.ok) { return ""; }
+    const host = parsed.host;
+    if (host.EndsWith(".")) { return host.Substr(0,host.Len()-1); }
+    return host;
+}
+
+// Only n bytes belong to this packet; the caller may reuse a larger buffer.
+pub fn Parse(packet: bytes, n: int64) -> Frame {
+    if (n < 8 || n > packet.Len() || n > 65507) { return invalid(); }
+    if (packet[0] != 0 || packet[1] != 0 || packet[2] != 0) { return invalid(); }
+    const kind = packet[3];
+    var end: int32 = 0;
+    if (kind == 1) { end = 8; }
+    else if (kind == 4) { end = 20; }
+    else if (kind == 3 && packet[4] > 0) { end = 5 + (packet[4] as int32); }
+    else { return invalid(); }
+    if (end+2 > n) { return invalid(); }
+    const port = (packet[end] as int64)*256 + (packet[end+1] as int64);
+    if (port == 0) { return invalid(); }
+    var host = "";
+    if (kind == 1) {
+        host = Protocol.ipv4(packet.Slice(4,8));
+    } else if (kind == 4) {
+        host = Protocol.ipv6(packet.Slice(4,20));
+    } else {
+        host = domain(packet,end);
+        if (host == "") { return invalid(); }
+    }
+    return new Frame { host:host, port:port, offset:end+2 };
+}
+
+// Wang UDP peers use four IPv4 octets, two network-order port bytes and
+// two reserved zeros. Never accept an implicit DNS name or a port suffix.
+pub fn Peer(ip: string, port: int64) -> bytes {
+    if (port < 1 || port > 65535 || ip.Contains(":") || !Dns.ValidServer(ip)) { return b""; }
+    const peer = Bytes.New(8);
+    const octets = ip.Split(".");
+    for i in 0..4 { peer[i] = octets[i].ToInt(); }
+    peer[4] = (port / 256) as int32;
+    peer[5] = (port % 256) as int32;
+    return peer;
+}
+
+fn valid(peer: bytes) -> bool {
+    return peer.Len() == 8 && peer[6] == 0 && peer[7] == 0 && (peer[4] != 0 || peer[5] != 0);
+}
+
+pub fn Same(a: bytes, b: bytes) -> bool {
+    if (!valid(a) || !valid(b)) { return false; }
+    for i in 0..6 {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+// Receive direct replies starting at byte 10, then prepend the source.
+pub fn Header(packet: bytes, peer: bytes) -> bool {
+    if (packet.Len() < 10 || !valid(peer)) { return false; }
+    Binary.write_be(packet,0,4,1);
+    return Binary.copy(packet,4,peer,0,6);
+}
+
+@Test
+fn DatagramAddresses() {
+    const packet = Crypto.HexDecodeBytes("ffffffffffffffffffff00ff80");
+    const local = Peer("127.0.0.1", 32769);
+    AssertEq(Crypto.HexEncode(local),"7f00000180010000");
+    Assert(Header(packet,local));
+    AssertEq(Crypto.HexEncode(packet),"000000017f000001800100ff80");
+    const v4 = Parse(packet,13);
+    AssertEq(v4.offset,10);
+    AssertEq(v4.host,"127.0.0.1");
+    AssertEq(v4.port,32769);
+    AssertEq(Parse(packet,10).offset,10);
+    const name = Crypto.HexDecodeBytes("000000030c4578616d706c652e4f52472e01bb00ff");
+    const named = Parse(name,21);
+    AssertEq(named.offset,19);
+    AssertEq(named.host,"example.org");
+    AssertEq(named.port,443);
+    const ip6 = Crypto.HexDecodeBytes("0000000420010db8000000000000000000000001ffff");
+    const v6 = Parse(ip6,22);
+    AssertEq(v6.offset,22);
+    AssertEq(v6.host,"2001:0db8:0000:0000:0000:0000:0000:0001");
+    AssertEq(v6.port,65535);
+    for i in 0..10 { AssertEq(Parse(packet,i).offset,0); }
+    for i in 0..19 { AssertEq(Parse(name,i).offset,0); }
+    for i in 0..22 { AssertEq(Parse(ip6,i).offset,0); }
+}
+
+@Test
+fn DatagramPeers() {
+    const peer = Peer("192.0.2.1",53);
+    Assert(Same(peer,Crypto.HexDecodeBytes("c000020100350000")));
+    Assert(!Same(peer,Peer("192.0.2.2",53)));
+    Assert(!Same(peer,Peer("192.0.2.1",54)));
+    Assert(!Same(b"",b""));
+    const ips = ["", "localhost", "127.0.0.1:53", "127.0.0.01", "127.1", "256.0.0.1", "1.2..3.4", "::1"];
+    for i in 0..ips.Len() { AssertEq(Peer(ips[i],53).Len(),0); }
+    AssertEq(Peer("127.0.0.1",0).Len(),0);
+    AssertEq(Peer("127.0.0.1",65536).Len(),0);
+    AssertEq(Crypto.HexEncode(Peer("192.0.2.1",65535)),"c0000201ffff0000");
+    const packet = Bytes.New(10);
+    Assert(!Header(Bytes.New(9),peer));
+    Assert(!Header(packet,b""));
+    const invalid = Crypto.HexDecodeBytes("c000020100350001");
+    Assert(!Same(invalid,invalid));
+    Assert(!Header(packet,invalid));
+    Assert(!Header(packet,Bytes.New(8)));
+    AssertEq(Crypto.HexEncode(packet),"00000000000000000000");
+}
+
+@Test
+fn DatagramRejections() {
+    const malformed = [
+    "010000017f0000010035", "000100017f0000010035", "000001017f0000010035",
+    "000080017f0000010035", "000000027f0000010035", "000000017f0000010000",
+    "0000000300003500", "00000003ff610035", "0000000301ff0035",
+    "00000003036100620035", "00000003036140620035", "0000000303612f620035",
+    "0000000303613a310035", "00000003053132372e310035", "0000000304612e2e620035"
+    ];
+    for i in 0..malformed.Len() {
+        const packet = Crypto.HexDecodeBytes(malformed[i]);
+        const frame = Parse(packet,packet.Len());
+        AssertEq(frame.offset,0);
+        AssertEq(frame.host,"");
+        AssertEq(frame.port,0);
+    }
+    const valid = Crypto.HexDecodeBytes("000000017f0000010035");
+    AssertEq(Parse(valid,-1).offset,0);
+    AssertEq(Parse(valid,11).offset,0);
+    const max = Bytes.New(65508);
+    Assert(Header(max, Peer("192.0.2.1", 123)));
+    AssertEq(Parse(max,65507).offset,10);
+    AssertEq(Parse(max,65508).offset,0);
+}

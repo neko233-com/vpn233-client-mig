@@ -1,0 +1,82 @@
+// The network owner is the only writer of these cursors. Logical group
+// identity, not rule number, determines which requests share a rotation.
+import "Profile.wang" as Profile;
+import "Policy.wang" as Policy;
+
+pub class Pool {
+    tcp: List<int32>;
+    udp: List<int32>;
+    private nextTcp: int32;
+    private nextUdp: int32;
+
+    // Advance when an attempt is allocated, not after a successful dial.
+    // A failed request is never silently retried on a different route.
+    pub fn TakeTcp() -> int32 {
+        if (self.tcp.Len() == 0) { return Policy.Missing; }
+        const node = self.tcp.Get(self.nextTcp);
+        self.nextTcp = (self.nextTcp+1)%(self.tcp.Len() as int32);
+        return node;
+    }
+
+    pub fn TakeUdp() -> int32 {
+        if (self.udp.Len() == 0) { return Policy.Missing; }
+        const node = self.udp.Get(self.nextUdp);
+        self.nextUdp = (self.nextUdp+1)%(self.udp.Len() as int32);
+        return node;
+    }
+}
+
+pub fn Build(config: Profile.Config) -> List<Pool> {
+    const pools: List<Pool> = List.New();
+    for i in 0..config.graph.groups.Len() {
+        const group = config.graph.groups.Get(i);
+        // Index exactly like Graph.groups, including the manual groups.
+        const pool = new Pool {tcp:List.New(),udp:List.New(),nextTcp:0,nextUdp:0};
+        if (group.rotating) {
+            for j in 0..group.exits.Len() {
+                const id = group.exits.Get(j);
+                const node = config.nodes.Get(id);
+                pool.tcp.Push(id);
+                if (node.kind == "socks5" && node.udp) { pool.udp.Push(id); }
+            }
+        }
+        pools.Push(pool);
+    }
+    return pools;
+}
+
+@Test
+fn IndependentProtocolCursors() {
+    const text = r#"proxies:
+  - {name: a, type: http, server: localhost, port: 8001}
+  - {name: b, type: socks5, server: localhost, port: 8002, udp: true}
+  - {name: c, type: socks5, server: localhost, port: 8003}
+  - {name: d, type: socks5, server: localhost, port: 8004, udp: true}
+proxy-groups:
+  - {name: Default, type: select, proxies: [Pool, a]}
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [a, b, c, d]}
+  - {name: Other, type: load-balance, strategy: round-robin, proxies: [c, a]}
+rules:
+  - DOMAIN,first.test,Default
+  - MATCH,Pool
+"#;
+    const config = Profile.Parse(text,"");
+    AssertEq(config.error,"");
+    const pools = Build(config);
+    const id = Policy.PoolIndex(config.targets.Get(0));
+    AssertEq(id,1);
+    AssertEq(config.targets.Get(0),config.targets.Get(1));
+    AssertEq(pools.Get(0).TakeTcp(),Policy.Missing);
+    const pool = pools.Get(id);
+    AssertEq(pool.TakeTcp(),0);
+    AssertEq(pool.TakeUdp(),1);
+    AssertEq(pool.TakeTcp(),1);
+    AssertEq(pools.Get(2).TakeTcp(),2);
+    AssertEq(pool.TakeUdp(),3);
+    AssertEq(pools.Get(2).TakeUdp(),Policy.Missing);
+    AssertEq(pool.TakeUdp(),1);
+    AssertEq(pool.TakeTcp(),2);
+    AssertEq(pool.TakeTcp(),3);
+    AssertEq(pool.TakeTcp(),0);
+    AssertEq(Build(config).Get(id).TakeTcp(),0);
+}

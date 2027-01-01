@@ -1,0 +1,167 @@
+// Three already-running test listeners: direct, SOCKS5 chain and CONNECT chain.
+// The only origin is this process on an OS-assigned loopback port.
+import OperatingSystem;
+
+fn open(proxy: string) -> int64 {
+    const client = Net.TryTcpOpen(proxy, 1000);
+    Assert(client > 0);
+    Net.SetTimeout(client, 3000);
+    return client;
+}
+
+fn accept(listener: int64) -> int64 {
+    const deadline = Time.NowMs() + 3000;
+    var peer = Net.TcpAccept(listener);
+    while (peer == -1 && Time.NowMs() < deadline) {
+        Time.SleepMs(2);
+        peer = Net.TcpAccept(listener);
+    }
+    Assert(peer > 0);
+    Net.TcpSetNonblocking(peer, false);
+    Net.SetTimeout(peer, 3000);
+    return peer;
+}
+
+fn send(fd: int64, data: bytes) {
+    var at: int32 = 0;
+    while (at < data.Len()) {
+        const n = Net.TryTcpSendWindow(fd, data, at, data.Len() - at);
+        Assert(n > 0);
+        at += n;
+    }
+}
+
+fn checkBytes(fd: int64, data: bytes) {
+    const received = Bytes.New(data.Len());
+    var at: int32 = 0;
+    while (at < data.Len()) {
+        const n = Net.TryTcpRecvInto(fd, received, at, data.Len() - at);
+        Assert(n > 0);
+        at += n;
+    }
+    for i in 0..data.Len() { AssertEq(received[i], data[i]); }
+}
+
+fn headers(fd: int64) -> string {
+    var text = "";
+    while (!text.EndsWith("\r\n\r\n")) {
+        const ch = Net.TcpRecv(fd, 1);
+        Assert(ch.Len() == 1 && text.Len() < 8192);
+        text += ch;
+    }
+    return text;
+}
+
+fn verifyHead(peer: int64, line: string, authority: string) -> string {
+    const head = headers(peer);
+    AssertEq(head.Split("\r\n")[0], line);
+    const fields = head.ToLower();
+    AssertEq(fields.Split("\r\nhost:").Len(), 2);
+    Assert(fields.Contains("\r\nhost: " + authority + "\r\n"));
+    AssertEq(fields.Split("\r\nconnection:").Len(), 2);
+    Assert(fields.Contains("\r\nconnection: close\r\n"));
+    Assert(!fields.Contains("\r\nproxy-authorization:"));
+    Assert(!fields.Contains("\r\nproxy-connection:"));
+    Assert(!fields.Contains("\r\nkeep-alive:"));
+    Assert(!fields.Contains("\r\nx-hop:"));
+    Assert(!fields.Contains("hop-marker"));
+    return fields;
+}
+
+fn finish(client: int64, peer: int64) {
+    // A transaction receives the actual response, not the proxy's tunnel OK.
+    const payload = Crypto.HexDecodeBytes("00ff8041");
+    send(peer, b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+    send(peer, payload);
+    Net.Close(peer);
+    Assert(headers(client).StartsWith("HTTP/1.1 201 Created\r\n"));
+    checkBytes(client, payload);
+    AssertEq(Net.TryTcpRecvInto(client, Bytes.New(1), 0, 1), 0);
+    Net.Close(client);
+}
+
+fn get(proxy: string, listener: int64, target: string) {
+    const client = open(proxy);
+    send(client, b"GE");
+    send(client, Bytes.FromString("T http://" + target + "/demo%20path?one=a%26b&one=2 HTTP/1.1\r\n" +
+    "hOsT: " + target + "\r\nX-Hop: hop-marker\r\nConnection: X-Hop, keep-alive\r\n" +
+    "Keep-Alive: timeout=5\r\nProxy-Authorization: Test hop-marker\r\n" +
+    "Proxy-Connection: keep-alive\r\nX-Forward-Test: retained\r\n\r\n" +
+    "GET /second HTTP/1.1\r\nHost: " + target + "\r\n\r\n"));
+    AssertEq(Net.TryTcpShutdownWrite(client), 1);
+    const peer = accept(listener);
+    const fields = verifyHead(peer, "GET /demo%20path?one=a%26b&one=2 HTTP/1.1", target);
+    Assert(fields.Contains("\r\nx-forward-test: retained\r\n"));
+    // The pipelined request cannot ride on the first routing decision.
+    AssertEq(Net.TryTcpRecvInto(peer, Bytes.New(1), 0, 1), 0);
+    finish(client, peer);
+}
+
+fn post(proxy: string, listener: int64, target: string) {
+    const client = open(proxy);
+    const data = Bytes.New(49157);
+    for i in 0..data.Len() { data[i] = (i * 23 + 71) % 256; }
+    send(client, Bytes.FromString("POST http://" + target + "/upload HTTP/1.1\r\nHost: " + target +
+    "\r\nContent-Length: 49157\r\n\r"));
+    send(client, b"\n");
+    const peer = accept(listener);
+    const fields = verifyHead(peer, "POST /upload HTTP/1.1", target);
+    Assert(fields.Contains("\r\ncontent-length: 49157\r\n"));
+    // Exercise streaming in both directions while the client write side is open.
+    for i in 0..4 {
+        const part = data.Slice(i * 12000, (i + 1) * 12000);
+        send(client, part);
+        checkBytes(peer, part);
+    }
+    const tail = data.Slice(48000, data.Len());
+    send(client, tail);
+    checkBytes(peer, tail);
+    finish(client, peer);
+}
+
+fn chunked(proxy: string, listener: int64, target: string) {
+    const client = open(proxy);
+    send(client, Bytes.FromString("POST http://" + target + "/chunks HTTP/1.1\r\nHost: " +
+    target + "\r\nTransfer-Encoding: chunked\r\n\r\n3\r"));
+    const peer = accept(listener);
+    const fields = verifyHead(peer, "POST /chunks HTTP/1.1", target);
+    Assert(fields.Contains("\r\ntransfer-encoding: chunked\r\n"));
+    send(client, b"\nabc\r\n2\r\n");
+    send(client, Crypto.HexDecodeBytes("ff00"));
+    send(client, b"\r\n0\r\n\r\n");
+    checkBytes(peer, b"3\r\nabc\r\n2\r\n");
+    checkBytes(peer, Crypto.HexDecodeBytes("ff00"));
+    checkBytes(peer, b"\r\n0\r\n\r\n");
+    finish(client, peer);
+}
+
+fn refused(proxy: string, host: string, extra: string, expected: string) {
+    const client = open(proxy);
+    send(client, Bytes.FromString("GET http://" + host + "/ HTTP/1.1\r\nHost: " + host + "\r\n" + extra + "\r\n"));
+    Assert(headers(client).StartsWith("HTTP/1.1 " + expected + " "));
+    Net.Close(client);
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    AssertEq(args.Len(), 3);
+    const listener = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(listener, true);
+    const target = Net.LocalAddr(listener);
+    for i in 0..3 {
+        const port = args.Get(i).ToInt();
+        Assert(port > 0 && port <= 65535 && ToString(port) == args.Get(i));
+        const proxy = "127.0.0.1:" + ToString(port);
+        Io.Println("Checking HTTP forwarding on " + proxy);
+        get(proxy, listener, target);
+        post(proxy, listener, target);
+        chunked(proxy, listener, target);
+        var denied = "502";
+        if (i == 0) { denied = "403"; }
+        refused(proxy, "blocked.test:" + target.Split(":")[1], "", denied);
+        refused(proxy, target, "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n", "400");
+        AssertEq(Net.TcpAccept(listener), -1);
+    }
+    Net.Close(listener);
+    Io.Println("HTTP forwarding: origin form, hop headers, binary POST, chunks and refusals passed");
+}

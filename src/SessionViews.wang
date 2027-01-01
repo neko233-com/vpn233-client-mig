@@ -1,0 +1,664 @@
+import Canvas;
+import Charts;
+import Controls;
+import "Appearance.wang" as UI;
+import "Monitor.wang" as Monitor;
+
+const ACTIVE = 0;
+const HISTORY = 1;
+const LOGS = 2;
+const FIRST = 110;
+const END_ROW = 130;
+const RESET = 150;
+const CATEGORY = 151;
+pub const FirstLevel = 160;
+
+fn levelButton(i: int32) -> UI.Box { return UI.Bounds(296+i*48,612,48,26); }
+
+fn tab(index: int32) -> UI.Box { return UI.Bounds(226 + index*106, 90, 106, 28); }
+fn query(logs: bool) -> UI.Box {
+    if (logs) { return UI.Bounds(366, 88, 406, 32); }
+    return UI.Bounds(644, 88, 232, 32);
+}
+fn category() -> UI.Box { return UI.Bounds(224, 88, 132, 32); }
+fn bulk() -> UI.Box { return UI.Bounds(886, 88, 92, 32); }
+fn previous() -> UI.Box { return UI.Bounds(814, 610, 78, 30); }
+fn next() -> UI.Box { return UI.Bounds(900, 610, 78, 30); }
+fn confirm() -> UI.Dialog { return UI.Confirmation(UI.Bounds(365, 236, 472, 174)); }
+fn dismiss() -> UI.Box { return UI.Bounds(246, 578, 82, 32); }
+fn disconnect() -> UI.Box { return UI.Bounds(788, 578, 168, 32); }
+fn clearFilter() -> UI.Box { return UI.Bounds(551, 392, 100, 32); }
+fn endRow(y: int32) -> UI.Box { return UI.Bounds(906, y + 4, 58, 28); }
+
+fn centered(c: Canvas.Canvas, b: UI.Box, text: string, ink: int32, px: int32, bold: bool) {
+    UI.Text(c, b.x + (b.w - UI.Width(text,px,bold))/2, b.y + (b.h-px)/2, text, ink, px, bold);
+}
+
+fn action(c: Canvas.Canvas, b: UI.Box, text: string, enabled: bool) {
+    if (enabled) { b.Button(c, text, false); return; }
+    c.Rect(b.x,b.y,b.w,b.h,UI.Border,7);
+    c.Rect(b.x+1,b.y+1,b.w-2,b.h-2,UI.Highlight,6);
+    centered(c,b,text,UI.Muted,13,false);
+}
+
+fn segment(c: Canvas.Canvas, index: int32, title: string, selected: bool) {
+    const b = tab(index);
+    if (selected) { c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6); }
+    centered(c,b,title,UI.Ink,13,selected);
+}
+
+fn empty(c: Canvas.Canvas, center: int32, top: int32, icon: string, title: string, hint: string) {
+    c.Rect(center-18,top,36,36,UI.Highlight,11);
+    UI.Icon(c,center-8,top+10,icon,UI.Muted);
+    UI.Text(c,center-UI.Width(title,15,true)/2,top+50,title,UI.Ink,15,true);
+    UI.Text(c,center-UI.Width(hint,12,false)/2,top+78,hint,UI.Muted,12,false);
+}
+
+fn eventType(message: string) -> int32 {
+    if (message.StartsWith("Open #") || message.StartsWith("Close #")) { return 1; }
+    if (message.StartsWith("Reject ")) { return 2; }
+    if (message.StartsWith("Dial failed ") || message.StartsWith("error:")) { return 3; }
+    return 4;
+}
+
+fn eventName(index: int32) -> string {
+    if (index == 0) { return "全部"; }
+    if (index == 1) { return "连接"; }
+    if (index == 2) { return "拒绝"; }
+    if (index == 3) { return "错误"; }
+    return "其他";
+}
+
+fn units(n: int64, unit: int64, suffix: string) -> string {
+    const tenth = n%unit*10/unit;
+    if (tenth == 0) { return ToString(n/unit)+suffix; }
+    return ToString(n/unit)+"."+ToString(tenth)+suffix;
+}
+
+pub fn Amount(n: int64) -> string {
+    if (n < 1024) { return ToString(n)+" B"; }
+    if (n < 1048576) { return units(n,1024," KiB"); }
+    if (n < 1073741824) { return units(n,1048576," MiB"); }
+    if (n < 1099511627776) { return units(n,1073741824," GiB"); }
+    return units(n,1099511627776," TiB");
+}
+
+fn pad(n: int64) -> string {
+    if (n < 10) { return "0" + ToString(n); }
+    return ToString(n);
+}
+
+fn utc(ms: int64) -> string {
+    const s = ms / 1000;
+    return pad(s/3600%24) + ":" + pad(s/60%60) + ":" + pad(s%60) + " UTC";
+}
+
+fn duration(item: Monitor.Record, now: int64) -> string {
+    var end = item.ended;
+    if (end == 0) { end = now; }
+    if (end < item.started) { return "—"; }
+    const seconds = (end-item.started)/1000;
+    if (seconds < 60) { return ToString(seconds)+" 秒"; }
+    if (seconds < 3600) { return ToString(seconds/60)+" 分"; }
+    return ToString(seconds/3600)+" 时";
+}
+
+fn detail(item: Monitor.Record, now: int64) -> string {
+    var end = item.ended;
+    var status = "已关闭  " + utc(end);
+    if (end == 0) {
+        end = now;
+        status = "活跃    上传 " + Amount(item.upRate) + "/s    下载 " + Amount(item.downRate) + "/s";
+    }
+    return "#{item.id}    {item.kind}    {status}\n主机    " + item.target +
+    "\n链路    " + item.route + "\n规则    " + item.rule + "\n开始    " + utc(item.started) +
+    "    时长    " + ToString((end-item.started)/1000) + " 秒" +
+    "\n上传    {item.up} B    下载    {item.down} B";
+}
+
+fn column(c: Canvas.Canvas, x: int32, title: string) {
+    if (x > 240) { c.Rect(x-9,142,1,16,UI.Border,0); }
+    UI.Text(c,x,144,title,UI.Muted,12,true);
+}
+
+fn connectionHeader(c: Canvas.Canvas, history: bool) {
+    column(c,240,"主机");
+    column(c,449,"流量");
+    column(c,577,"链路");
+    column(c,703,"规则");
+    column(c,820,"时长");
+    if (history) { column(c,889,"关闭 (UTC)"); }
+    c.Rect(234,167,734,1,UI.Border,0);
+}
+
+fn connection(c: Canvas.Canvas, y: int32, item: Monitor.Record, now: int64) {
+    UI.Text(c,240,y+4,UI.Clip(item.target,192,12,false),UI.Ink,12,false);
+    UI.Text(c,240,y+20,UI.Clip(item.kind,192,11,false),UI.Muted,11,false);
+    UI.Icon(c,446,y+2,"down",UI.Download);
+    UI.Icon(c,446,y+18,"up",UI.Upload);
+    UI.Text(c,466,y+4,Amount(item.down),UI.Ink,11,false);
+    UI.Text(c,466,y+20,Amount(item.up),UI.Ink,11,false);
+    UI.Text(c,577,y+12,UI.Clip(item.route,110,12,false),UI.Ink,12,false);
+    UI.Text(c,703,y+12,UI.Clip(item.rule,100,12,false),UI.Ink,12,false);
+    UI.Text(c,820,y+12,duration(item,now),UI.Ink,12,false);
+    if (item.ended > 0) { UI.Text(c,889,y+12,utc(item.ended).Substr(0,8),UI.Muted,12,false); }
+    else { endRow(y).Button(c,"结束",false); }
+}
+
+fn rate(c: Canvas.Canvas, x: int32, y: int32, direction: string, speed: int64, ink: int32) {
+    UI.Icon(c,x,y,direction,ink);
+    UI.Text(c,x+18,y+2,Amount(speed)+"/s",UI.Muted,11,false);
+}
+
+pub class Panel {
+    data: Monitor.Tracker;
+    series: Charts.Series;
+    filter: Controls.Filter;
+    mode: int32;
+    offset: int32;
+    private categoryIndex: int32;
+    private total: int32;
+    // IDs and text owned by the painted rows, not by a newer network snapshot.
+    private keys: List<int64>;
+    private details: List<string>;
+    private pressed: string;
+    private selected: int64;
+    private description: string;
+    private line: int32;
+    private asking: string;
+    request: int64;
+
+    pub fn TakeRequest() -> int64 {
+        const value = self.request;
+        self.request = 0;
+        return value;
+    }
+
+    pub fn Select(logs: bool) {
+        self.mode = ACTIVE;
+        if (logs) { self.mode = LOGS; }
+        self.filter.Focus(false);
+        self.filter.Clear();
+        self.total = 0;
+        self.categoryIndex = 0;
+        self.offset = 0;
+        self.line = 0;
+        self.description = "";
+        self.asking = "";
+        self.pressed = "";
+        self.selected = 0;
+        self.keys.Clear();
+        self.details.Clear();
+    }
+
+    pub fn Apply(packet: string) {
+        self.data.Apply(packet);
+        self.series.Sample(self.data.now, self.data.up, self.data.down);
+        if (self.selected <= 0) { return; }
+        for i in 0..self.data.live.Len() {
+            const item = self.data.live.Get(i);
+            if (item.id == self.selected) {
+                self.description = detail(item, self.data.now);
+                return;
+            }
+        }
+        // A selected row may naturally end while a confirmation is open.
+        // Dismiss the question; it must never turn into a bulk operation.
+        self.asking = "";
+        self.description = "连接已结束。";
+        for i in 0..self.data.closed.Len() {
+            const item = self.data.closed.Get(i);
+            if (item.id == self.selected) { self.description = detail(item, self.data.now); }
+        }
+        self.selected = 0;
+    }
+
+    pub fn Modal() -> bool { return self.description != "" || self.asking != ""; }
+
+    fn table() -> UI.Box {
+        if (self.mode == LOGS) { return UI.Bounds(234,142,734,448); }
+        return UI.Bounds(234,168,734,432);
+    }
+
+    fn rowHeight() -> int32 {
+        if (self.mode == LOGS) { return 28; }
+        return 36;
+    }
+
+    fn pageSize() -> int32 { return self.table().h / self.rowHeight(); }
+
+    fn count() -> int32 {
+        if (self.mode == ACTIVE) { return self.data.live.Len() as int32; }
+        if (self.mode == HISTORY) { return self.data.closed.Len() as int32; }
+        return self.data.logs.Len() as int32;
+    }
+
+    fn filtered() -> bool { return self.filter.text != "" || self.categoryIndex != 0; }
+
+    pub fn Hit(x: int32, y: int32) -> int32 {
+        if (self.asking != "") {
+            const dialog = confirm();
+            if (dialog.cancel.Contains(x,y)) { return 106; }
+            if (dialog.confirm.Contains(x,y)) { return 107; }
+            return 0;
+        }
+        if (self.description != "") {
+            if (dismiss().Contains(x,y)) { return 106; }
+            if (self.selected > 0 && disconnect().Contains(x,y)) { return 108; }
+            return 0;
+        }
+        if (self.mode != LOGS) {
+            if (tab(0).Contains(x,y)) { return 100; }
+            if (tab(1).Contains(x,y)) { return 101; }
+        }
+        if (query(self.mode == LOGS).Contains(x,y)) { return 102; }
+        if (self.mode == LOGS && category().Contains(x,y)) { return CATEGORY; }
+        if (self.mode == LOGS) {
+            for i in 0..Monitor.LevelCount {
+                if (levelButton(i).Contains(x,y)) { return FirstLevel+i; }
+            }
+        }
+        if (self.count() > 0 && bulk().Contains(x,y)) { return 103; }
+        if (self.offset > 0 && previous().Contains(x,y)) { return 104; }
+        if (self.offset + self.pageSize() < self.total && next().Contains(x,y)) { return 105; }
+        if (self.total == 0 && self.filtered() && clearFilter().Contains(x,y)) { return RESET; }
+        const list = self.table();
+        const i = list.RowAt(x,y,self.rowHeight());
+        if (i >= 0 && i < self.keys.Len()) {
+            if (self.mode == ACTIVE && endRow(list.y+i*self.rowHeight()).Contains(x,y)) { return END_ROW + i; }
+            return FIRST + i;
+        }
+        return 0;
+    }
+
+    pub fn Capture(id: int32) {
+        self.pressed = "";
+        const row = self.rowIndex(id);
+        if (row >= 0) { self.pressed = self.identity(row); }
+    }
+
+    fn rowIndex(id: int32) -> int32 {
+        if (id >= FIRST && id-FIRST < self.details.Len()) { return id-FIRST; }
+        if (self.mode == ACTIVE && id >= END_ROW && id-END_ROW < self.details.Len()) { return id-END_ROW; }
+        return -1;
+    }
+
+    fn identity(row: int32) -> string {
+        if (self.mode == ACTIVE) { return ToString(self.keys.Get(row)); }
+        return self.details.Get(row);
+    }
+
+    pub fn Page(direction: int32) {
+        if (self.asking != "") { return; }
+        if (self.description != "") {
+            self.line += 8*direction;
+            if (self.line < 0) { self.line = 0; }
+            return;
+        }
+        const size = self.pageSize();
+        if (direction < 0 && self.offset >= size) { self.offset -= size; }
+        if (direction > 0 && self.offset+size < self.total) { self.offset += size; }
+    }
+
+    pub fn Choose(id: int32) {
+        self.filter.Focus(id == 102);
+        if (self.asking != "") {
+            if (id == 107) {
+                if (self.selected > 0) { self.request = self.selected; }
+                else if (self.mode == ACTIVE) { self.request = -2; }
+                else if (self.mode == HISTORY) { self.data.closed.Clear(); }
+                else { self.data.logs.Clear(); }
+                self.description = "";
+                self.selected = 0;
+            }
+            self.asking = "";
+            return;
+        }
+        if (id == 106) { self.description = ""; self.selected = 0; return; }
+        if (id == 108 && self.selected > 0) { self.asking = "确定结束这条连接吗？"; return; }
+        if (self.Modal()) { return; }
+        if (id == 100 || id == 101) { self.mode = id - 100; self.offset = 0; }
+        if (id == 103) {
+            if (self.mode == ACTIVE && self.data.live.Len() > 0) { self.asking = "确定关闭全部活跃连接（包括未显示的）吗？"; }
+            if (self.mode == HISTORY && self.data.closed.Len() > 0) { self.asking = "确定清空全部已关闭记录吗？"; }
+            if (self.mode == LOGS && self.data.logs.Len() > 0) { self.asking = "确定清空全部日志吗？"; }
+        }
+        if (id == 104) { self.Page(-1); }
+        if (id == 105) { self.Page(1); }
+        if (id == CATEGORY) { self.categoryIndex = (self.categoryIndex+1)%5; self.offset = 0; }
+        if (id == RESET) { self.filter.Clear(); self.categoryIndex = 0; self.offset = 0; }
+        const row = self.rowIndex(id);
+        if (row >= 0 && self.identity(row) == self.pressed) {
+            self.description = self.details.Get(row);
+            self.selected = self.keys.Get(row);
+            self.line = 0;
+            if (id >= END_ROW && self.selected > 0) { self.asking = "确定结束这条连接吗？"; }
+        }
+    }
+
+    pub fn Key(vk: int32) -> bool {
+        if (self.Modal()) {
+            if (vk == 27) { self.Choose(106); }
+            if (vk == 13 && self.asking != "") { self.Choose(107); }
+            if (vk == 33) { self.Page(-1); }
+            if (vk == 34) { self.Page(1); }
+            return true;
+        }
+        if (self.filter.focused) { self.filter.Key(vk); self.offset = 0; return true; }
+        if (vk == 33) { self.Page(-1); return true; }
+        if (vk == 34) { self.Page(1); return true; }
+        return false;
+    }
+
+    fn matches() -> List<int32> {
+        const found: List<int32> = List.New();
+        if (self.mode == LOGS) {
+            for i in 0..self.data.logs.Len() {
+                const index = self.data.logs.Len()-1-i;
+                const message = self.data.logs.Get(index);
+                if (self.categoryIndex != 0 && eventType(message) != self.categoryIndex) { continue; }
+                if (self.filter.Matches(message)) { found.Push(index); }
+            }
+        } else {
+            var records = self.data.live;
+            if (self.mode == HISTORY) { records = self.data.closed; }
+            for i in 0..records.Len() {
+                const index = records.Len()-1-i;
+                const item = records.Get(index);
+                if (self.filter.text == "" || self.filter.Matches(item.target+" "+item.kind+" "+item.rule+" "+item.route)) {
+                    found.Push(index);
+                }
+            }
+        }
+        return found;
+    }
+
+    fn showDetail(c: Canvas.Canvas) {
+        UI.Bounds(224,88,754,552).Card(c);
+        if (self.mode == LOGS) { UI.Section(c,246,108,"log","日志详情",UI.Ink,UI.Highlight); }
+        else { UI.Section(c,246,108,"link","连接详情",UI.Ink,UI.Highlight); }
+        c.Rect(246,151,710,1,UI.Border,0);
+        const lines: List<string> = List.New();
+        for part in self.description.Split("\n") {
+            var at: int32 = 0;
+            while (at < part.Len()) {
+                var count = part.Len() - at;
+                if (count > 48) { count = 48; }
+                lines.Push(part.Substr(at, count));
+                at += count;
+            }
+        }
+        while (self.line > 0 && self.line >= lines.Len()) { self.line -= 8; }
+        for i in 0..14 {
+            if (i+self.line >= lines.Len()) { break; }
+            UI.Text(c,246,170+i*26,lines.Get(self.line+i),UI.Ink,14,false);
+        }
+        if (lines.Len() > 14) { UI.Text(c,246,544,"按 PgUp / PgDn 翻页",UI.Muted,12,false); }
+        dismiss().Button(c,"返回",false);
+        if (self.selected > 0) { disconnect().Button(c,"结束连接",true); }
+    }
+
+    fn toolbar(c: Canvas.Canvas) {
+        if (self.mode == LOGS) {
+            category().Card(c);
+            UI.Text(c,238,97,eventName(self.categoryIndex),UI.Ink,13,false);
+            UI.Icon(c,329,96,"chevron",UI.Muted);
+            query(true).Field(c,self.filter.text,"过滤日志内容",self.filter.focused);
+            centered(c,UI.Bounds(772,88,114,32),ToString(self.total)+" / "+ToString(self.count())+" 行",UI.Muted,12,false);
+            action(c,bulk(),"清空",self.count() > 0);
+            return;
+        }
+        UI.Bounds(224,88,216,32).Card(c);
+        segment(c,0,"活跃 "+ToString(self.data.live.Len()),self.mode == ACTIVE);
+        segment(c,1,"已关闭 "+ToString(self.data.closed.Len()),self.mode == HISTORY);
+        if (self.series.Count() > 0) {
+            rate(c,452,96,"down",self.series.downRate,UI.Download);
+            rate(c,548,96,"up",self.series.upRate,UI.Upload);
+        }
+        query(false).Field(c,self.filter.text,"过滤主机、协议、链路、规则",self.filter.focused);
+        if (self.mode == ACTIVE && self.count() > 0) { bulk().Button(c,"关闭全部",true); }
+        else if (self.mode == ACTIVE) { action(c,bulk(),"关闭全部",false); }
+        else { action(c,bulk(),"清空历史",self.count() > 0); }
+    }
+
+    fn showEmpty(c: Canvas.Canvas, level: string) {
+        if (self.filtered()) {
+            empty(c,601,282,"search","没有匹配的记录","换个关键词，或清除筛选条件后再试。");
+            clearFilter().Button(c,"清除筛选",true);
+        } else if (self.mode == LOGS && level == "silent") {
+            empty(c,601,308,"log","已暂停记录日志","切换下方日志级别即可恢复，不影响连接和流量统计。");
+        } else if (self.mode == LOGS) {
+            empty(c,601,308,"log","还没有日志","启动本地代理后，这里会显示运行和连接记录。");
+        } else if (self.mode == HISTORY) {
+            empty(c,601,320,"clock","暂无已关闭连接","连接关闭后会显示在这里，最多保留最近 300 条。");
+        } else {
+            empty(c,601,320,"link","当前没有活跃连接","应用通过本地代理访问网络后，这里会显示实时连接。");
+        }
+    }
+
+    fn levels(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
+        UI.Text(c,224,618,"日志级别",UI.Muted,13,false);
+        UI.Bounds(294,610,244,30).Card(c);
+        const names = ["静默","错误","警告","信息","调试"];
+        for i in 0..Monitor.LevelCount {
+            const box = levelButton(i);
+            const selected = Monitor.LevelName(i) == level;
+            if (selected) { c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,6); }
+            centered(c,box,names[i],UI.Ink,12,selected);
+        }
+        var status = "仅影响新增日志";
+        var color = UI.Muted;
+        if (level == "debug") { status = "额外记录协议和规则编号"; }
+        if (level == "silent") { status = "保留已有记录"; }
+        if (failed) { status = "偏好未保存，仅本次生效"; color = UI.Danger; }
+        if (pending) { status = "正在切换日志级别…"; color = UI.Muted; }
+        UI.Text(c,550,619,status,color,12,false);
+    }
+
+    fn showTable(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
+        const found = self.matches();
+        self.total = found.Len() as int32;
+        self.toolbar(c);
+        const size = self.pageSize();
+        while (self.offset > 0 && self.offset >= self.total) { self.offset -= size; }
+        self.keys.Clear();
+        self.details.Clear();
+        UI.Bounds(224,130,754,472).Card(c);
+        if (self.mode != LOGS) { connectionHeader(c,self.mode == HISTORY); }
+        else { self.levels(c,level,pending,failed); }
+        if (self.total == 0) {
+            if (self.mode == LOGS && pending) {
+                empty(c,601,308,"log","正在切换日志级别","等待本地代理确认。");
+            } else { self.showEmpty(c,level); }
+            return;
+        }
+        const list = self.table();
+        for i in 0..size {
+            if (self.offset+i >= self.total) { break; }
+            const index = found.Get(self.offset+i);
+            const row = list.Row(i,self.rowHeight());
+            if (self.mode == LOGS) {
+                const message = self.data.logs.Get(index);
+                UI.Text(c,240,row.y+8,"#"+ToString(index+1),UI.Muted,12,false);
+                UI.Text(c,301,row.y+8,eventName(eventType(message)),UI.Ink,12,true);
+                UI.Text(c,359,row.y+8,UI.Clip(message,602,12,false),UI.Ink,12,false);
+                self.keys.Push(0);
+                self.details.Push(message);
+            } else {
+                var records = self.data.live;
+                if (self.mode == HISTORY) { records = self.data.closed; }
+                const item = records.Get(index);
+                var key: int64 = 0;
+                if (self.mode == ACTIVE) { key = item.id; }
+                self.keys.Push(key);
+                self.details.Push(detail(item,self.data.now));
+                connection(c,row.y,item,self.data.now);
+            }
+        }
+        const page = 1 + self.offset/size;
+        const pages = (self.total+size-1)/size;
+        if (self.mode == LOGS) {
+            centered(c,UI.Bounds(706,610,106,30),"{page} / {pages} 页",UI.Muted,12,false);
+        } else {
+            UI.Text(c,226,619,"共 {self.total} 条    第 {page} / {pages} 页    点击记录查看详情",UI.Muted,12,false);
+        }
+        action(c,previous(),"上一页",self.offset > 0);
+        action(c,next(),"下一页",self.offset + size < self.total);
+    }
+
+    pub fn DrawWithLevel(c: Canvas.Canvas, level: string, pending: bool, failed: bool) {
+        if (self.description != "") { self.showDetail(c); }
+        else { self.showTable(c,level,pending,failed); }
+        if (self.asking != "") { confirm().Draw(c, self.asking, "取消", "确认"); }
+    }
+
+    pub fn Draw(c: Canvas.Canvas) { self.DrawWithLevel(c,"info",false,false); }
+}
+
+pub fn New() -> Panel {
+    return new Panel {
+        data:Monitor.New(), series:Charts.New(), filter:Controls.NewFilter(), mode:ACTIVE,
+        offset:0, total:0, categoryIndex:0, keys:List.New(), details:List.New(), selected:0, description:"", line:0,
+        asking:"", pressed:"", request:0
+    };
+}
+
+@Test
+fn StableCloseAndFilter() {
+    const p = New();
+    const c = UI.New(1000, 660);
+    const id = p.data.Open("one.test:443", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.data.now = 2000;
+    p.Draw(c);
+    const first = p.Hit(300, 178);
+    p.Capture(first);
+    p.data.Open("two.test:443", "http", "DIRECT", "MATCH,DIRECT", 2000);
+    p.Draw(c);
+    p.Choose(first);
+    Assert(!p.Modal());
+    p.Choose(p.Hit(680, 115));
+    Assert(p.filter.Input("ONE.TEST"));
+    Assert(p.Key(49));
+    p.Draw(c);
+    AssertEq(p.Hit(300, 225), 0);
+    p.Capture(first);
+    p.Choose(first);
+    Assert(p.Modal());
+    p.Choose(p.Hit(800, 580));
+    AssertEq(p.TakeRequest(), 0);
+    Assert(p.Key(13));
+    AssertEq(p.TakeRequest(), id);
+    AssertEq(p.TakeRequest(), 0);
+    p.Select(false);
+    p.Choose(p.Hit(904, 115));
+    p.Key(27);
+    AssertEq(p.TakeRequest(), 0);
+    p.Choose(p.Hit(904, 115));
+    p.Key(13);
+    AssertEq(p.TakeRequest(), -2);
+}
+
+@Test
+fn HistoryAndLogClearing() {
+    const p = New();
+    p.data.Open("example.test:80", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.data.Close(0, 2000);
+    p.Choose(p.Hit(401, 112));
+    p.Choose(p.Hit(900, 112));
+    p.Key(13);
+    AssertEq(p.data.closed.Len(), 0);
+    AssertEq(p.data.logs.Len(), 2);
+    p.Select(true);
+    p.Choose(p.Hit(900, 112));
+    p.Key(13);
+    AssertEq(p.data.logs.Len(), 0);
+    AssertEq(utc(3661000), "01:01:01 UTC");
+}
+
+@Test
+fn EndWhileConfirming() {
+    const sender = Monitor.New();
+    const p = New();
+    p.selected = sender.Open("localhost:80", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.Apply(sender.Take(1000));
+    sender.Transfer(0, 300, 1200);
+    p.Apply(sender.Take(1500));
+    AssertEq(p.data.live.Get(0).upRate, 600);
+    AssertEq(p.data.live.Get(0).downRate, 2400);
+    p.Choose(108);
+    sender.Close(0, 1700);
+    sender.Open("localhost:99", "socks", "DIRECT", "MATCH,DIRECT", 1800);
+    p.Apply(sender.Take(2000));
+    Assert(p.description.Contains("已关闭"));
+    AssertEq(p.asking, "");
+    p.Key(13);
+    AssertEq(p.TakeRequest(), 0);
+    AssertEq(p.data.live.Len(), 1);
+}
+
+@Test
+fn RowCommandsStayBoundToConnection() {
+    const p = New();
+    const c = UI.New(1000,660);
+    p.Draw(c);
+    AssertEq(p.Hit(920,104),0);
+    AssertEq(p.Hit(936,181),0);
+    p.data.Open("first.test:443","http","DIRECT","MATCH",10);
+    p.Draw(c);
+    const id = p.Hit(936,181);
+    AssertEq(id,END_ROW);
+    p.Capture(id);
+    const second = p.data.Open("second.test:443","http","DIRECT","MATCH",20);
+    p.Draw(c);
+    p.Choose(id);
+    Assert(!p.Modal());
+    p.Capture(id);
+    p.Choose(id);
+    Assert(p.Modal());
+    AssertEq(p.TakeRequest(),0);
+    p.Key(13);
+    AssertEq(p.TakeRequest(),second);
+}
+
+@Test
+fn LogPageAndCategory() {
+    const c = UI.New(1000,660);
+    const p = New();
+    p.Select(true);
+    for i in 0..17 { p.data.Log("Reject example.test:443 : MATCH"); }
+    p.Draw(c);
+    AssertEq(p.Hit(249,589),FIRST+15);
+    AssertEq(p.Hit(249,590),0);
+    p.Choose(p.Hit(940,626));
+    p.Draw(c);
+    AssertEq(p.offset,16);
+    AssertEq(p.Hit(940,626),0);
+    AssertEq(p.Hit(249,143),FIRST);
+    AssertEq(p.Hit(249,180),0);
+    p.Choose(p.Hit(250,99));
+    p.Draw(c);
+    AssertEq(p.total,0);
+    p.Choose(p.Hit(611,410));
+    p.Draw(c);
+    AssertEq(p.total,17);
+    AssertEq(p.offset,0);
+}
+
+@Test
+fn TrafficRetainsTargetsAcrossHistoryClear() {
+    const p = New();
+    const source = Monitor.New();
+    source.Open("SAME.test:443","http","DIRECT","MATCH",10);
+    source.Transfer(0,1024,256);
+    source.Close(0,100);
+    p.Apply(source.Take(150));
+    source.Open("same.test:80","http","DIRECT","MATCH",200);
+    source.Transfer(0,64,192);
+    p.Apply(source.Take(1150));
+    AssertEq(p.series.Count(),1);
+    AssertEq(p.data.usage.hosts.rows.Len(),1);
+    AssertEq(Amount(p.data.usage.hosts.rows.Get(0).Total()),"1.5 KiB");
+    p.data.closed.Clear();
+    AssertEq(p.data.usage.hosts.rows.Get(0).Total(),1536);
+    AssertEq(p.data.usage.routes.rows.Get(0).Total(),1536);
+}

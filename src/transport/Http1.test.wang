@@ -1,0 +1,163 @@
+import "Http1.wang" as Http1;
+
+fn eachByte(p: Http1.Response, data: bytes) {
+    const one = Bytes.New(1);
+    for i in 0..data.Len() {
+        one[0] = data[i] as int32;
+        p.Feed(one, 1);
+    }
+}
+
+fn reject(wire: string) {
+    const p = Http1.New(128, false);
+    const raw = Bytes.FromString(wire);
+    p.Feed(raw, raw.Len());
+    p.Finish();
+    Assert(!p.done);
+    Assert(p.error != "" && !p.error.Contains("private"));
+    AssertEq(p.body.Len(), 0);
+    AssertEq(p.usage, "");
+}
+
+@Test
+fn LengthAndUsage() {
+    const p = Http1.New(10, false);
+    eachByte(p, b"HTTP/1.1 200 OK\r\nsubscription-USERINFO: upload=10; download=99  \r\nContent-Length: 10\r\n\r\n");
+    Assert(!p.done && p.error == "");
+    p.Feed(b"abcdefghijEXTRA", 10);
+    Assert(p.done && p.error == "");
+    AssertEq(p.status, 200);
+    AssertEq(p.usage, "upload=10; download=99");
+    AssertEq(p.body.AsString(), "abcdefghij");
+    p.Finish();
+    Assert(p.done);
+    p.Feed(b"x", 1);
+    Assert(!p.done && p.error != "");
+    AssertEq(p.body.Len(), 0);
+}
+
+@Test
+fn FragmentedChunksAndTrailers() {
+    const p = Http1.New(14, false);
+    eachByte(p, b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\tChunked\r\n\r\n4;x=1\r\npart\r\na;y=\"ok\"\r\n1234567890\r\n0\r\nX-End: yes\r\n\r\n");
+    Assert(p.done && p.error == "");
+    AssertEq(p.body.AsString(), "part1234567890");
+    const mixed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na\0\r\n3\r\nbcd\r\n0\r\n\r\n";
+    const q = Http1.New(5, false);
+    q.Feed(mixed, mixed.Len());
+    Assert(q.done);
+    AssertEq(Crypto.HexEncode(q.body), "6100626364");
+}
+
+@Test
+fn CloseDelimited() {
+    const p = Http1.New(4, false);
+    const input = b"HTTP/1.0 200 OK\r\nContent-Encoding: identity\r\n\r\nbody";
+    p.Feed(input, input.Len());
+    Assert(!p.done && p.error == "");
+    AssertEq(p.body.Len(), 0);
+    p.Finish();
+    Assert(p.done && p.error == "");
+    AssertEq(p.body.AsString(), "body");
+    const short = Http1.New(3, false);
+    short.Feed(input, input.Len());
+    Assert(short.error != "" && !short.done);
+}
+
+@Test
+fn ConnectAdmitsOnlySuccessfulTunnel() {
+    const p = Http1.New(0, true);
+    eachByte(p, b"HTTP/1.1 201 Connected\r\nProxy-Agent: local\r\n\r\n");
+    Assert(p.done && p.error == "");
+    AssertEq(p.status, 201);
+    AssertEq(p.body.Len(), 0);
+    const q = Http1.New(0, true);
+    eachByte(q, b"HTTP/1.1 407 Denied\r\n\r\n");
+    Assert(q.error != "" && !q.done);
+    const r = Http1.New(1024, true);
+    eachByte(r, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n");
+    Assert(r.error != "" && !r.done);
+}
+
+@Test
+fn IncompleteAndAmbiguous() {
+    reject("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nA");
+    reject("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nextra");
+    reject("HTTP/1.1 200 OK\r\nSubscription-Userinfo: private\r\nContent-length: 2\r\nContent-Length: 2\r\n\r\nAB");
+    reject("HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\nA");
+    reject("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nContent-Length: 9999999999999999999999999999\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\nprivate");
+    reject("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\n private: folded\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nBad : field\r\n\r\n");
+    reject("HTTP/1.1 200 OK\n\n");
+    reject("HTTP/1.1 200 OK\r\nX: x\0\r\n\r\n");
+    reject("HTTP/1.1 302 private\r\nLocation: https://private.test\r\n\r\n");
+    reject("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    reject("HTTP/1.1 200 OK\r\nSubscription-Userinfo: private\r\nSubscription-Userinfo: duplicate\r\n\r\n");
+    reject("HTTP/1.1 206 Partial\r\nContent-Length: 0\r\n\r\n");
+    reject("HTTP/1.1 2000 private\r\n\r\n");
+}
+
+@Test
+fn InvalidChunks() {
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    reject(head + "1\r\nA\r\n");
+    reject(head + "4\r\nA\r\n0\r\n\r\n");
+    reject(head + "0\r\n");
+    reject(head + "0\r\nContent-Length: 10\r\n\r\n");
+    reject(head + "1\r\nA\r\n0\r\n\r\nmore");
+    reject(head + "1\r\nAx\r\n0\r\n\r\n");
+    reject(head + "800000000000000000000000\r\n");
+    reject(head + "1\r\nA\r\n80\r\n");
+    reject(head + "0x0\r\n\r\n");
+    reject(head + "z\r\n\r\n");
+    reject(head + "0;abc=\"bad\r\n\r\n");
+}
+
+@Test
+fn Bounds() {
+    Assert(Http1.New(262145, false).error != "");
+    Assert(Http1.New(-1, false).error != "");
+    const bad = Http1.New(0, false);
+    bad.Feed(b"X", 2);
+    Assert(bad.error != "");
+    const head = b"HTTP/1.1 200 OK\r\nX: ";
+    const tooLong = Http1.New(16, false);
+    tooLong.Feed(head, head.Len());
+    const segment = b"12345678901234567890123456789012";
+    for i in 0..512 { tooLong.Feed(segment, segment.Len()); }
+    Assert(tooLong.error != "");
+    const full = Http1.New(262144, false);
+    const headers = b"HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n";
+    full.Feed(headers, headers.Len());
+    const block = Bytes.New(16384);
+    for i in 0..16 {
+        block[0] = i + 1;
+        full.Feed(block, block.Len());
+    }
+    Assert(full.done && full.error == "");
+    AssertEq(full.body.Len(), 262144);
+    for i in 0..16 { AssertEq(full.body[16384*i], i + 1); }
+}
+
+@Test
+fn ExactZeroAndPartialWindows() {
+    const p = Http1.New(0, false);
+    eachByte(p, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    Assert(p.done && p.error == "");
+    AssertEq(p.body.Len(), 0);
+    const input = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    for i in 0..input.Len() {
+        const q = Http1.New(3, false);
+        q.Feed(input, i);
+        Assert(!q.done && q.error == "");
+        const rest = input.Slice(i, input.Len());
+        q.Feed(rest, rest.Len());
+        Assert(q.done && q.error == "");
+        AssertEq(q.body.AsString(), "abc");
+    }
+}

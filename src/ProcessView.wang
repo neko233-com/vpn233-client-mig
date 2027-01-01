@@ -1,0 +1,238 @@
+import Canvas;
+import DateTime;
+import "Appearance.wang" as UI;
+import "Monitor.wang" as Monitor;
+import "Version.wang" as Version;
+
+pub const Start = 50;
+pub const Stop = 51;
+pub const Restart = 52;
+pub const Exit = 53;
+
+// The proxy is a task in the desktop process, not a second process.
+pub class Snapshot {
+    status: string;
+    ready: bool;
+    busy: bool;
+    uptime: int64;
+    elapsed: int64;
+    appStart: string;
+    proxyStart: string;
+    port: int64;
+    connections: int64;
+    platform: string;
+    level: string;
+}
+
+fn quit() -> UI.Box { return UI.Bounds(868,86,110,32); }
+fn exitApp() -> UI.Box { return UI.Bounds(240,324,96,32); }
+fn launch() -> UI.Box { return UI.Bounds(623,324,110,32); }
+fn stop() -> UI.Box { return UI.Bounds(623,324,96,32); }
+fn restart() -> UI.Box { return UI.Bounds(727,324,96,32); }
+
+fn enabled(s: Snapshot, action: int32) -> bool {
+    if (s.busy) { return false; }
+    if (action == Exit) { return true; }
+    if (action == Start) { return s.status == "offline" || s.status == "failed"; }
+    if (s.status != "running") { return false; }
+    return action == Stop || (action == Restart && s.ready);
+}
+
+pub fn Hit(s: Snapshot, x: int32, y: int32) -> int32 {
+    if ((quit().Contains(x,y) || exitApp().Contains(x,y)) && enabled(s,Exit)) { return Exit; }
+    if (launch().Contains(x,y) && enabled(s,Start)) { return Start; }
+    if (stop().Contains(x,y) && enabled(s,Stop)) { return Stop; }
+    if (restart().Contains(x,y) && enabled(s,Restart)) { return Restart; }
+    return 0;
+}
+
+fn button(c: Canvas.Canvas, b: UI.Box, title: string, action: int32, s: Snapshot, hover: int32) {
+    const available = enabled(s,action);
+    const danger = action == Stop || action == Exit;
+    if (available && hover != action && !danger) { b.Button(c,title,false); return; }
+    var ink = UI.Muted;
+    if (available) {
+        var fill = UI.Surface;
+        if (hover == action) { fill = UI.Highlight; }
+        b.Frame(c,6,UI.Border,fill);
+        ink = UI.Ink;
+        if (danger) { ink = UI.Danger; }
+    } else { c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6); }
+    UI.Text(c,b.x+(b.w-UI.Width(title,13,false))/2,b.y+9,title,ink,13,false);
+}
+
+// Wall time is for display only. Elapsed durations use a monotonic clock.
+pub fn Stamp(ms: int64) -> string {
+    const d = DateTime.from_epoch_ms(ms);
+    return d.to_date_string()+" "+d.to_time_string();
+}
+
+fn duration(seconds: int64) -> string {
+    if (seconds < 0) { return "—"; }
+    if (seconds < 60) { return ToString(seconds)+" 秒"; }
+    if (seconds < 3600) { return ToString(seconds/60)+" 分 "+ToString(seconds%60)+" 秒"; }
+    return ToString(seconds/3600)+" 时 "+ToString(seconds/60%60)+" 分";
+}
+
+fn logName(level: string) -> string {
+    const names = ["静默","错误","警告","信息","调试"];
+    const index = Monitor.LevelIndex(level);
+    if (index < 0 || index >= names.Len()) { return "—"; }
+    return names[index];
+}
+
+fn row(c: Canvas.Canvas, x: int32, y: int32, width: int32, key: string, value: string) {
+    UI.Text(c,x,y,key,UI.Muted,13,false);
+    const text = UI.Clip(value,width-100,13,false);
+    UI.Text(c,x+width-UI.Width(text,13,false),y,text,UI.Ink,13,false);
+}
+
+fn card(c: Canvas.Canvas, x: int32, icon: string, name: string, role: string, status: string) {
+    UI.Bounds(x,130,371,242).Card(c);
+    c.Rect(x+16,148,30,30,UI.Highlight,7);
+    UI.Icon(c,x+23,155,icon,UI.Muted);
+    UI.Text(c,x+56,146,name,UI.Ink,14,true);
+    UI.Text(c,x+56,167,role,UI.Muted,11,false);
+    var label = "未运行";
+    var ink = UI.Muted;
+    var fill = UI.Highlight;
+    if (status == "running") { label = "运行中"; ink = UI.Success; fill = UI.GreenTint; }
+    else if (status == "starting") { label = "启动中"; ink = UI.Accent; fill = UI.BlueTint; }
+    else if (status == "failed") { label = "启动失败"; ink = UI.Danger; fill = UI.RedTint; }
+    const width = UI.Width(label,12,false)+20;
+    c.Rect(x+355-width,152,width,22,fill,11);
+    UI.Text(c,x+365-width,157,label,ink,12,false);
+    c.Rect(x+16,194,339,1,UI.Border,0);
+}
+
+fn gateway(c: Canvas.Canvas, s: Snapshot, hover: int32) {
+    card(c,607,"server","内置代理","HTTP / SOCKS5",s.status);
+    var elapsed = "—";
+    var started = "—";
+    var listener = "—";
+    var count = "—";
+    // A prior worker's terminal snapshot can outlive its listener.
+    if (s.status == "running") {
+        elapsed = duration(s.elapsed);
+        started = s.proxyStart;
+        if (s.port > 0 && s.port <= 65535) { listener = "127.0.0.1:"+ToString(s.port); }
+        if (s.connections >= 0) { count = ToString(s.connections)+" 个"; }
+    }
+    row(c,623,207,339,"运行时长",elapsed);
+    row(c,623,236,339,"启动时间 (UTC)",started);
+    row(c,623,265,339,"监听地址",listener);
+    row(c,623,294,339,"活跃连接",count);
+    if (s.status == "running") {
+        button(c,stop(),"停止代理",Stop,s,hover);
+        button(c,restart(),"重启代理",Restart,s,hover);
+    } else {
+        var label = "启动代理";
+        if (!s.ready) { label = "去添加订阅"; }
+        if (s.status == "starting") { label = "正在启动"; }
+        button(c,launch(),label,Start,s,hover);
+    }
+}
+
+pub fn Draw(c: Canvas.Canvas, s: Snapshot, hover: int32) {
+    UI.Text(c,224,95,"1 个进程",UI.Ink,13,true);
+    button(c,quit(),"退出 VPN233",Exit,s,hover);
+    card(c,224,"home","VPN233","桌面客户端","running");
+    row(c,240,207,339,"运行时长",duration(s.uptime));
+    row(c,240,236,339,"启动时间 (UTC)",s.appStart);
+    row(c,240,265,339,"客户端版本",Version.Value);
+    row(c,240,294,339,"日志级别",logName(s.level));
+    button(c,exitApp(),"退出应用",Exit,s,hover);
+    gateway(c,s,hover);
+
+    UI.Bounds(224,384,754,208).Card(c);
+    UI.Section(c,240,399,"settings","运行环境",UI.Muted,UI.Highlight);
+    const system = UI.Clip(s.platform,240,12,false);
+    const width = UI.Width(system,12,false)+20;
+    c.Rect(962-width,401,width,22,UI.Highlight,11);
+    UI.Text(c,972-width,406,system,UI.Muted,12,false);
+    c.Rect(240,439,722,1,UI.Border,0);
+    row(c,240,456,722,"运行方式","客户端与内置代理共用一个进程");
+    row(c,240,490,722,"工作区文件","vpn233.local.json");
+    row(c,240,524,722,"监听范围","仅本机");
+    row(c,240,558,722,"接入方式","手动设置本地代理");
+
+    if (s.busy) { UI.Text(c,224,612,"正在应用更改，请稍候",UI.Muted,13,false); }
+    else if (s.status == "failed") {
+        UI.Text(c,224,612,"代理启动失败，请检查监听端口和配置后重试。",UI.Danger,13,false);
+    } else {
+        UI.Text(c,224,612,"停止代理会断开当前连接，VPN233 窗口仍保持打开。",UI.Muted,13,false);
+    }
+}
+
+@Test
+fn ProcessControlsFollowWorkerState() {
+    const s = new Snapshot {
+        status:"offline",ready:false,busy:false,uptime:65,elapsed:25,port:7770,
+        connections:3,platform:"Windows x64",level:"info",appStart:Stamp(0),proxyStart:""
+    };
+    AssertEq(Hit(s,288,340),Exit);
+    AssertEq(Hit(s,923,102),Exit);
+    AssertEq(Hit(s,678,340),Start);
+    AssertEq(Hit(s,775,340),0);
+    s.status = "starting";
+    AssertEq(Hit(s,678,340),0);
+    AssertEq(Hit(s,775,340),0);
+    s.status = "failed";
+    s.ready = true;
+    AssertEq(Hit(s,678,340),Start);
+    s.status = "running";
+    AssertEq(Hit(s,671,340),Stop);
+    AssertEq(Hit(s,719,340),0);
+    AssertEq(Hit(s,775,340),Restart);
+    s.ready = false;
+    AssertEq(Hit(s,775,340),0);
+    s.ready = true;
+    s.busy = true;
+    AssertEq(Hit(s,288,340),0);
+    AssertEq(Hit(s,923,102),0);
+    AssertEq(Hit(s,671,340),0);
+    AssertEq(Hit(s,775,340),0);
+    s.status = "offline";
+    AssertEq(Hit(s,678,340),0);
+}
+
+@Test
+fn ProcessLabels() {
+    AssertEq(Stamp(0),"1970-01-01 00:00:00");
+    AssertEq(Stamp(86399999),"1970-01-01 23:59:59");
+    AssertEq(duration(-1),"—");
+    AssertEq(duration(0),"0 秒");
+    AssertEq(duration(61),"1 分 1 秒");
+    AssertEq(duration(3661),"1 时 1 分");
+    AssertEq(logName("warning"),"警告");
+    AssertEq(logName("other"),"—");
+}
+
+@Test
+fn ProcessHidesStaleListenerAndCounters() {
+    const s = new Snapshot {
+        status:"offline",ready:true,busy:false,uptime:566,elapsed:0,port:0,
+        connections:0,platform:"macOS arm64",level:"error",appStart:Stamp(0),proxyStart:""
+    };
+    const empty = UI.New(1000,660);
+    Draw(empty,s,0);
+    s.port = 65535;
+    s.connections = 113;
+    s.elapsed = 275;
+    s.proxyStart = Stamp(3000);
+    const stopped = UI.Themed(1000,660,true);
+    Draw(stopped,s,0);
+    AssertEq(empty.pixels,stopped.pixels);
+    s.status = "running";
+    Draw(stopped,s,0);
+    for y in [207,236,265,294] {
+        var changed = false;
+        for j in y..(y+14) {
+            for i in 768..962 {
+                const index = j*1000+i;
+                if (empty.pixels[index] != stopped.pixels[index]) { changed = true; }
+            }
+        }
+        Assert(changed);
+    }
+}

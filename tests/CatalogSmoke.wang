@@ -1,0 +1,64 @@
+import "../src/Catalog.wang" as Catalog;
+import OperatingSystem;
+import FileSystem;
+
+fn background(done: Channel<int64>) {
+    const staged = Catalog.Load();
+    if (staged.error == "" && staged.Select("another.yaml", "") && staged.Save()) { done.Send(1); }
+    else { done.Send(0); }
+}
+
+// Run in a new fixture directory only. A real workspace is never a test input.
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    const file = "vpn233.local.json";
+    Assert(!FileSystem.exists(file));
+    const empty = Catalog.Load();
+    AssertEq(empty.error, "");
+    AssertEq(empty.active, -1);
+    AssertEq(empty.paths.Len(), 0);
+    Assert(!FileSystem.exists(file));
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic("keep.yaml", "not a real profile"), "ok")));
+    Assert(empty.Select("keep.yaml", "first"));
+    Assert(empty.Save());
+    const stale = Catalog.Load();
+    const edit = Catalog.Load().Copy();
+    AssertEq(edit.active, 0);
+    Assert(edit.Select("目录/进口.YML", "节点🌏"));
+    edit.page = 8;
+    edit.port = 17000;
+    edit.resolver = "127.0.0.1:65535";
+    edit.mode = "global";
+    Assert(edit.Save());
+    Assert(!stale.Save());
+    const check = Catalog.Load();
+    AssertEq(check.paths.Len(), 2);
+    AssertEq(check.active, 1);
+    AssertEq(check.nodes.Get(1), "节点🌏");
+    AssertEq(check.paths.Get(1), "目录/进口.YML");
+    AssertEq(check.resolver, "127.0.0.1:65535");
+    AssertEq(check.page, 8);
+    AssertEq(check.port, 17000);
+    AssertEq(check.mode, "global");
+    Assert(check.Remove(0));
+    Assert(check.Save());
+    AssertEq(Catalog.Load().active, 0);
+    AssertEq(FileSystem.read_text("keep.yaml"), "not a real profile");
+
+    const done: Channel<int64> = Channel.Create(1);
+    const writer = Task.Launch(background, done);
+    Assert(writer.Join());
+    AssertEq(done.ReceiveOr(-1), 1);
+    AssertEq(Catalog.Load().paths.Len(), 2);
+
+    // A damaged or externally changed file may not be replaced by defaults.
+    FileSystem.write_text_atomic(file, "broken");
+    const damaged = Catalog.Load();
+    Assert(damaged.error != "");
+    Assert(!damaged.Save());
+    Assert(!check.Save());
+    Assert(!Catalog.New().Save());
+    AssertEq(FileSystem.read_text(file), "broken");
+    Io.Println("Workspace atomic creation, restore, guarded replacement and non-destructive removal passed");
+}

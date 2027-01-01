@@ -1,0 +1,8 @@
+mixed-port: 17772
+proxies:
+  - name: local
+    type: http
+    server: 127.0.0.1
+    port: 17770
+rules:
+  - MATCH,PROXY

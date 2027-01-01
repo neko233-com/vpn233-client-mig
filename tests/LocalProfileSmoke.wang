@@ -1,0 +1,203 @@
+// Never invoke this against a real workspace. Only the native fixture
+// harness supplies a disposable current directory and loopback ports.
+import FileSystem;
+import OperatingSystem;
+import "../src/Workspace.wang" as Workspace;
+import "../src/WorkspaceView.wang" as Pages;
+import "../src/Catalog.wang" as Catalog;
+import "../src/Worker.wang" as Worker;
+import "../src/Appearance.wang" as UI;
+
+const DIR = "vpn233-profiles";
+const EAST = "vpn233-profiles/East.yaml";
+const WEST = "vpn233-profiles/West.yaml";
+
+fn click(panel: Pages.Panel, x: int32, y: int32, running: bool) {
+    const id = panel.Hit(Pages.Profiles,x,y);
+    Assert(id != 0);
+    panel.Choose(Pages.Profiles,id,running);
+}
+
+fn settle(panel: Pages.Panel,req: Channel<string>,res: Channel<string>,changes: Channel<string>,running: bool) {
+    const until = Time.NowUs()+4000000;
+    while (panel.state.Busy() && Time.NowUs() < until) {
+        panel.state.Tick(req,res,changes,running);
+        Time.SleepMs(1);
+    }
+    Assert(!panel.state.Busy());
+    panel.Sync(Pages.Profiles);
+}
+
+fn fill(panel: Pages.Panel,name: string,port: string,udp: bool) {
+    Assert(panel.EditingFile());
+    Assert(panel.Input(Pages.Profiles,name));
+    if (udp) {
+        click(panel,898,199,false);
+        click(panel,938,355,false);
+    }
+    click(panel,460,282,false);
+    Assert(panel.Input(Pages.Profiles,"127.0.0.1"));
+    click(panel,853,282,false);
+    Assert(panel.Input(Pages.Profiles,port));
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    Assert(!FileSystem.exists("vpn233.local.json") && !FileSystem.exists(DIR));
+    const panel = Pages.New();
+    const state = panel.state;
+    state.Restore();
+    panel.Enter(Pages.Profiles);
+    const req: Channel<string> = Channel.Create(2);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    const worker = Workspace.Launch(req,res,state.generation);
+    Assert(!state.Busy() && !state.Ready());
+    click(panel,527,387,false);
+    Assert(panel.EditingFile() && state.Busy());
+    state.Tick(req,res,changes,false);
+    Assert(panel.Key(Pages.Profiles,27,false));
+    settle(panel,req,res,changes,false);
+    Assert(!panel.Modal() && !FileSystem.exists(DIR));
+
+    // A self-dial must fail validation before any file is created.
+    click(panel,655,386,false);
+    fill(panel,"Loop","7770",false);
+    click(panel,910,615,false);
+    Assert(state.failed && !state.Busy() && panel.EditingFile());
+    Assert(!FileSystem.exists(DIR) && !FileSystem.exists("vpn233.local.json"));
+    Assert(panel.Key(Pages.Profiles,27,false));
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const listener = ParseI64(address.Split(":")[1]);
+    const endpoint = Net.TcpListen("127.0.0.1:0");
+    const port = Net.LocalAddr(endpoint).Split(":")[1];
+    state.Settings("",listener,"rule",6,false);
+    settle(panel,req,res,changes,false);
+    click(panel,719,105,false);
+    fill(panel,"East",port,false);
+    click(panel,910,615,false);
+    Assert(!state.Ready() && state.Busy());
+    settle(panel,req,res,changes,false);
+    Assert(state.Ready() && !state.failed && !panel.Modal());
+    AssertEq(state.ActivePath(),EAST);
+    const original = FileSystem.read_text(EAST);
+    AssertEq(state.text,original);
+    AssertEq(state.kinds.Get("East"),"http");
+    Assert(!state.udp.Has("East"));
+
+    // A hand-authored file absent from the catalog is still protected.
+    const extra = "vpn233-profiles/Manual.yaml";
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextNewAtomic(extra,original),"ok")));
+    click(panel,719,105,false);
+    fill(panel,"Manual",port,true);
+    click(panel,910,615,false);
+    settle(panel,req,res,changes,false);
+    Assert(state.failed && panel.EditingFile());
+    AssertEq(FileSystem.read_text(extra),original);
+    AssertEq(state.ActivePath(),EAST);
+    panel.Key(Pages.Profiles,27,false);
+
+    const commands: Channel<int64> = Channel.Create(4);
+    const updates = Worker.Updates();
+    Net.Close(guard);
+    const gateway = Worker.LaunchLive(state.Initial(),commands,updates,changes);
+    Assert(!updates.Receive().StartsWith("error:"));
+    click(panel,719,105,true);
+    fill(panel,"West",port,true);
+    click(panel,910,615,true);
+    const until = Time.NowUs()+4000000;
+    var acknowledged = false;
+    while (state.Busy() && Time.NowUs() < until) {
+        state.Tick(req,res,changes,true);
+        if (!acknowledged) { AssertEq(state.ActivePath(),EAST); }
+        if (updates.Len() > 0) {
+            const packet = updates.Receive();
+            Assert(!packet.StartsWith("error:") && !packet.StartsWith("refused:"));
+            if (packet == "applied") {
+                AssertEq(Catalog.Load().paths.Len(),1);
+                state.Acknowledge(packet);
+                acknowledged = true;
+            }
+        }
+        Time.SleepMs(1);
+    }
+    Assert(acknowledged && !state.failed && !state.Busy());
+    Assert(panel.Sync(Pages.Profiles));
+    Assert(!panel.Modal() && state.udp.Has("West"));
+    AssertEq(state.ActivePath(),WEST);
+    AssertEq(state.kinds.Get("West"),"socks5");
+    const stored = FileSystem.read_text(WEST);
+    AssertEq(stored,state.text);
+    AssertEq(Catalog.Load().paths.Len(),2);
+    // The actual running gateway must now speak SOCKS5 to the new node.
+    const client = Net.TryTcpOpen(address,1000);
+    Assert(client > 0);
+    Net.SetTimeout(client,2000);
+    Net.TcpSend(client,"CONNECT demo.test:443 HTTP/1.1\r\n\r\n");
+    Net.TcpSetNonblocking(endpoint,true);
+    var peer = Net.TcpAccept(endpoint);
+    const due = Time.NowUs()+3000000;
+    while (peer < 0 && Time.NowUs() < due) {
+        Time.SleepMs(1);
+        peer = Net.TcpAccept(endpoint);
+    }
+    Assert(peer > 0);
+    Net.TcpSetNonblocking(peer,false);
+    Net.SetTimeout(peer,2000);
+    var greeting = "";
+    while (greeting.Len() < 6) {
+        const part = Net.TcpRecvHex(peer,1);
+        Assert(part.Len() == 2);
+        greeting += part;
+    }
+    AssertEq(greeting,"050100");
+    Net.Close(peer);
+    Net.Close(client);
+    commands.Send(Worker.Stop);
+    Assert(gateway.Join());
+    Net.Close(endpoint);
+    const restored = Workspace.New();
+    restored.Restore();
+    Assert(restored.Ready() && restored.udp.Has("West") && restored.ActivePath() == WEST);
+
+    // A refused activation leaves the new file available for a later retry.
+    click(panel,719,105,true);
+    fill(panel,"Later",port,false);
+    click(panel,910,615,true);
+    const pending = Time.NowUs()+3000000;
+    while (changes.Len() == 0 && Time.NowUs() < pending) {
+        state.Tick(req,res,changes,true);
+        Time.SleepMs(1);
+    }
+    Assert(changes.ReceiveOr("").Contains("Later"));
+    state.Acknowledge("refused:replacement port unavailable");
+    Assert(panel.Sync(Pages.Profiles));
+    Assert(!panel.Modal() && state.failed);
+    AssertEq(panel.editor.text,"vpn233-profiles/Later.yaml");
+    Assert(FileSystem.exists(panel.editor.text));
+    AssertEq(state.ActivePath(),WEST);
+    AssertEq(Catalog.Load().paths.Len(),2);
+
+    click(panel,615,106,false);
+    settle(panel,req,res,changes,false);
+    Assert(panel.EditingFile());
+    const canvas = UI.New(1000,660);
+    panel.DrawModal(canvas);
+    Assert(panel.Input(Pages.Profiles,"east"));
+    click(panel,411,208,false);
+    Assert(!state.Busy() && state.ActivePath() == WEST);
+    click(panel,916,607,false);
+    Assert(!panel.Modal() && state.Busy());
+    settle(panel,req,res,changes,false);
+    Assert(!state.failed && state.ActivePath() == EAST);
+    AssertEq(Catalog.Load().active,0);
+    state.Forget(0,false);
+    settle(panel,req,res,changes,false);
+    AssertEq(FileSystem.read_text(EAST),original);
+    AssertEq(FileSystem.read_text(WEST),stored);
+    req.Send("");
+    Assert(worker.Join());
+    Io.Println("Profile controls: cancel, atomic creation, no overwrite, live SOCKS5 switch, recovery and confirmed browse passed");
+}

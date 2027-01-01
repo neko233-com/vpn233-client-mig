@@ -1,0 +1,155 @@
+// Offline render of the real desktop. Never opens a window or reads a profile.
+import "../src/Desktop.wang" as Desktop;
+import "../src/Catalog.wang" as Catalog;
+import OperatingSystem;
+import FileSystem;
+import Png;
+import Checksum;
+import "../src/Monitor.wang" as Monitor;
+
+// Deterministic local samples for offline review of the rendering only.
+fn traffic(ui: Desktop.Session) {
+    ui.Begin();
+    const sender = Monitor.New();
+    const targets = ["video.example","media.example","cdn.example","docs.example","images.example","news.example","api.example","mail.example","assets.example","other.example"];
+    const routes = ["socks5 / Tokyo B","http / Sydney","DIRECT","http / London","http / Seoul"];
+    for i in 0..targets.Len() {
+        sender.Open(targets[i]+":443","http",routes[i%5],"MATCH",1000);
+    }
+    ui.Update(sender.Take(1000));
+    for i in 1..91 {
+        const n = i%10;
+        const k = (i*23+i/7*5)%97;
+        sender.Transfer(n,(3500+k*k*31)*(11-n),(22100+k*9150)*(10-n));
+        ui.Update(sender.Take((i+1)*1000));
+    }
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() <= 4);
+    const ui = Desktop.Model();
+    var populated = false;
+    var pool = false;
+    var timed = false;
+    var panel = "";
+    var dark = false;
+    for i in 2..args.Len() {
+        const flag = args.Get(i);
+        if (flag == "--dark" && !dark) { dark = true; }
+        else if ((flag == "--node-form" || flag == "--picker" || flag == "--restart" || flag == "--chart") && panel == "") { panel = flag; }
+        else if (flag == "--fixture" && !populated) { populated = true; }
+        else if (flag == "--timed" && !populated) { populated = true; timed = true; }
+        else if (flag == "--pool" && !populated) { populated = true; pool = true; }
+        else { Assert(false); }
+    }
+    ui.options.Set(dark,"info");
+    if (populated) {
+        const text = r#"proxies:
+  - {name: Tokyo A, type: http, server: localhost, port: 8111}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8112, udp: true}
+  - {name: Sydney, type: http, server: localhost, port: 8113}
+  - {name: Seoul, type: http, server: localhost, port: 8114}
+  - {name: Taipei, type: http, server: localhost, port: 8115}
+  - {name: London, type: http, server: localhost, port: 8116}
+  - {name: Singapore, type: http, server: localhost, port: 8117}
+  - {name: Hong Kong, type: http, server: localhost, port: 8118}
+  - {name: Unlisted, type: http, server: localhost, port: 8119}
+proxy-groups:
+  - {name: 线路选择, type: select, proxies: [自动轮询, Tokyo A, REJECT]}
+  - {name: 自动轮询, type: load-balance, strategy: round-robin, proxies: [Tokyo A, Tokyo B, Sydney, Seoul, Taipei, London, Singapore, Hong Kong]}
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,53/443)),Tokyo B
+  - DOMAIN-WILDCARD,*.blocked.test,REJECT
+  - DOMAIN-SUFFIX,example.org,Tokyo A
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IN-TYPE,HTTP/SOCKS,PROXY
+  - MATCH,线路选择
+"#;
+        ui.workspace.state.Open("fixture.yaml",text,"","127.0.0.1:10005,127.0.0.1:10006,127.0.0.1:10007");
+        Assert(ui.workspace.state.Ready());
+        ui.monitor.data.Log("Listening on 127.0.0.1:7770");
+        ui.monitor.data.Log("Reject ads.blocked.test:443 : DOMAIN-WILDCARD,*.blocked.test,REJECT");
+    }
+    if (args.Len() >= 2) {
+        const page = args.Get(1).ToInt();
+        Assert(page > 0 && page <= Catalog.PageCount);
+        ui.Select(page - 1);
+        if (timed) {
+            Assert(page == 2 || page == 10);
+            const p = ui.workspace;
+            const board = p.samples;
+            // No worker is launched: these samples exist in this preview only.
+            p.Choose(ui.page,270,false);
+            Assert(board.requests.ReceiveOr("") != "");
+            const key = ToString(board.generation)+"\t";
+            const delays = ["135","32","209","43","38","-1","88","66","11000"];
+            const names = p.state.names.Split("\n");
+            for i in 0..names.Len() { board.results.Send(key+names[i]+"\t"+delays[i]); }
+            board.results.Send(key+"done");
+            Assert(p.Measurements(ui.page));
+        }
+        if (page == 5 && (populated || panel == "--chart")) {
+            traffic(ui);
+            ui.running = true;
+            if (panel == "--chart") { ui.Click(918,195); panel = ""; }
+        }
+        if (page == 11 && populated) {
+            ui.Begin();
+            ui.running = true;
+            if (panel == "--restart") {
+                AssertEq(ui.Click(775,340),"");
+                panel = "";
+            }
+        }
+        if (pool) {
+            Assert(page == 2 || page == 10);
+            ui.Select(1);
+            ui.workspace.Choose(1,ui.workspace.Hit(1,275,249),false);
+            AssertEq(ui.workspace.Hit(1,500,175),0);
+            ui.Select(page-1);
+        }
+    }
+    if (panel != "") {
+        Assert(ui.page == 6 && !populated && (panel == "--node-form" || panel == "--picker"));
+        const p = ui.workspace;
+        if (panel == "--node-form") {
+            p.Choose(6,p.Hit(6,720,105),false);
+            Assert(p.Input(6,"香港专线"));
+            p.Choose(6,p.Hit(6,898,199),false);
+            p.Choose(6,p.Hit(6,460,282),false);
+            Assert(p.Input(6,"127.0.0.1"));
+            p.Choose(6,p.Hit(6,853,282),false);
+            Assert(p.Input(6,"17780"));
+            p.Choose(6,p.Hit(6,938,355),false);
+        } else {
+            p.Choose(6,p.Hit(6,616,105),false);
+            const req: Channel<string> = Channel.Create(1);
+            const res: Channel<string> = Channel.Create(1);
+            const changes: Channel<string> = Channel.Create(1);
+            ui.Advance(req,res,changes,false);
+            AssertEq(req.ReceiveOr(""),"L");
+            res.Send("vpn233-profiles/东京.yaml\nvpn233-profiles/香港专线.yaml\nvpn233-profiles/work/client.yml");
+            ui.Advance(req,res,changes,false);
+            Assert(p.Sync(6));
+            p.Choose(6,p.Hit(6,400,248),false);
+        }
+        Assert(p.EditingFile() && !p.state.Busy());
+    }
+    const c = ui.Draw();
+    // Compare palette-independent pixel indices to catch palette-only skins.
+    Io.Println(Checksum.crc32(c.pixels));
+    if (args.Len() == 0) { return; }
+    const rgba = Bytes.New(c.width * c.height * 4);
+    for i in 0..c.pixels.Len() {
+        const rgb = c.colors[c.pixels[i] as int32];
+        rgba[i*4] = rgb/65536;
+        rgba[i*4 + 1] = (rgb/256)%256;
+        rgba[i*4 + 2] = rgb%256;
+        rgba[i*4 + 3] = 255;
+    }
+    const encoded = Png.encode_rgba8(rgba, 0, c.width, c.height, c.width*4, 4000000);
+    Assert(encoded.ok);
+    const result = FileSystem.write_byte_buf_new_atomic_result(args.Get(0), encoded.data);
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+}

@@ -1,0 +1,75 @@
+version = 1
+
+[tasks.restore]
+desc = "Restore and verify locked UI source ZIPs"
+cmds = ["pwsh -NoProfile -File scripts/restore-frameworks.ps1"]
+
+[tasks.check]
+deps = ["restore"]
+desc = "Check CLI, desktop, formatting and VM tests"
+cmds = [
+    "wang format --check src",
+    "wang format --check tests",
+    "wang format --check examples/WidgetGallery",
+    "wang check examples/WidgetGallery/src/Window.wang",
+    "wang run examples/WidgetGallery",
+    "wang run examples/WidgetGallery/Retro",
+    "wang check .",
+    "wang check src/SecureMain.wang",
+    "wang check src/Fetch.wang",
+    "wang check src/Window.wang",
+    "wang check tests/WorkspaceSmoke.wang",
+    "wang check tests/ProfileFilesSmoke.wang",
+    "wang check tests/LocalProfileSmoke.wang",
+    "wang check tests/ProcessSmoke.wang",
+    "wang check tests/ProcessWindowSmoke.wang",
+    "wang check tests/TrafficSmoke.wang",
+    "wang check tests/DisplaySmoke.wang",
+    "wang check tests/DisplayAppSmoke.wang",
+    "wang check tests/SwitchSmoke.wang",
+    "wang check tests/ForwardSmoke.wang",
+    "wang check tests/LatencySmoke.wang",
+    "wang check tests/NodeTimingSmoke.wang",
+    "wang check tests/UdpSmoke.wang",
+    "wang check tests/RuleSmoke.wang",
+    "wang check tests/PoolSmoke.wang",
+    "wang check tests/DnsSmoke.wang",
+    "wang check tests/StallSmoke.wang",
+    "wang run . -- check examples/groups.yaml",
+    "wang test src --strict --quiet",
+]
+
+[tasks.build]
+desc = "Build the native command line proxy"
+cmds = ["wang build-bin . -o build/cli"]
+
+[tasks.desktop]
+deps = ["restore"]
+desc = "Build the Windows x64 GUI client, portable ZIP and SHA-256"
+cmds = ["pwsh -NoProfile -File scripts/build-windows.ps1"]
+
+[tasks.native]
+desc = "Native Windows x64 or macOS arm64 gate"
+cmds = ["pwsh -NoProfile -File scripts/check-desktop.ps1"]
+
+[tasks.fetch]
+desc = "Build the native HTTPS import tool"
+cmds = ["wang build-bin src/Fetch.wang -o build/fetch"]
+
+[tasks.macos]
+deps = ["restore"]
+desc = "Build Apple Silicon app bundle, ZIP, SHA-256 and secure CLI"
+cmds = ["pwsh -NoProfile -File scripts/build-macos.ps1"]
+
+[tasks.gallery]
+deps = ["restore"]
+desc = "Build the independent Windows control gallery"
+cmds = ["wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o build/gallery"]
+
+[tasks.windows-smoke]
+deps = ["restore"]
+desc = "Commit eleven pages and map interaction frames (Windows x64 only)"
+cmds = [
+    "wang build-bin tests/WindowSmoke.wang -o build/window-smoke",
+    "pwsh -NoProfile -Command ./build/window-smoke/vpn233.exe",
+]

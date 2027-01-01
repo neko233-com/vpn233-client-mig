@@ -1,0 +1,168 @@
+import Canvas;
+import "FontData.wang" as Data;
+
+// Keep the theme's first 32 entries. The other 224 are 16 ramps, each with
+// 14 intermediate shades. Opaque and transparent pixels keep their indices.
+fn mix(a: int32, b: int32, n: int32) -> int32 {
+    return (a*(15-n) + b*n + 7)/15;
+}
+
+pub fn Shade(ink: int32, bg: int32, level: int32) -> int32 {
+    if (level <= 0 || ink == bg) { return bg; }
+    if (level >= 15) { return ink; }
+    var ramp = 0;
+    if (ink == 2) {
+        if (bg == 0) { ramp = 15; }
+        if (bg == 5) { ramp = 2; }
+        if (bg == 13) { ramp = 13; }
+    } else if (ink == 3) {
+        ramp = 1;
+        if (bg == 5 || bg == 0) { ramp = 3; }
+        if (bg == 13) { ramp = 14; }
+    } else if (ink == 1) {
+        if (bg == 6 || bg == 7 || bg == 8) { ramp = bg + 4; }
+        else { return 31 + 15 - level; }
+    } else if (ink == 6) {
+        ramp = 4;
+        if (bg == 13) { ramp = 5; }
+    } else if (ink >= 7 && ink <= 10) {
+        ramp = ink - 1;
+    } else {
+        if (level >= 8) { return ink; }
+        return bg;
+    }
+    return 31 + ramp*14 + level;
+}
+
+fn size(px: int32, bold: bool) -> int32 {
+    if (bold) {
+        if (px <= 13) { return 13; }
+        if (px <= 14) { return 14; }
+        if (px <= 18) { return 16; }
+        return 20;
+    }
+    if (px < 11) { return 11; }
+    if (px > 14) { return 14; }
+    return px;
+}
+
+fn slot(ch: string) -> int32 {
+    const index = Data.Alphabet().IndexOf(ch) as int32;
+    if (index < 0) { return Data.Alphabet().IndexOf("□") as int32; }
+    return index;
+}
+
+pub fn Width(text: string, px: int32, bold: bool) -> int32 {
+    const em = size(px, bold);
+    var width = 0;
+    for i in 0..text.Len() {
+        width += Data.Advance(slot(text.Substr(i,1)), em, bold);
+    }
+    return width;
+}
+
+pub fn Clip(text: string, width: int32, px: int32, bold: bool) -> string {
+    if (width <= 0) { return ""; }
+    const em = size(px,bold);
+    var used = 0;
+    var stop = 0;
+    for i in 0..text.Len() {
+        used += Data.Advance(slot(text.Substr(i,1)), em, bold);
+        if (used <= width-em) { stop += 1; }
+        if (used > width) {
+            if (width < em) { return ""; }
+            return text.Substr(0,stop) + "…";
+        }
+    }
+    return text;
+}
+
+class Painter {
+    c: Canvas.Canvas;
+
+    fn Prepare() {
+        while (self.c.colors.Len() < 256) { self.c.colors.Push(self.c.colors[1]); }
+        const back = [1,1,5,5,1,13,1,1,1,1,6,7,8,13,13,0];
+        const front = [2,3,2,3,6,6,7,8,9,10,1,1,1,2,3,2];
+        for i in 0..16 {
+            const a = self.c.colors[back[i]];
+            const b = self.c.colors[front[i]];
+            for n in 1..15 {
+                const red = mix(a/65536, b/65536, n);
+                const green = mix(a/256%256, b/256%256, n);
+                const blue = mix(a%256, b%256, n);
+                self.c.colors[31+i*14+n] = red*65536 + green*256 + blue;
+            }
+        }
+        self.c.font = Data.Masks();
+    }
+
+    fn Draw(x: int32, y: int32, text: string, ink: int32, px: int32, bold: bool) {
+        const em = size(px,bold);
+        const stride = (em + 2 + em%2)/2;
+        const start = Data.Offset(em,bold);
+        const pixels = self.c.pixels;
+        const mask = self.c.font;
+        const w = self.c.width;
+        var left = x;
+        const top = y + (px-em)/2;
+        for i in 0..text.Len() {
+            if (left >= w) { break; }
+            const glyph = slot(text.Substr(i,1));
+            const offset = start + glyph*(em+2)*stride;
+            if (glyph != 0 && left >= -em-1) {
+                for dy in 0..(em+2) {
+                    const row = top+dy-1;
+                    if (row >= 0 && row < self.c.height) {
+                        const source = offset + dy*stride;
+                        const dest = row*w;
+                        for k in 0..stride {
+                            const pair = mask[source+k] as int32;
+                            if (pair != 0) {
+                                const col = left-1+k*2;
+                                if (pair >= 16 && col >= 0 && col < w) {
+                                    pixels[dest+col] = Shade(ink, pixels[dest+col] as int32, pair/16);
+                                }
+                                if (pair%16 != 0 && col >= -1 && col+1 < w) {
+                                    pixels[dest+col+1] = Shade(ink, pixels[dest+col+1] as int32, pair%16);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            left += Data.Advance(glyph, em, bold);
+        }
+    }
+}
+
+pub fn Init(c: Canvas.Canvas) {
+    const pen = new Painter { c:c };
+    pen.Prepare();
+}
+
+pub fn Text(c: Canvas.Canvas, x: int32, y: int32, text: string, ink: int32, px: int32, bold: bool) {
+    if (ink < 0 || ink > 31 || x >= c.width || y >= c.height || y < -32 || px <= 0) { return; }
+    const pen = new Painter { c:c };
+    pen.Draw(x,y,text,ink,px,bold);
+}
+
+@Test
+fn MetricsAndCoverage() {
+    const c = Canvas.New(80,32);
+    Init(c);
+    Assert(c.colors.Len() == 256);
+    Assert(Width("香港",14,false) == 28);
+    Assert(Width("i",14,false) < Width("W",14,false));
+    Assert(Clip("香港日本",42,14,false) == "香港…");
+    Assert(Clip("香港日本",56,14,false) == "香港日本");
+    Assert(Clip("香港日本",13,14,false) == "");
+    Text(c,0,0,"香港日本",2,14,false);
+    Text(c,-7,28,"中文",2,13,true);
+    Text(c,72,-6,"中",2,14,false);
+    var soft = 0;
+    for i in 0..c.pixels.Len() {
+        if (c.pixels[i] >= 32) { soft += 1; }
+    }
+    Assert(soft > 50);
+}

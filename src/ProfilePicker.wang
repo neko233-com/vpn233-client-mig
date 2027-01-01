@@ -1,0 +1,357 @@
+// Pure presentation state over a single worker-provided directory snapshot.
+// No file opens or directory traversal happen in event or paint callbacks.
+import Canvas;
+import Controls;
+import "Appearance.wang" as UI;
+import "Catalog.wang" as Catalog;
+
+const PREFIX = "vpn233-profiles/";
+const PAGE = 7;
+const FIRST = 620;
+const ROW = 38;
+pub const CANCEL = 600;
+const REFRESH = 601;
+const CREATE = 602;
+const FILTER = 603;
+const CLEAR = 604;
+const PREV = 605;
+const NEXT = 606;
+const CONFIRM = 607;
+
+fn search() -> UI.Box { return UI.Bounds(242,143,518,34); }
+fn clear() -> UI.Box { return UI.Bounds(770,143,90,34); }
+fn refresh() -> UI.Box { return UI.Bounds(870,143,90,34); }
+fn create() -> UI.Box { return UI.Bounds(850,101,110,32); }
+fn cancel() -> UI.Box { return UI.Bounds(749,592,88,32); }
+fn confirm() -> UI.Box { return UI.Bounds(847,592,113,32); }
+fn previous() -> UI.Box { return UI.Bounds(780,460,86,30); }
+fn next() -> UI.Box { return UI.Bounds(874,460,86,30); }
+fn rows() -> UI.Box { return UI.Bounds(242,187,718,ROW*PAGE); }
+
+fn center(c: Canvas.Canvas,x: int32,y: int32,title: string,ink: int32,px: int32,bold: bool) {
+    UI.Text(c,x-UI.Width(title,px,bold)/2,y,title,ink,px,bold);
+}
+
+fn button(c: Canvas.Canvas,box: UI.Box,title: string,enabled: bool,primary: bool) {
+    if (enabled) { box.Button(c,title,primary); return; }
+    c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,7);
+    center(c,box.x+box.w/2,box.y+(box.h-13)/2,title,UI.Muted,13,false);
+}
+
+// A 256-character path fits in five 16px lines. Only compact rows are
+// ellipsized, not this confirmation text or the value handed to the caller.
+fn pathText(c: Canvas.Canvas,path: string) {
+    var first = 0;
+    var width = 0;
+    var y = 503;
+    for i in 0..path.Len() {
+        const step = UI.Width(path.Substr(i,1),12,false);
+        if (width+step > 712) {
+            UI.Text(c,244,y,path.Substr(first,i-first),UI.Ink,12,false);
+            first = i;
+            width = 0;
+            y += 16;
+        }
+        width += step;
+    }
+    UI.Text(c,244,y,path.Substr(first,path.Len()-first),UI.Ink,12,false);
+}
+
+pub class Picker {
+    private entries: List<string>;
+    private matches: List<int32>;
+    private query: Controls.Editor;
+    private error: string;
+    private offset: int32;
+    private selected: int32;
+    private refreshing: bool;
+
+    fn filter() {
+        self.offset = 0;
+        self.selected = -1;
+        self.matches.Clear();
+        const key = self.query.text.Trim().ToLower();
+        for i in 0..self.entries.Len() {
+            const path = self.entries.Get(i);
+            if (key == "" || path.Substr(PREFIX.Len(),path.Len()-PREFIX.Len()).ToLower().Contains(key)) {
+                self.matches.Push(i);
+            }
+        }
+    }
+
+    pub fn Load(entries: string) {
+        self.entries.Clear();
+        self.error = "";
+        self.refreshing = false;
+        self.query.Set("");
+        self.query.Focus(true);
+        if (entries == "!unavailable" || entries == "!limit") { self.error = entries; }
+        else if (entries != "") {
+            for path in entries.Split("\n") {
+                if (self.entries.Len() >= 256) { self.error = "!limit"; break; }
+                if (!path.StartsWith(PREFIX) || path.Contains("\\") || !Catalog.ValidPath(path)) {
+                    self.error = "!unavailable";
+                    break;
+                }
+                self.entries.Push(path);
+            }
+            if (self.error != "") { self.entries.Clear(); }
+        }
+        self.filter();
+    }
+
+    pub fn Hit(x: int32,y: int32) -> int32 {
+        if (cancel().Contains(x,y)) { return CANCEL; }
+        if (self.refreshing) { return 0; }
+        if (refresh().Contains(x,y)) { return REFRESH; }
+        if (create().Contains(x,y)) { return CREATE; }
+        if (search().Contains(x,y)) { return FILTER; }
+        if (self.query.text != "" && clear().Contains(x,y)) { return CLEAR; }
+        if (self.offset > 0 && previous().Contains(x,y)) { return PREV; }
+        if (self.offset+PAGE < self.matches.Len() && next().Contains(x,y)) { return NEXT; }
+        if (self.selected >= 0 && confirm().Contains(x,y)) { return CONFIRM; }
+        const row = rows().RowAt(x,y,ROW);
+        if (row >= 0 && self.offset+row < self.matches.Len()) { return FIRST+row; }
+        return 0;
+    }
+
+    pub fn Page(delta: int32) {
+        if (self.refreshing || delta == 0) { return; }
+        var offset = self.offset;
+        if (delta > 0 && self.offset+PAGE < self.matches.Len()) { offset += PAGE; }
+        if (delta < 0 && self.offset > 0) { offset -= PAGE; }
+        if (offset == self.offset) { return; }
+        self.offset = offset;
+        self.selected = -1;
+        self.query.Focus(false);
+    }
+
+    pub fn Choose(id: int32) -> string {
+        if (id == CANCEL) { self.selected = -1; return "cancel"; }
+        if (self.refreshing) { return ""; }
+        if (id == REFRESH) {
+            self.selected = -1;
+            self.refreshing = true;
+            return "refresh";
+        }
+        if (id == CREATE) { self.selected = -1; return "create"; }
+        if (id == FILTER || id == CLEAR) {
+            self.query.Focus(true);
+            self.selected = -1;
+            if (id == CLEAR) { self.query.Set(""); self.filter(); }
+        }
+        if (id == PREV) { self.Page(-1); }
+        if (id == NEXT) { self.Page(1); }
+        if (id >= FIRST && id < FIRST+PAGE && self.offset+id-FIRST < self.matches.Len()) {
+            self.query.Focus(false);
+            self.selected = self.offset+id-FIRST;
+        }
+        if (id == CONFIRM && self.selected >= 0 && self.selected < self.matches.Len()) {
+            return self.entries.Get(self.matches.Get(self.selected));
+        }
+        return "";
+    }
+
+    pub fn Input(value: string) -> bool {
+        if (self.refreshing || !self.query.Input(value)) { return false; }
+        self.filter();
+        return true;
+    }
+
+    pub fn Key(vk: int32) -> string {
+        if (vk == 27) { return self.Choose(CANCEL); }
+        if (self.refreshing) { return ""; }
+        if (vk == 116) { return self.Choose(REFRESH); }
+        if (vk == 13) { return self.Choose(CONFIRM); }
+        if (vk == 9) {
+            self.query.Focus(!self.query.focused);
+            self.selected = -1;
+        } else if (vk == 33) { self.Page(-1); }
+        else if (vk == 34) { self.Page(1); }
+        else if ((vk == 38 || vk == 40) && self.matches.Len() > 0) {
+            self.query.Focus(false);
+            if (self.selected < 0) { self.selected = self.offset; }
+            else if (vk == 38 && self.selected > 0) { self.selected -= 1; }
+            else if (vk == 40 && self.selected+1 < self.matches.Len()) { self.selected += 1; }
+            self.offset = (self.selected/PAGE)*PAGE;
+        } else if (self.query.Key(vk)) {
+            if (vk == 8 || vk == 46) { self.filter(); }
+        }
+        return "";
+    }
+
+    fn empty(c: Canvas.Canvas,loading: bool) {
+        var title = "还没有本地配置";
+        var hint = "将 YAML 文件放入 vpn233-profiles/ 后刷新，或点击右上角新建节点。";
+        var icon = "layers";
+        if (loading) {
+            icon = "refresh";
+            title = "正在读取文件列表";
+            hint = "只列出 YAML 文件名，不读取配置内容。";
+        } else if (self.error == "!unavailable") {
+            title = "无法读取文件列表";
+            hint = "请检查 vpn233-profiles/ 目录权限，或取消后手动填写文件路径。";
+        } else if (self.error == "!limit") {
+            title = "目录内容过多";
+            hint = "请精简目录后刷新，或取消后手动填写文件路径。";
+        } else if (self.entries.Len() > 0) {
+            icon = "search";
+            title = "没有匹配的配置";
+            hint = "更换关键词或清空搜索条件后再试。";
+        }
+        c.Rect(582,257,38,38,UI.BlueTint,12);
+        UI.Icon(c,593,268,icon,UI.Accent);
+        center(c,601,311,title,UI.Ink,16,true);
+        center(c,601,341,hint,UI.Muted,13,false);
+    }
+
+    fn list(c: Canvas.Canvas) {
+        for i in 0..PAGE {
+            const pos = self.offset+i;
+            if (pos >= self.matches.Len()) { break; }
+            const b = rows().Row(i,ROW);
+            const path = self.entries.Get(self.matches.Get(pos));
+            const relative = path.Substr(PREFIX.Len(),path.Len()-PREFIX.Len());
+            const selected = pos == self.selected;
+            if (selected) {
+                c.Rect(b.x,b.y+1,b.w,b.h-2,UI.BlueTint,7);
+                UI.Icon(c,932,b.y+11,"check",UI.Accent);
+            } else if (i > 0 && self.selected != pos-1) {
+                c.Rect(253,b.y,696,1,UI.Border,0);
+            }
+            var ink = UI.Muted;
+            if (selected) { ink = UI.Accent; }
+            UI.Icon(c,254,b.y+11,"layers",ink);
+            UI.Text(c,281,b.y+12,UI.Clip(relative,636,13,selected),UI.Ink,13,selected);
+        }
+        const size = self.matches.Len();
+        const pages = (size+PAGE-1)/PAGE;
+        UI.Text(c,244,469,"共 "+ToString(size)+" 个文件    第 "+ToString(self.offset/PAGE+1)+" / "+ToString(pages)+" 页",UI.Muted,12,false);
+        if (pages > 1) {
+            button(c,previous(),"上一页",self.offset > 0,false);
+            button(c,next(),"下一页",self.offset+PAGE < size,false);
+        }
+    }
+
+    pub fn Draw(c: Canvas.Canvas,busy: bool) {
+        const loading = busy || self.refreshing;
+        const selected = !loading && self.selected >= 0;
+        // Erase the underlying toolbar at the card's rounded corners.
+        c.Rect(224,88,754,552,UI.Background,0);
+        UI.Bounds(224,88,754,552).Card(c);
+        UI.Section(c,242,104,"layers","选择本地配置",UI.Accent,UI.BlueTint);
+        UI.Text(c,385,111,PREFIX,UI.Muted,13,false);
+        button(c,create(),"新建节点",!loading,false);
+        search().Edit(c,self.query,"搜索文件名或路径");
+        button(c,clear(),"清空",!loading && self.query.text != "",false);
+        button(c,refresh(),"刷新",!loading,false);
+        if (loading || self.matches.Len() == 0) { self.empty(c,loading); }
+        else { self.list(c); }
+        c.Rect(242,496,718,1,UI.Border,0);
+        if (selected) { pathText(c,self.entries.Get(self.matches.Get(self.selected))); }
+        else if (!loading && self.matches.Len() > 0) {
+            UI.Text(c,244,513,"选择文件后，可在这里核对完整路径。",UI.Muted,12,false);
+        }
+        UI.Text(c,244,602,"↑ ↓ 选择    Enter 确认    Esc 取消",UI.Muted,12,false);
+        cancel().Button(c,"取消",false);
+        button(c,confirm(),"导入并使用",selected,true);
+    }
+}
+
+pub fn New() -> Picker {
+    const p = new Picker { entries:List.New(), matches:List.New(), query:Controls.NewEditor(128),
+        error:"", offset:0, selected:-1, refreshing:false };
+    p.query.Focus(true);
+    return p;
+}
+
+@Test
+fn PickerRequiresAnExplicitChoice() {
+    const p = New();
+    const file = PREFIX+"节点/东京 A.YAML";
+    p.Load(PREFIX+"a.yml\n"+file);
+    AssertEq(p.Key(13),"");
+    AssertEq(p.Hit(911,608),0);
+    AssertEq(p.Choose(CONFIRM),"");
+    AssertEq(p.Hit(243,186),0);
+    AssertEq(p.Hit(960,210),0);
+    AssertEq(p.Hit(440,264),0);
+    AssertEq(p.Choose(p.Hit(400,248)),"");
+    AssertEq(p.Choose(p.Hit(400,248)),"");
+    AssertEq(p.Choose(p.Hit(911,608)),file);
+    AssertEq(p.Choose(p.Hit(400,160)),"");
+    Assert(p.Input("东京 a"));
+    AssertEq(p.matches.Len(),1);
+    AssertEq(p.Key(13),"");
+    AssertEq(p.Key(40),"");
+    AssertEq(p.Key(13),file);
+    AssertEq(p.Choose(p.Hit(815,160)),"");
+    AssertEq(p.matches.Len(),2);
+    AssertEq(p.Key(13),"");
+    Assert(p.Input("missing"));
+    AssertEq(p.matches.Len(),0);
+    AssertEq(p.Hit(400,210),0);
+    AssertEq(p.Key(27),"cancel");
+    AssertEq(p.Choose(p.Hit(920,118)),"create");
+}
+
+@Test
+fn PickerPagingAndRefreshResetSelection() {
+    const p = New();
+    const entries: List<string> = List.New();
+    for i in 0..15 { entries.Push(PREFIX+ToString(i)+".yml"); }
+    p.Load(entries.Join("\n"));
+    AssertEq(p.Hit(816,476),0);
+    AssertEq(p.Choose(p.Hit(924,476)),"");
+    AssertEq(p.offset,7);
+    AssertEq(p.Key(40),"");
+    AssertEq(p.Key(13),entries.Get(7));
+    p.Key(38);
+    AssertEq(p.offset,0);
+    AssertEq(p.Key(13),entries.Get(6));
+    p.Page(1);
+    AssertEq(p.Choose(CONFIRM),"");
+    p.Key(34);
+    AssertEq(p.offset,14);
+    AssertEq(p.Hit(924,476),0);
+    AssertEq(p.Hit(400,248),0);
+    p.Choose(p.Hit(400,210));
+    AssertEq(p.Key(13),entries.Get(14));
+    AssertEq(p.Choose(p.Hit(913,160)),"refresh");
+    AssertEq(p.Key(13),"");
+    AssertEq(p.Hit(400,210),0);
+    AssertEq(p.Choose(p.Hit(787,609)),"cancel");
+    p.Load(PREFIX+"other.YML");
+    AssertEq(p.Key(13),"");
+    AssertEq(p.offset,0);
+    p.Key(40);
+    AssertEq(p.Key(13),PREFIX+"other.YML");
+}
+
+@Test
+fn PickerEmptyErrorsAndCompletePath() {
+    const p = New();
+    const c = UI.New(1000,660);
+    const d = UI.Themed(1000,660,true);
+    for entries in ["", "!unavailable", "!limit", "outside.yaml", PREFIX+"../x.yaml", PREFIX+"a.txt"] {
+        p.Load(entries);
+        AssertEq(p.Hit(400,210),0);
+        AssertEq(p.Key(13),"");
+        AssertEq(p.Choose(p.Hit(787,609)),"cancel");
+        p.Draw(c,false);
+    }
+    var name = PREFIX;
+    while (name.Len() < 251) { name += "中"; }
+    name += ".yaml";
+    p.Load(name);
+    p.Choose(p.Hit(400,210));
+    p.Draw(c,true);
+    p.Draw(c,false);
+    p.Draw(d,false);
+    AssertEq(p.Key(13),name);
+    AssertEq(p.Hit(911,608),CONFIRM);
+    AssertEq(p.Hit(960,610),0);
+    AssertEq(p.Hit(911,624),0);
+    AssertEq(p.Key(116),"refresh");
+    Assert(!p.Input("a"));
+}

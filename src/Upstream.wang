@@ -1,0 +1,540 @@
+import Binary;
+import Uri;
+
+// Produce the wire address, not a lossy conversion of an arbitrary hostname.
+fn ipv4(host: string) -> bytes {
+    if (host.Len() < 7 || host.Len() > 15) { return Bytes.New(0); }
+    const fields = host.Split(".");
+    if (fields.Len() != 4) { return Bytes.New(0); }
+    const result = Bytes.New(4);
+    var i: int32 = 0;
+    while (i < 4) {
+        const octet = Bytes.FromString(fields[i]);
+        if (octet.Len() == 0 || octet.Len() > 3 || (octet.Len() > 1 && octet[0] == 48)) {
+            return Bytes.New(0);
+        }
+        var n: int32 = 0;
+        var j: int32 = 0;
+        while (j < octet.Len()) {
+            const c = octet[j] as int32;
+            if (c < 48 || c > 57) { return Bytes.New(0); }
+            n = n * 10 + c - 48;
+            j += 1;
+        }
+        if (n > 255) { return Bytes.New(0); }
+        result[i] = n;
+        i += 1;
+    }
+    return result;
+}
+
+fn addressBytes(host: string) -> bytes {
+    if (host.Len() == 0 || host.Len() > 254 || host.Contains("/") || host.Contains("?") ||
+    host.Contains("#") || host.Contains("[") || host.Contains("]")) { return Bytes.New(0); }
+    if (host.Contains(":")) {
+        // Uri.origin expands :: and IPv4 tails into eight fixed-width words.
+        const v6 = Uri.origin("http://[{host}]", 54);
+        if (!v6.ok || v6.host.Len() != 41) { return Bytes.New(0); }
+        return Crypto.HexDecodeBytes(v6.host.Substr(1, 39).Replace(":", ""));
+    }
+    const ip = ipv4(host);
+    if (ip.Len() == 4) { return ip; }
+    if (!Uri.origin("http://" + host, 261).ok) { return Bytes.New(0); }
+    const name = Bytes.FromString(host);
+    const domain = Bytes.New(name.Len() + 1);
+    domain[0] = name.Len();
+    for i in 0..name.Len() {
+        domain[i + 1] = name[i] as int32;
+    }
+    return domain;
+}
+
+// Pending owns exactly one descriptor until Take or Close. No reads are
+// attempted before open promotion or beyond the current protocol frame.
+const DEAD = -1;
+const OPENING = 0;
+const READY = 1;
+const HELLO = 2;
+const METHOD = 3;
+const COMMAND = 4;
+const PREFIX = 5;
+const DOMAIN_SIZE = 6;
+const BOUND = 7;
+const HTTP_SEND = 8;
+const HTTP_STATUS = 9;
+const HTTP_HEADER = 10;
+
+pub class Pending {
+    peer: bytes;
+    private fd: int64;
+    private stage: int32;
+    private until: int64;
+    private request: bytes;
+    private reply: bytes;
+    private server: bytes;
+    private at: int32;
+    private size: int32;
+    private received: int32;
+    private matched: int32;
+
+    pub fn Close() {
+        if (self.fd > 0) { Net.Close(self.fd); self.fd = -1; }
+        self.stage = DEAD;
+    }
+
+    pub fn Take() -> int64 {
+        if (self.stage != READY) { return -1; }
+        const fd = self.fd;
+        self.fd = -1;
+        self.stage = DEAD;
+        return fd;
+    }
+
+    fn stop() -> int32 {
+        self.Close();
+        return -1;
+    }
+
+    fn frame(next: int32, n: int32) {
+        self.stage = next;
+        self.at = 0;
+        self.size = n;
+    }
+
+    fn connected() {
+        if (self.request.Len() == 0) { self.stage = READY; return; }
+        // UDP ASSOCIATE has a single 1 s deadline from BeginAssociate.
+        if (self.server.Len() == 0) { self.until = Time.NowUs()+5000000; }
+        if (self.request[0] == 5) {
+            self.reply[0] = 5;
+            self.reply[1] = 1;
+            self.reply[2] = 0;
+            self.frame(HELLO,3);
+        } else { self.frame(HTTP_SEND,self.request.Len() as int32); }
+    }
+
+    fn socks() -> bool {
+        const data = self.reply;
+        if (self.stage == HELLO) { self.frame(METHOD,2); }
+        else if (self.stage == METHOD) {
+            if (data[0] != 5 || data[1] != 0) { return false; }
+            self.frame(COMMAND,self.request.Len() as int32);
+        } else if (self.stage == COMMAND) { self.frame(PREFIX,4); }
+        else if (self.stage == PREFIX) {
+            if (data[0] != 5 || data[1] != 0 || data[2] != 0) { return false; }
+            if (data[3] == 1) { self.frame(BOUND,6); }
+            else if (self.server.Len() != 0) { return false; }
+            else if (data[3] == 4) { self.frame(BOUND,18); }
+            else if (data[3] == 3) { self.frame(DOMAIN_SIZE,1); }
+            else { return false; }
+        } else if (self.stage == DOMAIN_SIZE) {
+            if (data[0] == 0) { return false; }
+            self.frame(BOUND,(data[0] as int32)+2);
+        } else if (self.stage == BOUND) {
+            if (self.server.Len() != 0) {
+                // Never send UDP to a third-party address returned by a relay.
+                if (data[4] == 0 && data[5] == 0) { return false; }
+                var wildcard = true;
+                var same = true;
+                for i in 0..4 {
+                    if (data[i] != 0) { wildcard = false; }
+                    if (data[i] != self.server[i]) { same = false; }
+                }
+                if (!wildcard && !same) { return false; }
+                if (!Binary.copy(self.peer,0,self.server,0,4) || !Binary.copy(self.peer,4,data,4,2)) { return false; }
+            }
+            self.stage = READY;
+        } else { return false; }
+        return true;
+    }
+
+    fn http() -> bool {
+        if (self.stage == HTTP_SEND) { self.frame(HTTP_STATUS,13); return true; }
+        const data = self.reply;
+        if (self.stage == HTTP_STATUS) {
+            for i in 0..13 { if (data[i] > 127) { return false; } }
+            const head = data.Slice(0,13).AsString();
+            if (!head.StartsWith("HTTP/1.1 2") && !head.StartsWith("HTTP/1.0 2")) { return false; }
+            if (data[10] < 48 || data[10] > 57 || data[11] < 48 || data[11] > 57) { return false; }
+            if (data[12] != 32 && data[12] != 13) { return false; }
+            self.received = 13;
+            if (data[12] == 13) { self.matched = 1; }
+        } else {
+            const c = data[0] as int32;
+            self.received += 1;
+            if (self.matched == 1 || self.matched == 3) {
+                if (c != 10) { return false; }
+                self.matched += 1;
+            } else if (c == 13) { self.matched += 1; }
+            else {
+                if ((c < 32 && c != 9) || c == 127) { return false; }
+                self.matched = 0;
+            }
+            if (self.matched == 4) { self.stage = READY; return true; }
+            if (self.received >= 16384) { return false; }
+        }
+        self.frame(HTTP_HEADER,1);
+        return true;
+    }
+
+    // At most one zero-wait connect check plus 128 bounded I/O windows.
+    // A peer that dribbles bytes cannot block any other connection.
+    pub fn Advance() -> int32 {
+        if (self.stage == DEAD || self.stage == READY) { return self.stage; }
+        if (Time.NowUs() >= self.until) { return self.stop(); }
+        if (self.stage == OPENING) {
+            const promoted = Net.TryTcpOpenFinish(self.fd);
+            if (promoted == 0) { return 0; }
+            if (promoted != 1) { return self.stop(); }
+            self.connected();
+            if (self.stage == READY) { return 1; }
+        }
+        for i in 0..128 {
+            if (Time.NowUs() >= self.until) { return self.stop(); }
+            const needed = self.size-self.at;
+            var n = 0;
+            if (self.stage == COMMAND || self.stage == HTTP_SEND) {
+                n = Net.TryTcpSendWindow(self.fd,self.request,self.at,needed);
+            } else if (self.stage == HELLO) {
+                n = Net.TryTcpSendWindow(self.fd,self.reply,self.at,needed);
+            } else {
+                n = Net.TryTcpRecvInto(self.fd,self.reply,self.at,needed);
+            }
+            if (n == -1) { return 0; }
+            if (n <= 0 || n > needed) { return self.stop(); }
+            self.at += n;
+            if (self.at != self.size) { continue; }
+            if (self.stage >= HTTP_SEND) {
+                if (!self.http()) { return self.stop(); }
+            } else if (!self.socks()) { return self.stop(); }
+            if (self.stage == READY) { return 1; }
+        }
+        return 0;
+    }
+}
+
+pub fn Empty() -> Pending {
+    return new Pending {fd:-1,stage:DEAD,until:0,peer:Bytes.New(8),request:b"",reply:b"",server:b"",
+        at:0,size:0,received:0,matched:0};
+}
+
+fn open(kind: string, ip: string, port: int64, host: string, targetPort: int64) -> Pending {
+    const op = Empty();
+    const server = ipv4(ip);
+    if (server.Len() != 4 || port < 1 || port > 65535) { return op; }
+    var timeout = 5000;
+    if (kind == "associate") {
+        if (server[0] == 0 || server[0] >= 224) { return op; }
+        op.server = server;
+        op.request = Crypto.HexDecodeBytes("05030001000000000000");
+        timeout = 1000;
+    } else if (kind != "direct") {
+        if ((kind != "http" && kind != "socks5") || targetPort < 1 || targetPort > 65535) { return op; }
+        const addr = addressBytes(host);
+        if (addr.Len() == 0) { return op; }
+        if (kind == "http") {
+            var authority = "{host}:{targetPort}";
+            if (host.Contains(":")) { authority = "[{host}]:{targetPort}"; }
+            op.request = Bytes.FromString("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+        } else {
+            const request = Bytes.New(addr.Len()+6);
+            request[0] = 5;
+            request[1] = 1;
+            request[3] = 3;
+            if (host.Contains(":")) { request[3] = 4; }
+            else if (ipv4(host).Len() == 4) { request[3] = 1; }
+            if (!Binary.copy(request,4,addr,0,addr.Len())) { return op; }
+            request[4+addr.Len()] = (targetPort/256) as int32;
+            request[5+addr.Len()] = (targetPort%256) as int32;
+            op.request = request;
+        }
+    }
+    op.until = Time.NowUs()+(timeout as int64)*1000;
+    op.fd = Net.TryTcpOpenStart("{ip}:{port}",timeout);
+    if (op.fd <= 0) { return op; }
+    op.stage = OPENING;
+    if (kind != "direct") { op.reply = Bytes.New(257); }
+    return op;
+}
+
+pub fn Begin(kind: string, ip: string, port: int64, host: string, targetPort: int64) -> Pending {
+    if (kind != "direct" && kind != "http" && kind != "socks5") { return Empty(); }
+    return open(kind,ip,port,host,targetPort);
+}
+
+pub fn BeginAssociate(ip: string, port: int64) -> Pending {
+    return open("associate",ip,port,"",0);
+}
+
+// Synchronous compatibility entry points for dedicated timing tasks only.
+fn wait(op: Pending) -> int64 {
+    for i in 0..10001 {
+        const result = op.Advance();
+        if (result < 0) { return -1; }
+        if (result == 1) { return op.Take(); }
+        Time.SleepMs(1);
+    }
+    op.Close();
+    return -1;
+}
+
+pub fn Associate(server: string, port: int64, peer: bytes) -> int64 {
+    if (peer.Len() != 8) { return -1; }
+    const op = BeginAssociate(server,port);
+    const fd = wait(op);
+    if (fd > 0 && !Binary.copy(peer,0,op.peer,0,8)) { Net.Close(fd); return -1; }
+    return fd;
+}
+
+pub fn Dial(kind: string, server: string, port: int64, host: string, targetPort: int64) -> int64 {
+    var ip = server;
+    var dialPort = port;
+    if (kind == "direct") { ip = host; dialPort = targetPort; }
+    if (ip == "localhost") { ip = "127.0.0.1"; }
+    const fd = wait(Begin(kind,ip,dialPort,host,targetPort));
+    if (fd > 0) { Net.TcpSetNonblocking(fd,false); }
+    return fd;
+}
+
+@Test
+fn upstreamAddressParsing() {
+    const ip = addressBytes("192.0.2.254");
+    AssertEq(ip.Len(), 4);
+    AssertEq(ip[0], 192);
+    AssertEq(ip[3], 254);
+    const name = addressBytes("a.test");
+    AssertEq(name.Len(), 7);
+    AssertEq(name[0], 6);
+    const v6 = addressBytes("2001:db8::1");
+    AssertEq(v6.Len(), 16);
+    AssertEq(v6[0], 32);
+    AssertEq(v6[3], 184);
+    AssertEq(v6[15], 1);
+    const mapped = addressBytes("::ffff:192.0.2.1");
+    AssertEq(mapped.Len(), 16);
+    AssertEq(mapped[10], 255);
+    AssertEq(mapped[12], 192);
+    AssertEq(addressBytes("a\r\nx: evil").Len(), 0);
+    AssertEq(addressBytes("1.2.3.999").Len(), 0);
+    AssertEq(addressBytes("1:2:3:4:5:6:7::8").Len(), 0);
+    AssertEq(addressBytes("x::0").Len(), 0);
+    AssertEq(addressBytes(":::").Len(), 0);
+    AssertEq(addressBytes("..").Len(), 0);
+}
+
+@Test
+fn upstreamDirectAndRefusal() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const port = ParseI64(Net.LocalAddr(listener).Split(":")[1]);
+    const fd = Dial("direct", "", 0, "127.0.0.1", port);
+    Assert(fd > 0);
+    const peer = Net.TcpAccept(listener);
+    Net.Close(peer);
+    Net.Close(fd);
+    Net.Close(listener);
+    AssertEq(Dial("direct", "", 0, "127.0.0.1", port), -1);
+    AssertEq(Dial("unknown", "", 0, "127.0.0.1", 80), -1);
+    AssertEq(Dial("http", "127.0.0.1", 0, "127.0.0.1", 80), -1);
+}
+
+fn serverPort(listener: int64) -> int64 {
+    return ParseI64(Net.LocalAddr(listener).Split(":")[1]);
+}
+
+// Only fixture code waits for peer data; production Advance never sleeps.
+fn receive(fd: int64, count: int32) -> bytes {
+    const data = Bytes.New(count);
+    var at = 0;
+    for i in 0..1000 {
+        const n = Net.TryTcpRecvInto(fd,data,at,count-at);
+        if (n == -1) { Time.SleepMs(1); continue; }
+        Assert(n > 0);
+        at += n;
+        if (at == count) { break; }
+    }
+    AssertEq(at,count);
+    return data;
+}
+
+fn advanceTo(op: Pending, stage: int32) {
+    for i in 0..1000 {
+        const result = op.Advance();
+        if (op.stage == stage) { return; }
+        AssertEq(result,0);
+        Time.SleepMs(1);
+    }
+    Panic("upstream did not reach requested stage");
+}
+
+@Test
+fn upstreamHttpPreservesFirstPayloadByte() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = Begin("http","127.0.0.1",serverPort(listener),"::1",443);
+    const peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    AssertEq(op.Take(),-1);
+    advanceTo(op,HTTP_STATUS);
+    const expected = "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n";
+    AssertEq(receive(peer,expected.Len() as int32).AsString(),expected);
+    Net.TcpSend(peer,"HTTP/1.1 200 OK\r\nProxy-Agent: test\r\n");
+    advanceTo(op,HTTP_HEADER);
+    AssertEq(op.Advance(),0);
+    Net.TcpSend(peer,"\r\nZ");
+    advanceTo(op,READY);
+    AssertEq(op.Advance(),1);
+    const fd = op.Take();
+    Assert(fd > 0);
+    op.Close();
+    AssertEq(op.Take(),-1);
+    AssertEq(op.Advance(),-1);
+    AssertEq(receive(fd,1)[0],90);
+    AssertEq(Net.TryTcpRecvInto(fd,Bytes.New(1),0,1),-1);
+    Net.Close(peer);
+    Net.Close(fd);
+    Net.Close(listener);
+}
+
+@Test
+fn upstreamSocksPreservesFirstPayloadByte() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = Begin("socks5","127.0.0.1",serverPort(listener),"a.test",443);
+    const peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    advanceTo(op,METHOD);
+    AssertEq(Crypto.HexEncode(receive(peer,3)),"050100");
+    Net.TcpSendHex(peer,"05");
+    AssertEq(op.Advance(),0);
+    Net.TcpSendHex(peer,"00");
+    advanceTo(op,PREFIX);
+    AssertEq(Crypto.HexEncode(receive(peer,13)),"0501000306612e7465737401bb");
+    Net.TcpSendHex(peer,"05000003036162");
+    advanceTo(op,BOUND);
+    AssertEq(op.Advance(),0);
+    Net.TcpSendHex(peer,"630050ff");
+    const fd = wait(op);
+    Assert(fd > 0);
+    AssertEq(receive(fd,1)[0],255);
+    Net.Close(peer);
+    Net.Close(fd);
+    Net.Close(listener);
+}
+
+fn refused(kind: string, response: string) {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = Begin(kind,"127.0.0.1",serverPort(listener),"a.test",80);
+    const peer = Net.TcpAccept(listener);
+    Net.TcpSendHex(peer,response);
+    AssertEq(Net.TryTcpShutdownWrite(peer),1);
+    const handle = op.fd;
+    AssertEq(wait(op),-1);
+    AssertEq(op.Advance(),-1);
+    AssertEq(op.Take(),-1);
+    AssertEq(Net.TryTcpOpenFinish(handle),-2);
+    op.Close();
+    Net.Close(peer);
+    Net.Close(listener);
+}
+
+@Test
+fn upstreamMalformedHeadersAndTimeout() {
+    refused("http",Crypto.HexEncode(b"HTTP/1.1 407 Authentication Required\r\n\r\n"));
+    refused("http","ff5454502f312e312032303020");
+    refused("http",Crypto.HexEncode(b"HTTP/1.1 200\r\n"));
+    refused("http",Crypto.HexEncode(b"HTTP/1.1 200 OK\ninvalid\r\n\r\n"));
+    refused("socks5","05ff");
+    refused("socks5","05000500000300");
+    refused("socks5","0500050000017f00000100");
+    refused("socks5","050005010001");
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const port = serverPort(listener);
+    const op = Begin("http","127.0.0.1",port,"example.test",80);
+    const peer = Net.TcpAccept(listener);
+    advanceTo(op,HTTP_STATUS);
+    const handle = op.fd;
+    op.until = Time.NowUs();
+    AssertEq(op.Advance(),-1);
+    AssertEq(Net.TryTcpOpenFinish(handle),-2);
+    op.Close();
+    Net.Close(peer);
+    Net.Close(listener);
+}
+
+@Test
+fn PendingCancellationAndInvalidInput() {
+    AssertEq(Empty().Advance(),-1);
+    AssertEq(Begin("udp","127.0.0.1",8000,"a.test",443).Advance(),-1);
+    AssertEq(Begin("direct","localhost",8000,"",0).Advance(),-1);
+    AssertEq(Begin("direct","127.0.0.1",65536,"",0).Advance(),-1);
+    AssertEq(Begin("http","127.0.0.1",8000,"a\r\nb",443).Advance(),-1);
+    AssertEq(Begin("socks5","127.0.0.1",8000,"a",0).Advance(),-1);
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = Begin("direct","127.0.0.1",serverPort(listener),"",0);
+    const handle = op.fd;
+    Assert(handle > 0);
+    op.Close();
+    op.Close();
+    AssertEq(op.Advance(),-1);
+    AssertEq(Net.TryTcpOpenFinish(handle),-2);
+    Net.Close(listener);
+}
+
+fn checkAssociate(response: string, expected: string) {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = BeginAssociate("127.0.0.1",serverPort(listener));
+    const remote = Net.TcpAccept(listener);
+    Net.SetTimeout(remote,1000);
+    Net.TcpSendHex(remote,response);
+    const fd = wait(op);
+    if (expected == "") {
+        AssertEq(fd,-1);
+        AssertEq(Crypto.HexEncode(op.peer),"0000000000000000");
+    } else {
+        Assert(fd > 0);
+        AssertEq(Crypto.HexEncode(op.peer),expected);
+        AssertEq(Crypto.HexEncode(receive(remote,13)),"05010005030001000000000000");
+        Net.Close(fd);
+    }
+    op.Close();
+    Net.Close(remote);
+    Net.Close(listener);
+}
+
+@Test
+fn upstreamUdpAssociate() {
+    checkAssociate("0500050000017f00000180ff","7f00000180ff0000");
+    checkAssociate("050005000001000000000035","7f00000100350000");
+    checkAssociate("05ff","");
+    checkAssociate("050005070001","");
+    checkAssociate("050005000101","");
+    checkAssociate("050005000003","");
+    checkAssociate("050005000004","");
+    checkAssociate("0500050000017f0000021234","");
+    checkAssociate("0500050000017f0000010000","");
+    const peer = Bytes.New(8);
+    AssertEq(Associate("127.0.0.1",0,peer),-1);
+    AssertEq(Associate("127.0.0.1",1080,Bytes.New(7)),-1);
+    AssertEq(Associate("example.org",1080,peer),-1);
+    AssertEq(Associate("0.0.0.0",1080,peer),-1);
+    AssertEq(Associate("255.255.255.255",1080,peer),-1);
+}
+
+@Test
+fn HttpNegotiationYieldsWithinHeader() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const op = Begin("http","127.0.0.1",serverPort(listener),"a.test",80);
+    const peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000);
+    advanceTo(op,HTTP_STATUS);
+    var value = "aaaaaaaaaaaaaaaa";
+    for i in 0..5 { value += value; }
+    Net.TcpSend(peer,"HTTP/1.0 200\r\nX-Test: "+value+"\r\n\r\n\u{7f}");
+    // The entire response may already be buffered. Advance must still yield.
+    advanceTo(op,HTTP_HEADER);
+    Assert(op.received <= 140);
+    const fd = wait(op);
+    Assert(fd > 0);
+    AssertEq(receive(fd,1)[0],127);
+    Net.Close(fd);
+    Net.Close(peer);
+    Net.Close(listener);
+}

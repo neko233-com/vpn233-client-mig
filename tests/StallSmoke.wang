@@ -1,0 +1,236 @@
+// Exercise one real worker with deliberately withheld replies. All listeners,
+// including the only DNS server, are ephemeral and private to this process.
+import "../src/Worker.wang" as Worker;
+
+const WAIT_US: int64 = 2000000;
+
+fn listen() -> int64 {
+    const socket = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(socket,true);
+    return socket;
+}
+
+fn accept(listener: int64) -> int64 {
+    const until = Time.NowUs()+WAIT_US;
+    var fd = Net.TcpAccept(listener);
+    while (fd == -1 && Time.NowUs() < until) {
+        Time.SleepMs(1);
+        fd = Net.TcpAccept(listener);
+    }
+    Assert(fd > 0);
+    Net.TcpSetNonblocking(fd,true);
+    return fd;
+}
+
+fn send(fd: int64, data: bytes) {
+    const until = Time.NowUs()+WAIT_US;
+    var at = 0;
+    while (at < data.Len() && Time.NowUs() < until) {
+        const n = Net.TryTcpSendWindow(fd,data,at,data.Len()-at);
+        if (n == -1) { Time.SleepMs(1); }
+        else { Assert(n > 0); at += n; }
+    }
+    AssertEq(at,data.Len());
+}
+
+fn read(fd: int64, size: int32) -> bytes {
+    const until = Time.NowUs()+WAIT_US;
+    const data = Bytes.New(size);
+    var at = 0;
+    while (at < size && Time.NowUs() < until) {
+        const n = Net.TryTcpRecvInto(fd,data,at,size-at);
+        if (n == -1) { Time.SleepMs(1); }
+        else { Assert(n > 0); at += n; }
+    }
+    AssertEq(at,size);
+    return data;
+}
+
+fn expect(fd: int64, text: string) {
+    AssertEq(read(fd,text.Len() as int32).AsString(),text);
+}
+
+fn pending(fd: int64) {
+    AssertEq(Net.TryTcpRecvInto(fd,Bytes.New(1),0,1),-1);
+}
+
+fn ended(fd: int64) {
+    const until = Time.NowUs()+WAIT_US;
+    const probe = Bytes.New(1);
+    var n = Net.TryTcpRecvInto(fd,probe,0,1);
+    while (n == -1 && Time.NowUs() < until) {
+        Time.SleepMs(1);
+        n = Net.TryTcpRecvInto(fd,probe,0,1);
+    }
+    AssertEq(n,0);
+    Net.Close(fd);
+}
+
+fn begin(proxy: string, address: string) -> int64 {
+    const fd = Net.TryTcpOpen(proxy,1000);
+    Assert(fd > 0);
+    Net.TcpSetNonblocking(fd,true);
+    send(fd,Bytes.FromString("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n"));
+    return fd;
+}
+
+fn connected(fd: int64) {
+    expect(fd,"HTTP/1.1 200 Connection Established\r\n\r\n");
+}
+
+fn failure(fd: int64, status: string) {
+    expect(fd,"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    ended(fd);
+}
+
+fn exchange(client: int64, peer: int64) {
+    send(client,b"x");
+    expect(peer,"x");
+    send(peer,b"y");
+    expect(client,"y");
+}
+
+fn next(updates: Channel<string>) -> string {
+    const until = Time.NowUs()+WAIT_US;
+    while (updates.Len() == 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    Assert(updates.Len() > 0);
+    const message = updates.Receive();
+    Assert(!message.StartsWith("error:"));
+    return message;
+}
+
+fn change(changes: Channel<string>, updates: Channel<string>, frame: string, valid: bool) {
+    Assert(frame != "" && changes.TrySend(frame));
+    const until = Time.NowUs()+WAIT_US;
+    while (Time.NowUs() < until) {
+        const message = next(updates);
+        if (message == "applied") { Assert(valid); return; }
+        if (message.StartsWith("refused:")) { Assert(!valid); return; }
+    }
+    Panic("Missing configuration acknowledgement during stalled handshake");
+}
+
+// A sequential DNS resolver cannot pass: the reply is sent only after
+// the existing tunnel has transferred data and a new denial has arrived.
+fn heldDns(dns: int64, proxy: string, origin: int64, client: int64, peer: int64) {
+    const port = Net.LocalAddr(origin).Split(":")[1];
+    const waiting = begin(proxy,"slow.test:"+port);
+    const sender = Bytes.New(8);
+    const packet = Bytes.New(512);
+    const until = Time.NowUs()+WAIT_US;
+    var n = Net.TryUdpRecvFrom(dns,packet,0,512,sender);
+    while (n == -1 && Time.NowUs() < until) {
+        Time.SleepMs(1);
+        n = Net.TryUdpRecvFrom(dns,packet,0,512,sender);
+    }
+    AssertEq(n,27);
+    AssertEq(Crypto.HexEncode(packet.Slice(12,n)),"04736c6f7704746573740000010001");
+    exchange(client,peer);
+    failure(begin(proxy,"deny.test:443"),"403 Forbidden");
+    pending(waiting);
+
+    packet[2] = 129;
+    packet[3] = 128;
+    packet[7] = 1;
+    const answer = Crypto.HexDecodeBytes("c00c000100010000000100047f000001");
+    for i in 0..answer.Len() { packet[n+i] = answer[i] as int32; }
+    AssertEq(Net.TryUdpSendTo(dns,packet,0,n+answer.Len(),sender),n+answer.Len());
+    connected(waiting);
+    const destination = accept(origin);
+    exchange(waiting,destination);
+    Net.Close(waiting);
+    Net.Close(destination);
+}
+
+fn heldHttp(listener: int64) -> int64 {
+    const fd = accept(listener);
+    expect(fd,"CONNECT http.test:443 HTTP/1.1\r\nHost: http.test:443\r\n\r\n");
+    return fd;
+}
+
+fn main() {
+    const origin = listen();
+    const http = listen();
+    const socks = listen();
+    const dns = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(dns,true);
+    const reserve = listen();
+    const proxy = Net.LocalAddr(reserve);
+    const resolver = Net.LocalAddr(dns);
+    const port = proxy.Split(":")[1];
+    const httpPort = Net.LocalAddr(http).Split(":")[1];
+    const socksPort = Net.LocalAddr(socks).Split(":")[1];
+    const profile = "mixed-port: {port}\nproxies:\n" +
+    "  - \{name: H, type: http, server: 127.0.0.1, port: {httpPort}\}\n" +
+    "  - \{name: S, type: socks5, server: 127.0.0.1, port: {socksPort}\}\n" +
+    "rules:\n  - DOMAIN,http.test,H\n  - DOMAIN,socks.test,S\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n";
+    const commands: Channel<int64> = Channel.Create(4);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    Net.Close(reserve);
+    const worker = Worker.LaunchLive(Worker.Pack(profile,"",resolver,0,"rule"),commands,updates,changes);
+    next(updates);
+    const client = begin(proxy,Net.LocalAddr(origin));
+    connected(client);
+    const peer = accept(origin);
+    exchange(client,peer);
+    heldDns(dns,proxy,origin,client,peer);
+    Io.Println("Stalls: existing transfer and new rejection completed before DNS reply");
+
+    // Keep a partial CONNECT reply and an unanswered SOCKS5 command in flight.
+    const a = begin(proxy,"http.test:443");
+    const first = heldHttp(http);
+    send(first,b"HTTP/1.1 20");
+    const b = begin(proxy,"socks.test:443");
+    const second = accept(socks);
+    AssertEq(Crypto.HexEncode(read(second,3)),"050100");
+    send(second,Crypto.HexDecodeBytes("0500"));
+    AssertEq(Crypto.HexEncode(read(second,17)),"050100030a736f636b732e7465737401bb");
+    exchange(client,peer);
+    failure(begin(proxy,"deny.test:443"),"403 Forbidden");
+    pending(a);
+    pending(b);
+
+    // Invalid policy changes must leave the in-progress replies usable.
+    const bad = profile.Replace("MATCH,DIRECT","UNKNOWN,REJECT");
+    change(changes,updates,Worker.Pack(bad,"",resolver,0,"rule"),false);
+    pending(a);
+    pending(b);
+    send(first,b"0 OK\r\n\r\nZ");
+    connected(a);
+    expect(a,"Z");
+    exchange(a,first);
+    exchange(client,peer);
+    Io.Println("Stalls: HTTP and SOCKS5 concurrent, refusal preserved partial CONNECT and first byte");
+
+    // A successful replacement must not migrate incomplete requests to DIRECT.
+    const c = begin(proxy,"http.test:443");
+    const third = heldHttp(http);
+    change(changes,updates,Worker.Pack(profile,"",resolver,0,"direct"),true);
+    failure(b,"502 Bad Gateway");
+    failure(c,"502 Bad Gateway");
+    ended(second);
+    ended(third);
+    exchange(client,peer);
+    exchange(a,first);
+    AssertEq(Net.TryUdpRecvFrom(dns,Bytes.New(512),0,512,Bytes.New(8)),-1);
+    Io.Println("Stalls: reconfiguration cancelled incomplete dials and kept both tunnels alive");
+
+    change(changes,updates,Worker.Pack(profile,"",resolver,0,"rule"),true);
+    const stopped = begin(proxy,"http.test:443");
+    const fourth = heldHttp(http);
+    pending(stopped);
+    // No update consumer during shutdown. The remote deadline is five seconds.
+    const until = Time.NowUs()+WAIT_US;
+    Assert(commands.TrySend(Worker.Stop));
+    while (!worker.IsDone() && Time.NowUs() < until) { Time.SleepMs(2); }
+    Assert(worker.IsDone() && worker.Join());
+    ended(fourth);
+    ended(first);
+    ended(peer);
+    for fd in [client,a,stopped,http,socks,origin,dns] { Net.Close(fd); }
+    const rebound = Net.TryTcpListen(proxy);
+    Assert(Result.IsOk(rebound));
+    Net.Close(Result.UnwrapOr(rebound,0 as int64));
+    Io.Println("Stalls: stop released pending and established sockets without waiting for the upstream");
+}

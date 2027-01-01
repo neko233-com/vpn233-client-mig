@@ -1,0 +1,4 @@
+// Kept in sync with wang.toml by the native package checks.
+pub const Value = "0.10.0-dev";
+
+pub fn Label() -> string { return "VPN233 " + Value; }
