@@ -1,0 +1,146 @@
+// Presentation data only. Keep the source index independent of display
+// order, including ties, duplicate rules and names containing punctuation.
+pub class Row {
+    raw: string;
+    kind: string;
+    value: string;
+    policy: string;
+    private folded: string;
+}
+
+fn parse(line: string) -> Row {
+    const parts = line.Split(",");
+    var last = parts.Len()-1;
+    if (last > 0 && parts[last].Trim().ToLower() == "no-resolve") { last -= 1; }
+    // Join everything between the outer type and action. Commas inside
+    // AND/OR/NOT, or in port sets, are part of the expression.
+    const terms: List<string> = List.New();
+    for i in 1..last { terms.Push(parts[i]); }
+    return new Row {
+        raw:line, kind:parts[0].Trim(), value:terms.Join(",").Trim(),
+        policy:parts[last].Trim(), folded:line.ToLower()
+    };
+}
+
+fn before(a: Row, b: Row, mode: int32) -> bool {
+    if (mode == 1 && a.kind != b.kind) { return a.kind < b.kind; }
+    if (mode == 2 && a.policy != b.policy) { return a.policy < b.policy; }
+    if (a.value != b.value) { return a.value < b.value; }
+    if (mode == 3) { return a.kind < b.kind; }
+    return false;
+}
+
+pub class Table {
+    rows: List<Row>;
+    mode: int32;
+    detail: int32;
+    private source: string;
+    private order: List<int32>;
+    private sorted: int32;
+
+    fn load(source: string) {
+        if (source == self.source) { return; }
+        self.source = source;
+        self.rows.Clear();
+        self.sorted = -1;
+        if (source != "") {
+            for line in source.Split("\n") { self.rows.Push(parse(line)); }
+        }
+    }
+
+    // A stable merge sort runs once per order or subscription change.
+    // Filtering scans the cached indices without reparsing or sorting.
+    fn reorder() {
+        if (self.mode == self.sorted) { return; }
+        self.sorted = self.mode;
+        const n = self.rows.Len() as int32;
+        self.order.Clear();
+        for i in 0..n { self.order.Push(i); }
+        if (self.mode == 0) { return; }
+        var width = 1;
+        while (width < n) {
+            const merged: List<int32> = List.New();
+            var start = 0;
+            while (start < n) {
+                var left = start;
+                var right = start+width;
+                var end = right+width;
+                if (end > n) { end = n; }
+                const middle = right;
+                while ((left < middle && left < n) || right < end) {
+                    if (right < end && (left >= middle ||
+                    before(self.rows.Get(self.order.Get(right)),self.rows.Get(self.order.Get(left)),self.mode))) {
+                        merged.Push(self.order.Get(right));
+                        right += 1;
+                    } else {
+                        merged.Push(self.order.Get(left));
+                        left += 1;
+                    }
+                }
+                start += width*2;
+            }
+            self.order = merged;
+            width *= 2;
+        }
+    }
+
+    pub fn Filter(source: string, text: string) -> List<int32> {
+        self.detail = -1;
+        self.load(source);
+        self.reorder();
+        const query = text.Trim().ToLower();
+        const result: List<int32> = List.New();
+        for i in 0..self.order.Len() {
+            const index = self.order.Get(i);
+            if (query == "" || self.rows.Get(index).folded.Contains(query)) { result.Push(index); }
+        }
+        return result;
+    }
+}
+
+pub fn New() -> Table {
+    return new Table {rows:List.New(),mode:0,detail:-1,source:"",order:List.New(),sorted:-1};
+}
+
+@Test
+fn RuleFieldsPreserveNestedValues() {
+    const line = "AND,((NETWORK,UDP),(OR,((DST-PORT,443,8000-9000),(DOMAIN-WILDCARD,*.test)))),亚洲";
+    const row = parse(line);
+    AssertEq(row.raw,line);
+    AssertEq(row.kind,"AND");
+    AssertEq(row.value,"((NETWORK,UDP),(OR,((DST-PORT,443,8000-9000),(DOMAIN-WILDCARD,*.test))))");
+    AssertEq(row.policy,"亚洲");
+    const cidr = parse("IP-CIDR, 192.0.2.0/24, OFFICE, no-resolve");
+    AssertEq(cidr.value,"192.0.2.0/24");
+    AssertEq(cidr.policy,"OFFICE");
+    AssertEq(parse("MATCH,REJECT").value,"");
+}
+
+@Test
+fn RuleIndexIsStableAndIndependentOfFiltering() {
+    const table = New();
+    const source = "NETWORK,TCP,DIRECT\nDOMAIN,z.test,ASIA\nDOMAIN,a.test,DIRECT\nDOMAIN,a.test,ASIA\nMATCH,REJECT";
+    table.mode = 1;
+    const types = table.Filter(source,"");
+    AssertEq(types.Get(0),2);
+    AssertEq(types.Get(1),3);
+    AssertEq(types.Get(2),1);
+    table.mode = 2;
+    const policies = table.Filter(source,"");
+    AssertEq(policies.Get(0),3);
+    AssertEq(policies.Get(1),1);
+    const filtered = table.Filter(source," .TEST ");
+    AssertEq(filtered.Len(),3);
+    AssertEq(filtered.Get(0),3);
+    table.mode = 3;
+    const values = table.Filter(source,"");
+    AssertEq(values.Get(0),4);
+    AssertEq(values.Get(2),2);
+    table.mode = 0;
+    const original = table.Filter(source,"");
+    for i in 0..original.Len() { AssertEq(original.Get(i),i); }
+    AssertEq(table.rows.Get(0).raw,"NETWORK,TCP,DIRECT");
+    AssertEq(table.Filter("MATCH,DIRECT","REJECT").Len(),0);
+    AssertEq(table.rows.Len(),1);
+    AssertEq(table.Filter("","").Len(),0);
+}

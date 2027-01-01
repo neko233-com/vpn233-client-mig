@@ -4,6 +4,7 @@ import "Latency.wang" as Latency;
 import "Atlas.wang" as Atlas;
 import Controls;
 import "Appearance.wang" as UI;
+import "RuleList.wang" as RuleList;
 import "Workspace.wang" as Workspace;
 
 pub const Nodes = 1;
@@ -35,10 +36,13 @@ fn nodeBox(i: int32) -> UI.Box {
 fn groupRow(i: int32) -> UI.Box { return UI.Bounds(233,133+i*49,168,46); }
 fn prevGroup() -> UI.Box { return UI.Bounds(236,542,72,32); }
 fn nextGroup() -> UI.Box { return UI.Bounds(326,542,72,32); }
-fn search() -> UI.Box { return UI.Bounds(224,88,548,34); }
+fn search() -> UI.Box { return UI.Bounds(224,88,360,34); }
+fn clear() -> UI.Box { return UI.Bounds(898,88,80,34); }
+fn sortRule(i: int32) -> UI.Box { return UI.Bounds(595+i*50,89,50,32); }
+fn ruleRow(i: int32) -> UI.Box { return UI.Bounds(225,140+i*33,752,33); }
+fn dismissRule() -> UI.Box { return UI.Bounds(874,151,86,32); }
 fn groupSearch() -> UI.Box { return UI.Bounds(574,102,205,32); }
 fn groupClear() -> UI.Box { return UI.Bounds(787,102,70,32); }
-fn clear() -> UI.Box { return UI.Bounds(898,88,80,34); }
 fn previous() -> UI.Box { return UI.Bounds(802,542,76,32); }
 fn next() -> UI.Box { return UI.Bounds(888,542,76,32); }
 fn pathInput() -> UI.Box { return UI.Bounds(224,88,538,34); }
@@ -154,6 +158,7 @@ pub class Panel {
     offset: int32;
     editor: Controls.Editor;
     private query: Controls.Filter;
+    private table: RuleList.Table;
     private index: List<int32>;
     private items: [string];
     private group: int32;
@@ -167,7 +172,7 @@ pub class Panel {
     private removing: int32;
     private revision: int64;
 
-    pub fn Modal() -> bool { return self.question != ""; }
+    pub fn Modal() -> bool { return self.question != "" || self.table.detail >= 0; }
     pub fn Focused() -> bool { return self.editor.focused || self.query.focused; }
 
     pub fn RequestMode(value: string) {
@@ -179,7 +184,8 @@ pub class Panel {
     }
 
     pub fn DrawModal(c: Canvas.Canvas) {
-        if (self.Modal()) { dialog().Draw(c,self.question,"取消","确认"); }
+        if (self.table.detail >= 0) { self.ruleDetail(c); }
+        else if (self.Modal()) { dialog().Draw(c,self.question,"取消","确认"); }
     }
 
     fn groups() -> int32 {
@@ -188,6 +194,11 @@ pub class Panel {
     }
 
     fn rebuild(page: int32) {
+        if (page == Rules) {
+            self.index = self.table.Filter(self.state.rules,self.query.text);
+            if (self.offset >= self.index.Len()) { self.offset = 0; }
+            return;
+        }
         self.index.Clear();
         if (page == Nodes || page == World) {
             self.groupName = "";
@@ -204,7 +215,6 @@ pub class Panel {
                 self.items = names.Join("\n").Split("\n");
             }
         }
-        else if (page == Rules) { self.items = self.state.rules.Split("\n"); }
         else { return; }
         for i in 0..self.items.Len() {
             if (self.items[i] != "" && self.query.Matches(self.items[i])) { self.index.Push(i); }
@@ -227,6 +237,7 @@ pub class Panel {
     pub fn Enter(page: int32) {
         self.bind();
         self.atlas.Cancel();
+        self.table.detail = -1;
         self.offset = 0;
         self.question = "";
         self.requested = "";
@@ -308,6 +319,10 @@ pub class Panel {
     }
 
     pub fn Hit(page: int32, x: int32, y: int32) -> int32 {
+        if (self.table.detail >= 0) {
+            if (dismissRule().Contains(x,y)) { return 280; }
+            return 0;
+        }
         if (self.Modal()) {
             const d = dialog();
             if (d.cancel.Contains(x,y)) { return 201; }
@@ -347,6 +362,12 @@ pub class Panel {
             if (page == Rules) {
                 if (search().Contains(x,y)) { return 230; }
                 if (clear().Contains(x,y)) { return 231; }
+                for i in 0..4 {
+                    if (sortRule(i).Contains(x,y)) { return 281+i; }
+                }
+                for i in 0..ruleCount {
+                    if (self.offset+i < self.index.Len() && ruleRow(i).Contains(x,y)) { return 500+i; }
+                }
             } else {
                 if (groupSearch().Contains(x,y)) { return 230; }
                 if (groupClear().Contains(x,y)) { return 231; }
@@ -379,6 +400,10 @@ pub class Panel {
     }
 
     pub fn Choose(page: int32, id: int32, running: bool) {
+        if (self.table.detail >= 0) {
+            if (id == 280) { self.table.detail = -1; }
+            return;
+        }
         if (self.state.Busy()) { return; }
         if (self.Modal()) {
             self.question = "";
@@ -395,6 +420,16 @@ pub class Panel {
         }
         self.editor.Focus(id == 205);
         self.query.Focus(id == 230);
+        if (page == Rules && id >= 281 && id < 285) {
+            self.table.mode = id-281;
+            self.offset = 0;
+            self.rebuild(page);
+            return;
+        }
+        if (page == Rules && id >= 500 && id < 500+ruleCount && self.offset+id-500 < self.index.Len()) {
+            self.table.detail = self.index.Get(self.offset+id-500);
+            return;
+        }
         if (id == 203) { self.Page(page, -1); }
         if (id == 204) { self.Page(page, 1); }
         if (id == 206) { self.state.Import(self.editor.text); }
@@ -446,6 +481,10 @@ pub class Panel {
     }
 
     pub fn Key(page: int32, vk: int32, running: bool) -> bool {
+        if (self.table.detail >= 0) {
+            if (vk == 27 || vk == 13) { self.Choose(page,280,running); }
+            return true;
+        }
         if (self.Modal()) {
             if (vk == 27) { self.Choose(page, 201, running); }
             if (vk == 13) { self.Choose(page, 202, running); }
@@ -467,6 +506,12 @@ pub class Panel {
             if (vk == 37) { self.atlas.Rotate(-15.0); return true; }
             if (vk == 39) { self.atlas.Rotate(15.0); return true; }
             if (vk == 36) { self.atlas.Reset(); return true; }
+        }
+        if (page == Rules && (vk == 37 || vk == 39)) {
+            var delta = 1;
+            if (vk == 37) { delta = 3; }
+            self.Choose(page,281+(self.table.mode+delta)%4,running);
+            return true;
         }
         if (vk == 9 && page != World) {
             if (page == Nodes || page == Rules) { self.query.Focus(true); }
@@ -604,25 +649,67 @@ pub class Panel {
         self.atlas.Draw(c);
     }
 
+    fn policyPill(c: Canvas.Canvas, end: int32, y: int32, policy: string) {
+        var bg = UI.Highlight;
+        var ink = UI.Muted;
+        const upper = policy.ToUpper();
+        if (upper == "DIRECT") { ink = UI.Success; bg = UI.GreenTint; }
+        if (upper == "REJECT" || upper == "REJECT-DROP") { ink = UI.Danger; bg = UI.RedTint; }
+        const target = UI.Clip(policy,138,12,false);
+        const w = UI.Width(target,12,false)+16;
+        UI.Bounds(end-w,y,w,20).Dot(c,bg);
+        UI.Text(c,end-w+8,y+4,target,ink,12,false);
+    }
+
     fn rule(c: Canvas.Canvas, index: int32, y: int32) {
-        const fields = self.items[index].Split(",");
-        var last = fields.Len()-1;
-        var value = "其余请求";
-        if (last > 0 && fields[last].Trim().ToLower() == "no-resolve") { last -= 1; }
-        if (last > 1) { value = fields[1].Trim(); }
-        right(c,266,y,ToString(index+1),UI.Muted);
-        UI.Text(c,281,y,UI.Clip(value,365,13,false),UI.Ink,13,false);
-        UI.Text(c,656,y,UI.Clip(fields[0].Trim(),140,12,false),UI.Muted,12,false);
-        const target = UI.Clip(fields[last].Trim(),138,12,false);
-        pill(c,947-UI.Width(target,12,false),y-4,target,false);
+        const row = self.table.rows.Get(index);
+        var value = row.value;
+        if (value == "") { value = "其余请求"; }
+        right(c,274,y,ToString(index+1),UI.Muted);
+        UI.Text(c,286,y,UI.Clip(value,360,13,false),UI.Ink,13,false);
+        UI.Text(c,656,y,UI.Clip(row.kind,140,12,false),UI.Muted,12,false);
+        self.policyPill(c,963,y-4,row.policy);
+    }
+
+    fn ruleDetail(c: Canvas.Canvas) {
+        const index = self.table.detail;
+        const row = self.table.rows.Get(index);
+        UI.Bounds(224,134,754,454).Card(c);
+        UI.Section(c,242,154,"rules","规则 #"+ToString(index+1),UI.Purple,UI.PurpleTint);
+        UI.Text(c,390,161,row.kind,UI.Muted,13,false);
+        self.policyPill(c,854,157,row.policy);
+        dismissRule().Button(c,"返回列表",false);
+        c.Rect(242,198,718,1,UI.Border,0);
+        UI.Text(c,242,219,"订阅原文",UI.Muted,13,false);
+        const text = row.raw;
+        var start = 0;
+        var width = 0;
+        var y = 249;
+        for i in 0..text.Len() {
+            const step = UI.Width(text.Substr(i,1),13,false);
+            if (width+step > 710) {
+                UI.Text(c,242,y,text.Substr(start,i-start),UI.Ink,13,false);
+                y += 22;
+                start = i;
+                width = 0;
+            }
+            width += step;
+        }
+        UI.Text(c,242,y,text.Substr(start,text.Len()-start),UI.Ink,13,false);
     }
 
     fn rules(c: Canvas.Canvas) {
         search().Field(c,self.query.text,"过滤类型、域名或策略",self.query.focused);
-        var count = self.items.Len();
-        if (self.state.rules == "") { count = 0; }
-        right(c,882,99,ToString(self.index.Len())+" / "+ToString(count),UI.Muted);
         clear().Button(c,"清空",false);
+        const labels = ["默认","类型","策略","域名"];
+        UI.Bounds(594,88,202,34).Card(c);
+        for i in 0..4 {
+            const box = sortRule(i);
+            const selected = i == self.table.mode;
+            if (selected) { c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.Highlight,7); }
+            centerText(c,box.x+box.w/2,box.y+9,labels[i],UI.Ink,13,selected);
+        }
+        right(c,882,99,ToString(self.index.Len())+" / "+ToString(self.table.rows.Len()),UI.Muted);
         UI.Bounds(224,134,754,454).Card(c);
         if (self.index.Len() == 0) {
             if (self.query.text == "") {
@@ -634,7 +721,7 @@ pub class Panel {
         }
         for i in 0..ruleCount {
             if (self.offset+i >= self.index.Len()) { break; }
-            self.rule(c,self.index.Get(self.offset+i),151+i*32);
+            self.rule(c,self.index.Get(self.offset+i),ruleRow(i).y+10);
         }
         self.pager(c,Rules);
     }
@@ -776,8 +863,9 @@ pub class Panel {
                 if (self.samples.busy) { hint = self.samples.Summary(); }
             }
             if (page == Rules && self.state.Ready()) {
-                hint = "按顺序匹配，首条命中的规则生效。";
+                hint = "按订阅顺序匹配，排序不影响优先级。点击规则可查看原文。";
                 if (self.state.book.mode != "rule") { hint = "当前不使用分流规则，请切换至规则模式。"; }
+                if (self.table.detail >= 0) { hint = "按 Esc 或 Enter 返回列表。"; }
             }
             if (page == Profiles) { hint = "仅引用本地 YAML 文件，移除订阅不会删除原文件。"; }
         }
@@ -788,7 +876,7 @@ pub class Panel {
 pub fn New() -> Panel {
     return new Panel {
         state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
-        index:List.New(), items:[""], group:0, groupName:"", railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
+        table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
 }
 
@@ -858,4 +946,63 @@ fn RailAndNodePagesHaveSeparateOffsets() {
     AssertEq(panel.offset,0);
     AssertEq(panel.Hit(Nodes,786,184),421);
     AssertEq(panel.Hit(Nodes,919,560),0);
+}
+
+@Test
+fn SortedRulesRetainOriginalIndicesAndDetails() {
+    const p = New();
+    const rows: List<string> = List.New();
+    for i in 0..13 { rows.Push("DOMAIN,host"+ToString(100-i)+".test,DIRECT"); }
+    rows.Push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+    const source = rows.Join("\n");
+    p.state.rules = source;
+    p.Enter(Rules);
+    AssertEq(p.index.Len(),14);
+    p.Key(Rules,34,false);
+    AssertEq(p.offset,12);
+    p.Choose(Rules,p.Hit(Rules,665,105),false);
+    AssertEq(p.offset,0);
+    AssertEq(p.table.mode,1);
+    AssertEq(p.Hit(Rules,340,139),0);
+    AssertEq(p.Hit(Rules,340,140),500);
+    p.Choose(Rules,p.Hit(Rules,340,156),false);
+    Assert(p.Modal());
+    AssertEq(p.table.detail,13);
+    AssertEq(p.Hit(Rules,618,105),0);
+    Assert(!p.Input(Rules,"test"));
+    p.Key(Rules,34,false);
+    AssertEq(p.offset,0);
+    p.Key(Rules,27,false);
+    Assert(!p.Modal());
+    p.Key(Rules,39,false);
+    AssertEq(p.table.mode,2);
+    AssertEq(p.index.Get(0),0);
+    p.Key(Rules,9,false);
+    Assert(p.Input(Rules,"443"));
+    AssertEq(p.index.Len(),1);
+    AssertEq(p.index.Get(0),13);
+    p.Key(Rules,13,false);
+    p.Choose(Rules,p.Hit(Rules,800,150),false);
+    AssertEq(p.table.detail,13);
+    p.Choose(Rules,p.Hit(Rules,917,165),false);
+    Assert(!p.Modal());
+    p.Choose(Rules,p.Hit(Rules,937,106),false);
+    AssertEq(p.index.Len(),14);
+    p.Key(Rules,37,false);
+    AssertEq(p.table.mode,1);
+    p.Choose(Rules,p.Hit(Rules,617,105),false);
+    for i in 0..rows.Len() { AssertEq(p.index.Get(i),i); }
+    AssertEq(p.state.rules,source);
+    Assert(!p.state.Busy());
+    p.Choose(Rules,p.Hit(Rules,340,150),false);
+    p.Enter(Nodes);
+    Assert(!p.Modal());
+    p.Enter(Rules);
+    p.Key(Rules,9,false);
+    Assert(p.Input(Rules,"none.invalid"));
+    AssertEq(p.index.Len(),0);
+    AssertEq(p.Hit(Rules,340,156),0);
+    AssertEq(p.Hit(Rules,610,387),231);
+    p.Key(Rules,27,false);
+    AssertEq(p.index.Len(),14);
 }
