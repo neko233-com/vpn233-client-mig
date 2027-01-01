@@ -38,6 +38,7 @@ fn bind(address: string) -> int64 {
 
 pub class Association {
     control: int64;
+    inbound: int64;
     record: int64;
     packet: bytes;
     private socket: int64;
@@ -86,6 +87,12 @@ pub class Association {
             self.client = Bytes.New(8);
             Binary.copy(self.client,0,self.sender,0,8);
         }
+    }
+
+    // This is the pinned UDP sender, not the companion TCP source port.
+    pub fn SourcePort() -> int64 {
+        if (self.client.Len() != 8) { return 0; }
+        return (self.client[4] as int64)*256+(self.client[5] as int64);
     }
 
     fn allowed(peer: bytes, now: int64) -> bool {
@@ -194,7 +201,7 @@ pub class Association {
 // Gateway owns the TCP descriptor. Only transfer it on a successful reply.
 pub fn Open(control: int64,host: string,port: int64) -> Association {
     const result = new Association {
-        control:0,record:0,packet:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
+        control:0,inbound:0,record:0,packet:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
         direct:0,targets:List.New(),relays:List.New(),deadline:0,retry:0
     };
     if (!Net.PeerAddr(control).StartsWith("127.0.0.1:") || (host != "0.0.0.0" && host != "127.0.0.1")) { return result; }

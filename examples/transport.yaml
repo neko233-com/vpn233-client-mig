@@ -1,0 +1,12 @@
+mixed-port: 17783
+proxies:
+  - {name: Relay, type: socks5, server: 127.0.0.1, port: 17780, udp: true}
+proxy-groups:
+  - {name: Browsing, type: select, proxies: [Relay, REJECT]}
+rules:
+  - DOMAIN-WILDCARD,*.blocked.test,REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - AND,((IN-TYPE,HTTP),(DST-PORT,80/443/8080-8088)),Browsing
+  - OR,((DOMAIN,localhost),(IP-CIDR,127.0.0.0/8,no-resolve)),DIRECT
+  - AND,((IN-PORT,17783),(NOT,((SRC-PORT,1-1023)))),Browsing
+  - MATCH,REJECT

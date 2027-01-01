@@ -101,7 +101,7 @@ pub class Config {
             const prefix = "rule #" + ToString(i) + ": ";
             if (Json.Type(row) != "string") { return prefix + "expected text"; }
             const line = Json.AsString(row);
-            if (!singleLine(line) || line.StartsWith("#")) { return prefix + "invalid line"; }
+            if (line.Len() > 640 || !singleLine(line) || line.StartsWith("#")) { return prefix + "invalid line"; }
             const parts = line.Split(",");
             var last = parts.Len() - 1;
             if (last > 0 && parts[last].Trim().ToLower() == "no-resolve") { last -= 1; }

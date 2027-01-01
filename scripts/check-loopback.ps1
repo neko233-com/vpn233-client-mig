@@ -6,6 +6,24 @@ Invoke-NativeFixtures {
         wang build-bin "$dir/$name.wang" -o (Join-Path $work $name)
     }
 
+    # Exercise the packaged command, not just in-memory matching functions.
+    Copy-Item -LiteralPath (Join-Path $root 'examples/transport.yaml') -Destination $work
+    function Assert-Query([string[]]$options, [string]$expected, [int]$code = 0) {
+        $cli = Start-Fixture Main $options
+        if (!$cli.WaitForExit(5000)) { throw 'Route query timed out' }
+        $output = $cli.StandardOutput.ReadToEnd().Trim()
+        $err = $cli.StandardError.ReadToEnd().Trim()
+        if ($cli.ExitCode -ne $code) { throw "Unexpected exit code: $($cli.ExitCode)" }
+        if ($code -eq 0) {
+            if ($output -cne $expected -or $err) { throw "Route mismatch: $output $err" }
+        } elseif ($output -or !$err.Contains($expected)) { throw "Unexpected query failure: $output $err" }
+    }
+    Assert-Query @('explain','example.org','transport.yaml','--network','tcp','--port','443','--in-type','http') 'PROXY Relay : AND,((IN-TYPE,HTTP),(DST-PORT,80/443/8080-8088)),Browsing'
+    Assert-Query @('explain','example.org','transport.yaml','--network','udp','--port','443') 'REJECT : AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'
+    Assert-Query @('route','example.org','transport.yaml','--network','udp','--port','53','--in-type','socks','--src-port','51823') 'PROXY'
+    Assert-Query @('route','example.org','transport.yaml') 'incomplete route context' 2
+    Write-Host 'Route CLI: original policy, TCP/UDP split and incomplete context passed'
+
     $names = 'direct','socks5','http'
     $ports = foreach ($name in $names) {
         $guard = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)

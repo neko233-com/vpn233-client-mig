@@ -3,6 +3,7 @@ import "Monitor.wang" as Monitor;
 import "Profile.wang" as Profile;
 import "Policy.wang" as Policy;
 import "Rules.wang" as Rules;
+import "RuleFields.wang" as Fields;
 import "Protocol.wang" as Protocol;
 import "Upstream.wang" as Upstream;
 import "Relay.wang" as Relay;
@@ -12,6 +13,14 @@ import "Datagram.wang" as Wire;
 
 // One listener + two descriptors per active stream, at most 256 poll records.
 const CAPACITY = 127;
+
+// The listener binds IPv4 only. Use the accepted socket, not the current
+// profile, because a live listener replacement can race a pending handshake.
+fn socketPort(address: string) -> int64 {
+    const parts = address.Split(":");
+    if (parts.Len() != 2) { return 0; }
+    return Fields.Port(parts[1]);
+}
 
 fn loops(ip: string, port: int64, listen: int64) -> bool {
     return ip == "127.0.0.1" && port == listen;
@@ -132,6 +141,7 @@ pub class Gateway {
         if (self.associations.Len() < Udp.LIMIT) {
             const flow = Udp.Open(client,request.host,request.port);
             if (flow.control > 0) {
+                flow.inbound = socketPort(Net.LocalAddr(client));
                 flow.record = self.monitor.Open("UDP","SOCKS5 UDP","-","-",Time.NowMs());
                 self.associations.Push(flow);
                 return;
@@ -159,7 +169,7 @@ pub class Gateway {
             const frame = Wire.Parse(packet,n);
             if (frame.offset == 0) { continue; }
             flow.Pin();
-            const index = self.plan.MatchIndex(frame.host);
+            const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
             const route = self.plan.Action(index);
             var chain = route;
             if (route == "DIRECT") {
@@ -199,7 +209,10 @@ pub class Gateway {
     fn connect(client: int64, request: Protocol.Request) {
         if (request.kind == "") { Net.Close(client); return; }
         if (request.kind == "udp") { self.associate(client,request); return; }
-        const index = self.plan.MatchIndex(request.host);
+        var inbound = "HTTP";
+        if (request.kind == "socks") { inbound = "SOCKS"; }
+        const index = self.plan.MatchFlow(request.host,"TCP",request.port,
+        socketPort(Net.PeerAddr(client)),socketPort(Net.LocalAddr(client)),inbound);
         const route = self.plan.Action(index);
         var address = request.host;
         if (address.Contains(":")) { address = "[" + address + "]"; }
