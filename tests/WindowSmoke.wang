@@ -23,6 +23,11 @@ fn main() {
         const night = ui.Draw();
         AssertEq(Checksum.crc32(day.pixels),Checksum.crc32(night.pixels));
         Assert(day.colors[0] != night.colors[0] && day.colors[2] != night.colors[2]);
+        ui.Select(6);
+        ui.workspace.Choose(6,ui.workspace.Hit(6,720,105),false);
+        Assert(ui.workspace.EditingFile() && ui.workspace.Input(6,"New local node"));
+        AssertEq(ui.Tick(false),"");
+        Assert(ui.workspace.Key(6,27,false) && !ui.workspace.Modal() && !ui.workspace.state.Busy());
         const text = r#"proxies:
   - {name: Tokyo, type: http, server: localhost, port: 8110}
   - {name: Tokyo B, type: socks5, server: localhost, port: 8111, udp: true}
@@ -62,9 +67,9 @@ rules:
         if (ui.Tick(false) == "error") { ok = false; }
         Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 27) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 28) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: ten pages in light and dark, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
+    Io.Println("Native window: ten pages in light and dark, local node form, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
 }

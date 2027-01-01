@@ -4,6 +4,8 @@ import "Input.wang" as Input;
 import "Worker.wang" as Worker;
 import "Policy.wang" as Policy;
 import "Dns.wang" as Dns;
+import "ProfileFiles.wang" as Files;
+import "NodeDraft.wang" as Draft;
 
 // Only one candidate may be in flight. A snapshot is not an acknowledgement.
 const IDLE = 0;
@@ -13,11 +15,17 @@ const PROPOSE = 3;
 const WAIT = 4;
 const SAVE = 5;
 const SAVING = 6;
+const LIST = 7;
+const LISTING = 8;
+const CREATE = 9;
+const CREATING = 10;
 
 fn file(path: string) -> string {
     if (!Catalog.ValidPath(path)) { return ""; }
+    const normalized = path.Replace("\\","/");
+    if (normalized.ToLower().StartsWith("vpn233-profiles/") && !Files.Eligible(normalized)) { return ""; }
     const args: List<string> = List.New();
-    args.Push(path);
+    args.Push(normalized);
     const opt = Input.Load(args, 0);
     if (opt.error != "") { return ""; }
     return opt.text;
@@ -30,9 +38,15 @@ fn io(requests: Channel<string>, results: Channel<string>, initial: string) {
         const request = requests.Receive();
         if (request == "") { break; }
         const value = request.Substr(1, request.Len()-1);
-        if (request.StartsWith("R")) {
+        if (request == "L") {
+            results.Send(Files.Inventory());
+        } else if (request.StartsWith("C")) {
+            const cut = value.IndexOf("\n");
+            if (cut < 1) { results.Send("!unavailable"); continue; }
+            results.Send(Files.Create(value.Substr(0,cut),value.Substr(cut+1,value.Len()-cut-1)));
+        } else if (request.StartsWith("R")) {
             results.Send(file(value));
-        } else {
+        } else if (request.StartsWith("S")) {
             const catalog = Catalog.Decode(value);
             var reply = "failed";
             if (catalog.error == "" && catalog.SaveIf(generation)) {
@@ -40,7 +54,7 @@ fn io(requests: Channel<string>, results: Channel<string>, initial: string) {
                 reply = "saved";
             }
             results.Send(reply);
-        }
+        } else { results.Send("failed"); }
     }
 }
 
@@ -50,6 +64,9 @@ pub fn Launch(requests: Channel<string>, results: Channel<string>, initial: stri
 
 pub class State {
     book: Catalog.Catalog;
+    inventory: string;
+    inventoryRevision: int64;
+    createdPath: string;
     text: string;
     selected: string;
     groups: string;
@@ -96,6 +113,7 @@ pub class State {
     }
 
     fn copy() {
+        self.createdPath = "";
         self.draft = self.book.Copy();
         self.content = self.text;
         self.node = self.selection;
@@ -107,6 +125,7 @@ pub class State {
     }
 
     fn commit(persist: bool) {
+        self.createdPath = "";
         self.book = self.draft.Copy();
         if (self.content != self.text) {
             const nodes = self.newNames.Split("\n");
@@ -135,6 +154,10 @@ pub class State {
     }
 
     fn validate(running: bool, persist: bool) {
+        self.stage(running,persist,false);
+    }
+
+    fn stage(running: bool, persist: bool, create: bool) {
         if (self.draft.error != "") { self.abort("Invalid workspace choices."); return; }
         if (self.content == "") {
             if (running) { self.abort("Stop the proxy first."); return; }
@@ -168,10 +191,43 @@ pub class State {
         }
         self.newRules = cfg.originalRules;
         self.newPort = cfg.listen;
+        if (create) {
+            self.phase = CREATE;
+            self.Status("Creating local profile...",false);
+            return;
+        }
+        self.activate(running,persist);
+    }
+
+    fn activate(running: bool,persist: bool) {
         if (running) {
             self.phase = PROPOSE;
             self.Status("Waiting for the proxy...", false);
         } else { self.commit(persist); }
+    }
+
+    pub fn Browse() {
+        if (self.Busy()) { return; }
+        self.inventory = "";
+        self.createdPath = "";
+        self.phase = LIST;
+        self.Status("Listing local profiles...",false);
+    }
+
+    pub fn CreateNode(name: string,kind: string,host: string,port: string,udp: bool) {
+        if (self.Busy()) { return; }
+        self.createdPath = "";
+        if (self.readOnly) { self.abort("Cannot load the workspace. Original file kept."); return; }
+        const item = Draft.Build(name,kind,host,port,udp);
+        if (item.error != "") { self.abort(item.error); return; }
+        if (self.book.Index(item.path) >= 0) { self.abort("Local profile already exists."); return; }
+        self.copy();
+        self.path = item.path;
+        self.content = item.text;
+        self.node = "";
+        // Validate the entire candidate and catalog before any write. Only
+        // the create-new acknowledgement may advance this to activation.
+        self.stage(false,true,true);
     }
 
     pub fn Import(path: string) {
@@ -238,6 +294,33 @@ pub class State {
 
     pub fn Tick(requests: Channel<string>, results: Channel<string>, changes: Channel<string>, running: bool) {
         if (self.phase == IDLE) { return; }
+        if (self.phase == LIST) {
+            requests.Send("L");
+            self.phase = LISTING;
+            return;
+        }
+        if (self.phase == LISTING) {
+            if (results.Len() > 0) {
+                self.inventory = results.Receive();
+                self.inventoryRevision += 1;
+                self.phase = IDLE;
+                self.Status("",false);
+            }
+            return;
+        }
+        if (self.phase == CREATE) {
+            requests.Send("C"+self.path+"\n"+self.content);
+            self.phase = CREATING;
+            return;
+        }
+        if (self.phase == CREATING) {
+            if (results.Len() == 0) { return; }
+            const result = results.Receive();
+            if (result == "!exists") { self.abort("Local profile already exists."); return; }
+            if (result != "") { self.abort("Cannot create local profile."); return; }
+            self.createdPath = self.path;
+            self.activate(running,true);
+        }
         if (self.phase == READ) {
             requests.Send("R" + self.path);
             self.phase = READING;
@@ -306,6 +389,7 @@ pub class State {
 
 pub fn New() -> State {
     return new State {
+        inventory:"", inventoryRevision:0, createdPath:"",
         book:Catalog.New(), text:"", selected:"", groups:"", selection:"", newGroups:"", names:"", rules:"", listen:0, revision:0, generation:"",
         message:"", failed:false, phase:IDLE, draft:Catalog.New(), path:"", content:"",
         kinds:Map.New(), newKinds:List.New(), udp:Set.New(), newUdp:List.New(),

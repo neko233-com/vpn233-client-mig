@@ -11,10 +11,12 @@ fn main() {
     const ui = Desktop.Model();
     var populated = false;
     var pool = false;
+    var panel = "";
     var dark = false;
     for i in 2..args.Len() {
         const flag = args.Get(i);
         if (flag == "--dark" && !dark) { dark = true; }
+        else if ((flag == "--node-form" || flag == "--picker") && panel == "") { panel = flag; }
         else if (flag == "--fixture" && !populated) { populated = true; }
         else if (flag == "--pool" && !populated) { populated = true; pool = true; }
         else { Assert(false); }
@@ -58,6 +60,32 @@ rules:
             AssertEq(ui.workspace.Hit(1,500,175),0);
             ui.Select(page-1);
         }
+    }
+    if (panel != "") {
+        Assert(ui.page == 6 && !populated);
+        const p = ui.workspace;
+        if (panel == "--node-form") {
+            p.Choose(6,p.Hit(6,720,105),false);
+            Assert(p.Input(6,"香港专线"));
+            p.Choose(6,p.Hit(6,898,199),false);
+            p.Choose(6,p.Hit(6,460,282),false);
+            Assert(p.Input(6,"127.0.0.1"));
+            p.Choose(6,p.Hit(6,853,282),false);
+            Assert(p.Input(6,"17780"));
+            p.Choose(6,p.Hit(6,938,355),false);
+        } else {
+            p.Choose(6,p.Hit(6,616,105),false);
+            const req: Channel<string> = Channel.Create(1);
+            const res: Channel<string> = Channel.Create(1);
+            const changes: Channel<string> = Channel.Create(1);
+            ui.Advance(req,res,changes,false);
+            AssertEq(req.ReceiveOr(""),"L");
+            res.Send("vpn233-profiles/东京.yaml\nvpn233-profiles/香港专线.yaml\nvpn233-profiles/work/client.yml");
+            ui.Advance(req,res,changes,false);
+            Assert(p.Sync(6));
+            p.Choose(6,p.Hit(6,400,248),false);
+        }
+        Assert(p.EditingFile() && !p.state.Busy());
     }
     const c = ui.Draw();
     // Compare palette-independent pixel indices to catch palette-only skins.

@@ -267,11 +267,12 @@ pub class Session {
                 self.dirty = true;
             } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
                 command = self.key(event.key);
-            } else if (event.kind == NativeWindow.TextInput && !blocked && self.workspacePage()) {
+            } else if (event.kind == NativeWindow.TextInput && !self.closing && self.workspacePage()) {
                 if (self.workspace.Input(self.page,event.text)) { self.dirty = true; }
             } else if (event.kind == NativeWindow.TextInput && !blocked && (self.page == 3 || self.page == 5)) {
                 if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
-            } else if (event.kind == NativeWindow.Scroll && self.page != 0 && !blocked) {
+            } else if (event.kind == NativeWindow.Scroll && self.page != 0 &&
+            (!blocked || (!self.closing && self.workspace.EditingFile()))) {
                 if (self.page == 3 || self.page == 5) {
                     if (event.scrollY != 0) {
                         var direction = 1;
@@ -505,6 +506,22 @@ fn Navigation() {
     Assert(!s.closing);
     s.closing = true;
     AssertEq(s.key(13),"close");
+}
+
+@Test
+fn ProfileDialogBlocksNavigation() {
+    const s = Model();
+    s.Select(Pages.Profiles);
+    s.choose(s.hit(720,104));
+    Assert(s.workspace.EditingFile());
+    AssertEq(s.hit(42,150),0);
+    Assert(s.workspace.Input(s.page,"node"));
+    s.key(50);
+    AssertEq(s.page,Pages.Profiles);
+    s.key(27);
+    Assert(!s.workspace.Modal() && !s.workspace.state.Busy());
+    s.key(50);
+    AssertEq(s.page,1);
 }
 
 @Test

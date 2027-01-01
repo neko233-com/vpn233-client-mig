@@ -10,7 +10,8 @@ fn main() {
     const prefix = folder+"/";
     Assert(!FileSystem.exists(folder));
     AssertEq(Files.Inventory(),"");
-    Assert(!Files.Eligible(prefix+"one.yaml"));
+    const one = prefix+"香港专线.yaml";
+    Assert(!Files.Eligible(one));
     const config = "rules:\n  - MATCH,REJECT\n";
     var large = "界";
     for i in 0..11 { large += large; }
@@ -22,7 +23,6 @@ fn main() {
     AssertEq(Files.Create(prefix+".hidden.yaml",config),"!unavailable");
     Assert(!FileSystem.exists(folder) && !FileSystem.exists("outside.yaml"));
 
-    const one = prefix+"one.yaml";
     AssertEq(Files.Create(one,config),"");
     AssertEq(Files.Create(one,"different"),"!exists");
     AssertEq(FileSystem.read_text(one),config);

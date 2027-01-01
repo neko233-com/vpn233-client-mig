@@ -7,6 +7,8 @@ import Controls;
 import "Appearance.wang" as UI;
 import "RuleList.wang" as RuleList;
 import "Workspace.wang" as Workspace;
+import "ProfilePicker.wang" as Picker;
+import "NodeForm.wang" as Form;
 import "Dns.wang" as Dns;
 
 pub const Nodes = 1;
@@ -49,7 +51,13 @@ fn groupSearch() -> UI.Box { return UI.Bounds(574,102,205,32); }
 fn groupClear() -> UI.Box { return UI.Bounds(787,102,70,32); }
 fn previous() -> UI.Box { return UI.Bounds(802,542,76,32); }
 fn next() -> UI.Box { return UI.Bounds(888,542,76,32); }
-fn pathInput() -> UI.Box { return UI.Bounds(224,88,538,34); }
+const BROWSE = 208;
+const DESIGN_NODE = 209;
+fn pathInput() -> UI.Box { return UI.Bounds(224,88,354,34); }
+fn browse() -> UI.Box { return UI.Bounds(588,88,78,34); }
+fn newNode() -> UI.Box { return UI.Bounds(676,88,86,34); }
+fn emptyBrowse() -> UI.Box { return UI.Bounds(482,369,114,34); }
+fn emptyNode() -> UI.Box { return UI.Bounds(606,369,114,34); }
 fn add() -> UI.Box { return UI.Bounds(882,88,96,34); }
 fn reload() -> UI.Box { return UI.Bounds(772,88,100,34); }
 fn profileBox(i: int32) -> UI.Box {
@@ -108,6 +116,10 @@ fn switchLabel(next: string) -> string {
 }
 
 pub fn Notice(message: string) -> string {
+    if (message == "Listing local profiles...") { return "正在读取本地文件列表…"; }
+    if (message == "Creating local profile...") { return "正在新建本地配置…"; }
+    if (message == "Local profile already exists.") { return "同名配置已存在，请更换名称，或从本地文件选择。"; }
+    if (message == "Cannot create local profile.") { return "无法新建配置，请检查 vpn233-profiles 目录和写入权限。"; }
     if (message == "Applied") { return "已应用"; }
     if (message == "Saved") { return "已保存"; }
     if (message == "Applied. Saving choices...") { return "已应用，正在保存…"; }
@@ -165,6 +177,10 @@ fn listen(value: string) -> int64 {
 
 pub class Panel {
     state: Workspace.State;
+    private picker: Picker.Picker;
+    private form: Form.Form;
+    private fileDialog: int32;
+    private inventoryRevision: int64;
     samples: Delays.Board;
     atlas: Atlas.Atlas;
     private byDelay: bool;
@@ -186,7 +202,8 @@ pub class Panel {
     private removing: int32;
     private revision: int64;
 
-    pub fn Modal() -> bool { return self.question != "" || self.table.detail >= 0; }
+    pub fn EditingFile() -> bool { return self.fileDialog != 0; }
+    pub fn Modal() -> bool { return self.question != "" || self.table.detail >= 0 || self.EditingFile(); }
     pub fn Focused() -> bool { return self.editor.focused || self.query.focused; }
 
     pub fn RequestMode(value: string) {
@@ -198,7 +215,13 @@ pub class Panel {
     }
 
     pub fn DrawModal(c: Canvas.Canvas) {
-        if (self.table.detail >= 0) { self.ruleDetail(c); }
+        if (self.fileDialog == BROWSE) { self.picker.Draw(c,self.state.Busy()); }
+        else if (self.fileDialog == DESIGN_NODE) {
+            var hint = Notice(self.state.message);
+            if (hint == "" && self.state.book.mode == "direct") { hint = "当前为直连模式，切换到规则或全局模式后才使用节点。"; }
+            self.form.Draw(c,self.state.Busy(),hint);
+        }
+        else if (self.table.detail >= 0) { self.ruleDetail(c); }
         else if (self.Modal()) { dialog().Draw(c,self.question,"取消","确认"); }
     }
 
@@ -259,6 +282,7 @@ pub class Panel {
 
     pub fn Enter(page: int32) {
         self.bind();
+        self.closeFiles();
         self.atlas.Cancel();
         self.table.detail = -1;
         self.offset = 0;
@@ -284,6 +308,18 @@ pub class Panel {
     }
 
     pub fn Sync(page: int32) -> bool {
+        if (self.inventoryRevision != self.state.inventoryRevision) {
+            self.inventoryRevision = self.state.inventoryRevision;
+            if (self.fileDialog == BROWSE) { self.picker.Load(self.state.inventory); }
+            self.state.inventory = "";
+            return true;
+        }
+        if (self.fileDialog == DESIGN_NODE && self.state.failed && self.state.createdPath != "") {
+            self.editor.Set(self.state.createdPath);
+            self.closeFiles();
+            self.state.Status("配置文件已新建，但未切换。"+Notice(self.state.message),true);
+            return true;
+        }
         if (self.revision == self.state.revision) { return false; }
         self.bind();
         if (page == Nodes || page == Rules || page == World) { self.rebuild(page); }
@@ -340,6 +376,7 @@ pub class Panel {
     }
 
     pub fn Page(page: int32, delta: int32) {
+        if (self.fileDialog == BROWSE && !self.state.Busy()) { self.picker.Page(delta); return; }
         if (self.Modal() || self.Focused()) { return; }
         if (page == World) { self.atlas.Page(delta); return; }
         const size = self.size(page);
@@ -349,6 +386,15 @@ pub class Panel {
     }
 
     pub fn Hit(page: int32, x: int32, y: int32) -> int32 {
+        if (self.fileDialog == BROWSE) {
+            const id = self.picker.Hit(x,y);
+            if (self.state.Busy() && id != Picker.CANCEL) { return 0; }
+            return id;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (self.state.Busy()) { return 0; }
+            return self.form.Hit(x,y);
+        }
         if (self.table.detail >= 0) {
             if (dismissRule().Contains(x,y)) { return 280; }
             return 0;
@@ -373,9 +419,12 @@ pub class Panel {
         }
         if (page == Profiles) {
             if (pathInput().Contains(x,y)) { return 205; }
+            if (browse().Contains(x,y)) { return BROWSE; }
+            if (newNode().Contains(x,y)) { return DESIGN_NODE; }
             if (add().Contains(x,y)) { return 206; }
             if (reload().Contains(x,y) && self.state.ActivePath() != "") { return 207; }
-            if (self.count(page) == 0 && actionBox(601).Contains(x,y)) { return 205; }
+            if (self.count(page) == 0 && emptyBrowse().Contains(x,y)) { return BROWSE; }
+            if (self.count(page) == 0 && emptyNode().Contains(x,y)) { return DESIGN_NODE; }
             for row in 0..profileCount {
                 if (row + self.offset >= self.count(page)) { break; }
                 if (forget(row).Contains(x,y)) { return 220 + row; }
@@ -432,7 +481,51 @@ pub class Panel {
         return 0;
     }
 
+    fn closeFiles() {
+        if (self.fileDialog == BROWSE) { self.picker = Picker.New(); }
+        if (self.fileDialog == DESIGN_NODE) { self.form = Form.New(); }
+        self.fileDialog = 0;
+    }
+
+    fn openFiles(id: int32) {
+        self.closeFiles();
+        self.editor.Focus(false);
+        self.fileDialog = id;
+        if (id == BROWSE) { self.state.Browse(); }
+        else { self.state.Status("",false); }
+    }
+
+    fn fileAction(action: string) {
+        if (action == "") { return; }
+        if (action == "cancel") {
+            self.closeFiles();
+            if (!self.state.Busy()) { self.state.Status("",false); }
+            return;
+        }
+        if (self.state.Busy()) { return; }
+        if (self.fileDialog == BROWSE) {
+            if (action == "refresh") { self.state.Browse(); }
+            else if (action == "create") { self.openFiles(DESIGN_NODE); }
+            else if (action.StartsWith("vpn233-profiles/")) {
+                self.closeFiles();
+                self.editor.Set(action);
+                self.state.Import(action);
+            }
+        } else if (self.fileDialog == DESIGN_NODE && action == "create") {
+            self.state.CreateNode(self.form.name.text,self.form.kind,self.form.host.text,
+            self.form.port.text,self.form.udp);
+        }
+    }
+
     pub fn Choose(page: int32, id: int32, running: bool) {
+        if (self.fileDialog == BROWSE) {
+            if (!self.state.Busy() || id == Picker.CANCEL) { self.fileAction(self.picker.Choose(id)); }
+            return;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (!self.state.Busy()) { self.fileAction(self.form.Choose(id)); }
+            return;
+        }
         if (self.table.detail >= 0) {
             if (id == 280) { self.table.detail = -1; }
             return;
@@ -465,7 +558,11 @@ pub class Panel {
         }
         if (id == 203) { self.Page(page, -1); }
         if (id == 204) { self.Page(page, 1); }
-        if (id == 206) { self.state.Import(self.editor.text); }
+        if (page == Profiles && (id == BROWSE || id == DESIGN_NODE)) { self.openFiles(id); return; }
+        if (id == 206) {
+            if (self.editor.text == "") { self.openFiles(BROWSE); }
+            else { self.state.Import(self.editor.text); }
+        }
         if (id == 207) {
             if (self.state.ActivePath() != "") { self.state.Import(self.state.ActivePath()); }
             else { self.state.Status("请选择要重新载入的本地订阅。", true); }
@@ -517,6 +614,14 @@ pub class Panel {
     }
 
     pub fn Key(page: int32, vk: int32, running: bool) -> bool {
+        if (self.fileDialog == BROWSE) {
+            if (!self.state.Busy() || vk == 27) { self.fileAction(self.picker.Key(vk)); }
+            return true;
+        }
+        if (self.fileDialog == DESIGN_NODE) {
+            if (!self.state.Busy()) { self.fileAction(self.form.Key(vk)); }
+            return true;
+        }
         if (self.table.detail >= 0) {
             if (vk == 27 || vk == 13) { self.Choose(page,280,running); }
             return true;
@@ -563,7 +668,10 @@ pub class Panel {
     }
 
     pub fn Input(page: int32, text: string) -> bool {
-        if (self.Modal() || self.state.Busy()) { return false; }
+        if (self.state.Busy()) { return false; }
+        if (self.fileDialog == BROWSE) { return self.picker.Input(text); }
+        if (self.fileDialog == DESIGN_NODE) { return self.form.Input(text); }
+        if (self.Modal()) { return false; }
         if (self.query.Input(text)) { self.offset = 0; self.rebuild(page); return true; }
         return self.editor.Input(text);
     }
@@ -795,14 +903,21 @@ pub class Panel {
     }
 
     fn files(c: Canvas.Canvas) {
-        pathInput().Edit(c,self.editor,"本地 YAML 相对路径，例如 profiles/home.yaml");
+        pathInput().Edit(c,self.editor,"输入 YAML 相对路径，或浏览本地文件");
+        browse().Button(c,"浏览",false);
+        newNode().Button(c,"新建节点",false);
         add().Button(c,"导入文件",true);
         if (self.state.ActivePath() == "") { disabled(c,reload(),"载入当前"); }
         else { reload().Button(c,"载入当前",false); }
         const count = self.count(Profiles);
         if (count == 0) {
             UI.Bounds(224,138,754,450).Card(c);
-            empty(c,601,"layers","还没有订阅","填写本地 YAML 文件的相对路径，按回车导入。","填写路径");
+            c.Rect(582,251,38,38,UI.BlueTint,12);
+            UI.Icon(c,593,262,"layers",UI.Accent);
+            centerText(c,601,304,"还没有订阅",UI.Ink,16,true);
+            centerText(c,601,336,"选择已有的 YAML 配置，或直接填写节点信息。",UI.Muted,13,false);
+            emptyBrowse().Button(c,"选择文件",true);
+            emptyNode().Button(c,"新建节点",false);
             return;
         }
         UI.Text(c,224,138,ToString(count)+" 个订阅",UI.Ink,13,true);
@@ -919,6 +1034,7 @@ pub class Panel {
     }
 
     pub fn Draw(c: Canvas.Canvas, page: int32, dark: bool, failed: bool) {
+        if (self.EditingFile()) { return; }
         if (page == World) { self.drawMap(c); }
         else if (page == Profiles) { self.files(c); }
         else if (page == DNS) { self.dns(c); }
@@ -951,6 +1067,7 @@ pub class Panel {
 
 pub fn New() -> Panel {
     return new Panel {
+        picker:Picker.New(),form:Form.New(),fileDialog:0,inventoryRevision:0,
         state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
         table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", pools:Set.New(), railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
@@ -1025,7 +1142,8 @@ fn WorkspaceEmptyActionsAndProfileCardBounds() {
     panel.Enter(Rules);
     AssertEq(panel.Hit(Rules,610,387),27);
     panel.Enter(Profiles);
-    AssertEq(panel.Hit(Profiles,620,387),205);
+    AssertEq(panel.Hit(Profiles,620,387),DESIGN_NODE);
+    AssertEq(panel.Hit(Profiles,534,387),BROWSE);
     AssertEq(panel.Hit(Profiles,800,103),0);
     panel.state.Open("本地.yml","rules:\n  - MATCH,DIRECT\n","","");
     Assert(panel.state.Ready());
