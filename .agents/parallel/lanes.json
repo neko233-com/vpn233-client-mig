@@ -22,6 +22,7 @@
         "src/Typography.wang",
         "src/FontData.wang",
         "src/SessionViews.wang",
+        "src/TrafficView.wang",
         "src/WorkspaceView.wang",
         "src/ProfilePicker.wang",
         "src/NodeForm.wang",
@@ -97,7 +98,8 @@
         "src/Rotation.wang",
         "src/Udp.wang",
         "src/Worker.wang",
-        "src/Monitor.wang"
+        "src/Monitor.wang",
+        "src/TrafficLedger.wang"
       ],
       "mode": "write"
     },
