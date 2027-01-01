@@ -30,7 +30,7 @@ pub fn New(width: int32, height: int32) -> Canvas.Canvas {
     const c = Base.New(width,height);
     c.colors = [
     0xf9f9fa,0xffffff,0x0b0b0c,0x5b6472,0xe3e5e8,0xf3f4f6,0x3958b9,0x15803d,0xb91c1c,
-    0xbf5600,0x00796f,0xede9fe,0xdbeafe,0xe5eaf5,0xe1f1ea,0xfbf0e5,0xede9fa,
+    0xbf5600,0x00796f,0xfcf0e6,0xe8f4f5,0xe5eaf5,0xe1f1ea,0xfbf0e5,0xede9fa,
     0x6c58b5,0xfbeaec,0xdde1e7,0xe8ebef,0x6f7886,0x959ba5,0xc5cad3,
     0x516887,0xe3e7ec,0xb45309,0xfff5e6,0xf7f8fa,0xeff6ff,0xd5dfed,0xeaf6f2
     ];
@@ -128,6 +128,15 @@ pub class Box {
         self.arcs(c,radius,edge,false);
     }
 
+    pub fn Frame(c: Canvas.Canvas, radius: int32, edge: int32, fill: int32) {
+        self.panel(c,radius,edge,fill);
+    }
+
+    pub fn Dot(c: Canvas.Canvas, ink: int32) {
+        c.Rect(self.x,self.y,self.w,self.h,ink,self.h/2);
+        self.arcs(c,self.h/2,ink,true);
+    }
+
     pub fn Card(c: Canvas.Canvas) { self.panel(c,10,Border,Surface); }
 
     fn center(c: Canvas.Canvas, title: string, ink: int32, px: int32, bold: bool) {
@@ -149,7 +158,7 @@ pub class Box {
     }
 
     pub fn Badge(c: Canvas.Canvas, title: string) {
-        c.Rect(self.x,self.y,self.w,self.h,Accent,self.h/2);
+        self.Dot(c,Accent);
         self.center(c,title,Surface,11,false);
     }
 

@@ -1,5 +1,5 @@
 import Canvas;
-import Style as UI;
+import "Appearance.wang" as UI;
 import "Geo.wang" as Geo;
 import "Globe.wang" as Globe;
 import "DelayBoard.wang" as Delays;
@@ -215,7 +215,7 @@ pub class Atlas {
         self.hover = -1;
         if (self.preview == id) {
             if (r.best == "") {
-                self.message = "No successful sample here. Test nodes first.";
+                self.message = "该地区还没有成功的测速结果，请先测试节点。";
                 return "";
             }
             self.message = "";
@@ -280,23 +280,24 @@ pub class Atlas {
         if (self.hover >= 0) { self.dot(c,self.hover); }
         var highlighted = self.preview;
         if (self.hover >= 0) { highlighted = self.hover; }
-        var legend = "Drag to rotate";
+        var legend = "拖动地球旋转视角";
         if (highlighted >= 0) {
             const region = self.regions.Get(highlighted);
-            legend = region.place.label + " / " + ToString(region.nodes.Len());
+            legend = region.place.localName + " · " + ToString(region.nodes.Len()) + " 个节点";
         }
-        c.Label(258,537,Canvas.Printable(legend,24),UI.Text,2);
-        reset().Button(c,"Reset",false);
+        UI.Icon(c,256,536,"globe",UI.Muted);
+        UI.Text(c,280,538,legend,UI.Muted,13,false);
+        reset().Button(c,"重置视角",false);
     }
 
     fn drawRegions(c: Canvas.Canvas) {
         UI.Bounds(700,142,276,428).Card(c);
-        c.Label(712,153,ToString(self.Count()) + " REGIONS",UI.Muted,2);
+        UI.Text(c,716,154,"地区",UI.Ink,14,true);
+        UI.Text(c,898,154,"共 " + ToString(self.Count()) + " 个",UI.Muted,12,false);
         if (self.Count() == 0) {
-            c.Label(714,212,"No mapped nodes",UI.Text,2);
-            c.Label(714,258,"Use a city name or",UI.Muted,2);
-            c.Label(714,282,"country code in a",UI.Muted,2);
-            c.Label(714,306,"node label.",UI.Muted,2);
+            UI.Icon(c,830,290,"pin",UI.Muted);
+            UI.Text(c,782,323,"没有可定位的节点",UI.Ink,14,true);
+            UI.Text(c,736,353,"节点名称需包含城市名或国家代码。",UI.Muted,12,false);
         }
         for i in 0..PAGE {
             if (self.offset+i >= self.Count()) { break; }
@@ -307,33 +308,33 @@ pub class Atlas {
                 c.Rect(row.x+6,row.y+1,264,46,UI.Highlight,6);
             }
             if (item.primary) { c.Rect(row.x+10,row.y+7,4,32,UI.Success,1); }
-            c.Label(722,row.y+7,Canvas.Printable(item.place.label,15),UI.Text,2);
-            c.Label(910,row.y+7,ToString(item.nodes.Len()),UI.Muted,2);
+            UI.Text(c,722,row.y+7,item.place.localName,UI.Ink,14,true);
+            UI.Text(c,902,row.y+8,ToString(item.nodes.Len())+" 节点",UI.Muted,12,false);
             var info = item.place.code;
-            if (item.primary) { info += " / ACTIVE"; }
+            if (item.primary) { info += " · 当前出口"; }
             if (item.delay > 0) { info += " / " + Delays.Label(item.delay); }
-            c.Label(722,row.y+29,info,UI.Muted,1);
+            UI.Text(c,722,row.y+27,info,UI.Muted,12,false);
         }
-        back().Button(c,"<",false);
-        next().Button(c,">",false);
-        c.Label(793,531,"Page " + ToString(self.offset/PAGE+1),UI.Text,2);
+        back().Button(c,"上一页",false);
+        next().Button(c,"下一页",false);
+        UI.Text(c,812,531,"第 " + ToString(self.offset/PAGE+1) + " 页",UI.Muted,13,false);
     }
 
     pub fn Draw(c: Canvas.Canvas) {
-        const labels = ["Active","Delay","Name","Count"];
-        sortBox().Button(c, "Sort: " + labels[self.sort] + " >", false);
+        const labels = ["当前优先","延迟","名称","节点数量"];
+        sortBox().Button(c, "排序：" + labels[self.sort] + "  ›", false);
         self.drawGlobe(c);
         self.drawRegions(c);
-        c.Label(240,588,"Offline name hints / " + ToString(self.located) + " mapped / " +
-        ToString(self.unknown)+" unknown", UI.Muted, 2);
+        UI.Text(c,240,588,"根据节点名称离线定位，已定位 " + ToString(self.located) + " 个，未识别 " +
+        ToString(self.unknown)+" 个", UI.Muted, 12, false);
     }
 
     pub fn Hint() -> string {
         if (self.message != "") { return self.message; }
-        if (self.preview < 0) { return "Preview a region; select again for its fastest node."; }
+        if (self.preview < 0) { return "选择地区预览，再次点击切换到该地区最快的节点。"; }
         const row = self.regions.Get(self.preview);
-        if (row.best == "") { return "Test nodes to compare this region."; }
-        return "Select again: " + Canvas.Printable(row.best,30) + " / " + Delays.Label(row.delay);
+        if (row.best == "") { return "请先测试节点，比较该地区的延迟。"; }
+        return "再次点击切换到 " + UI.Clip(row.best,320,13,false) + " / " + Delays.Label(row.delay);
     }
 }
 
@@ -358,7 +359,7 @@ fn OfflineRegionSelection() {
     AssertEq(map.Choose(tokyo),"");
     Assert(map.yaw > 139.0 && map.yaw < 141.0);
     AssertEq(map.Choose(tokyo),"");
-    Assert(map.message.Contains("No successful"));
+    Assert(map.message.Contains("还没有成功"));
     Assert(delays.Start("manual"));
     const prefix = ToString(delays.generation) + "\t";
     delays.Receive(prefix+"Tokyo A\t70");

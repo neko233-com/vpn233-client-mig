@@ -36,13 +36,17 @@ foreach ($type in 11,12,13,14,-13,-14,-16,-20) {
     # Two spare columns isolate overhangs. Position outlines at fractional
     # coordinates; WPF's rasterizer resolves subpixel coverage on transparent black.
     $cell = $px + 2 + $px % 2
+    # Keep rasterized overhangs (notably long punctuation) out of adjacent glyphs.
+    $pitch = $cell + 6
     $cols = 32
-    $width = $cols * $cell
-    $height = [int][Math]::Ceiling($chars.Length/$cols) * $cell
+    $width = $cols * $pitch
+    $height = [int][Math]::Ceiling($chars.Length/$cols) * $pitch
     $brush = [Windows.Media.Brushes]::White
     $stroke = if ($bold) { .068*$px } else { .040*$px }
     $pen = [Windows.Media.Pen]::new($brush,$stroke)
     $pen.LineJoin = 'Round'
+    $latin = [Windows.Media.Pen]::new($brush, $(if ($bold) { .094*$px } else { .044*$px }))
+    $latin.LineJoin = 'Round'
     $visual = [Windows.Media.DrawingVisual]::new()
     $dc = $visual.RenderOpen()
     try {
@@ -55,10 +59,11 @@ foreach ($type in 11,12,13,14,-13,-14,-16,-20) {
                 $step = [int][Math]::Round($nominal + $stroke*.85)
                 $advance.Add($step + 32)
             }
-            $x = ($i % $cols)*$cell + 1 + ($step-$nominal)*.5
-            $y = [Math]::Floor($i/$cols)*$cell + 1 + .85*$px
+            $x = ($i % $cols)*$pitch + 4 + ($step-$nominal)*.5
+            $y = [Math]::Floor($i/$cols)*$pitch + 4 + .85*$px
             $dc.PushTransform([Windows.Media.TranslateTransform]::new($x,$y))
-            $dc.DrawGeometry($brush,$pen,$geo)
+            if ($i -lt 95) { $dc.DrawGeometry($brush,$latin,$geo) }
+            else { $dc.DrawGeometry($brush,$pen,$geo) }
             $dc.Pop()
         }
     } finally { $dc.Close() }
@@ -69,7 +74,7 @@ foreach ($type in 11,12,13,14,-13,-14,-16,-20) {
     $mask = [byte[]]::new($chars.Length*($px+2)*$cell/2)
     $dest = 0
     for ($i=0; $i -lt $chars.Length; $i++) {
-        $start = ([int][Math]::Floor($i/$cols)*$cell)*$width + ($i % $cols)*$cell
+        $start = ([int][Math]::Floor($i/$cols)*$pitch+3)*$width + ($i % $cols)*$pitch+3
         for ($row=0; $row -lt ($px+2); $row++) {
             $pos = ($start+$row*$width)*4 + 3
             for ($k=0; $k -lt $cell; $k+=2) {

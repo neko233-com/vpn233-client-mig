@@ -38,7 +38,7 @@ pub class Board {
     pub fn Cancel() {
         if (self.busy) {
             self.requests.TrySend("cancel");
-            self.notice = "Test cancelled";
+            self.notice = "已取消测试";
         }
         self.busy = false;
         self.generation += 1;
@@ -73,7 +73,7 @@ pub class Board {
         if (fields.Len() < 2 || fields[0] != ToString(self.generation)) { return false; }
         if (fields.Len() == 2 && fields[1] == "done") {
             self.busy = false;
-            self.notice = ToString(self.successful) + " / " + ToString(self.total) + " tunnels established";
+            self.notice = ToString(self.successful) + " / " + ToString(self.total) + " 个节点已建立隧道";
             return true;
         }
         if (fields.Len() != 3 || !self.values.Has(fields[1]) || self.Delay(fields[1]) != 0) { return false; }
@@ -126,9 +126,9 @@ pub class Board {
     }
 
     pub fn Summary() -> string {
-        if (self.busy) { return "Testing " + ToString(self.completed) + " / " + ToString(self.total) + "  -  www.gstatic.com:443"; }
+        if (self.busy) { return "正在测试 " + ToString(self.completed) + " / " + ToString(self.total) + "  -  www.gstatic.com:443"; }
         if (self.notice != "") { return self.notice; }
-        return "CONNECT www.gstatic.com:443 (not TLS)";
+        return "隧道测试 www.gstatic.com:443（不含 TLS）";
     }
 }
 
@@ -142,9 +142,9 @@ pub fn New() -> Board {
 
 pub fn Label(ms: int64) -> string {
     if (ms > 0) { return ToString(ms) + " ms"; }
-    if (ms == -2) { return "Unsupported"; }
-    if (ms < 0) { return "Failed"; }
-    return "Not tested";
+    if (ms == -2) { return "不支持"; }
+    if (ms < 0) { return "失败"; }
+    return "未测试";
 }
 
 pub fn Faster(a: int64, b: int64) -> bool {

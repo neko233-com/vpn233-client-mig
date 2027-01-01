@@ -56,6 +56,8 @@ pub class State {
     private selection: string;
     private newGroups: string;
     names: string;
+    kinds: Map<string,string>;
+    private newKinds: List<string>;
     rules: string;
     listen: int64;
     revision: int64;
@@ -104,6 +106,13 @@ pub class State {
 
     fn commit(persist: bool) {
         self.book = self.draft.Copy();
+        if (self.content != self.text) {
+            const nodes = self.newNames.Split("\n");
+            self.kinds = Map.New();
+            for i in 0..self.newKinds.Len() {
+                self.kinds.Set(nodes[i], self.newKinds.Get(i));
+            }
+        }
         self.text = self.content;
         self.content = "";
         self.selection = self.node;
@@ -127,6 +136,7 @@ pub class State {
             if (running) { self.abort("Stop the proxy first."); return; }
             self.newGroups = "";
             self.newNames = "";
+            self.newKinds = List.New();
             self.newRules = "";
             self.newPort = 0;
             self.node = "";
@@ -144,6 +154,11 @@ pub class State {
         if (self.draft.Encode() == "") { self.abort("Workspace exceeds its size limit."); return; }
         self.newGroups = cfg.graph.Display();
         self.newNames = cfg.names;
+        self.newKinds = List.New();
+        for i in 0..cfg.nodes.Len() {
+            const proxy = cfg.nodes.Get(i);
+            self.newKinds.Push(proxy.kind);
+        }
         self.newRules = cfg.originalRules;
         self.newPort = cfg.listen;
         if (running) {
@@ -286,6 +301,6 @@ pub fn New() -> State {
     return new State {
         book:Catalog.New(), text:"", selected:"", groups:"", selection:"", newGroups:"", names:"", rules:"", listen:0, revision:0, generation:"",
         message:"", failed:false, phase:IDLE, draft:Catalog.New(), path:"", content:"",
-        node:"", newNames:"", newRules:"", newPort:0, readOnly:false
+        kinds:Map.New(), newKinds:List.New(), node:"", newNames:"", newRules:"", newPort:0, readOnly:false
     };
 }

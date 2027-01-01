@@ -1,0 +1,206 @@
+import Canvas;
+import "Appearance.wang" as UI;
+import "Workspace.wang" as Workspace;
+import "WorkspaceView.wang" as Pages;
+import "SessionViews.wang" as Views;
+
+pub const Toggle = 4;
+pub const ModeStart = 11;
+pub const Navigate = 21;
+fn power() -> UI.Box { return UI.Bounds(881,19,97,32); }
+fn segment(x: int32,y: int32,i: int32) -> UI.Box { return UI.Bounds(x+2+i*56,y+2,56,28); }
+fn profile() -> UI.Box { return UI.Bounds(224,86,400,144); }
+fn node() -> UI.Box { return UI.Bounds(636,86,342,144); }
+fn usage() -> UI.Box { return UI.Bounds(224,362,754,226); }
+fn metric(index: int32) -> UI.Box { return UI.Bounds(238+index%3*245,471+index/3*55,236,48); }
+fn shortcut(i: int32) -> UI.Box { return UI.Bounds(224+i*255,600,244,40); }
+fn destination(i: int32) -> int32 {
+    const targets = [Pages.World,Pages.Rules,5];
+    return targets[i];
+}
+
+pub fn Mode(i: int32) -> string {
+    const modes = ["rule","global","direct"];
+    return modes[i];
+}
+
+pub fn Hit(x: int32,y: int32,home: bool) -> int32 {
+    if (power().Contains(x,y)) { return Toggle; }
+    for i in 0..3 {
+        if (segment(600,19,i).Contains(x,y) || (home && segment(623,285,i).Contains(x,y))) { return ModeStart+i; }
+    }
+    if (!home) { return 0; }
+    if (profile().Contains(x,y)) { return Navigate+Pages.Profiles; }
+    if (node().Contains(x,y)) { return Navigate+Pages.Nodes; }
+    if (metric(2).Contains(x,y)) { return Navigate+3; }
+    if (usage().Contains(x,y)) { return Navigate+4; }
+    for i in 0..3 {
+        if (shortcut(i).Contains(x,y)) { return Navigate+destination(i); }
+    }
+    return 0;
+}
+
+fn center(c: Canvas.Canvas,x: int32,y: int32,text: string,ink: int32,px: int32,bold: bool) {
+    UI.Text(c,x-UI.Width(text,px,bold)/2,y,text,ink,px,bold);
+}
+
+fn modes(c: Canvas.Canvas,x: int32,y: int32,w: int32,mode: string,hover: int32) {
+    const names = ["规则","全局","直连"];
+    UI.Bounds(x,y,w,32).Frame(c,6,UI.Border,UI.Surface);
+    for i in 0..3 {
+        const box = segment(x,y,i);
+        const on = Mode(i) == mode;
+        if (on) {
+            c.Rect(box.x,box.y+1,box.w,box.h,UI.Border,5);
+            c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,5);
+        } else if (hover == ModeStart+i) {
+            c.Rect(box.x,box.y,box.w,box.h,UI.Background,5);
+        }
+        center(c,box.x+28,y+9,names[i],UI.Ink,13,on);
+    }
+}
+
+pub fn Header(c: Canvas.Canvas,page: int32,state: Workspace.State,running: bool,failed: bool,hover: int32) {
+    c.Rect(204,69,796,1,UI.Border,0);
+    c.Rect(224,22,3,26,UI.Accent,1);
+    UI.Text(c,237,24,Pages.PageName(page),UI.Ink,20,true);
+    modes(c,600,19,172,state.book.mode,hover);
+    var status = "未连接";
+    var ink = UI.Muted;
+    var fill = UI.Highlight;
+    var label = "启动代理";
+    if (failed) { status = "启动失败"; ink = UI.Danger; fill = UI.RedTint; }
+    if (running) { status = "监听中"; ink = UI.Success; fill = UI.GreenTint; label = "停止代理"; }
+    if (state.Busy()) { label = "请稍候"; }
+    c.Rect(784,23,85,24,fill,12);
+    UI.Bounds(796,32,6,6).Dot(c,ink);
+    center(c,833,29,status,ink,12,false);
+    power().Button(c,label,true);
+}
+
+fn details(c: Canvas.Canvas,space: Workspace.State) {
+    profile().Card(c);
+    node().Card(c);
+    UI.Section(c,238,99,"layers","当前订阅",UI.Accent,UI.BlueTint);
+    UI.Section(c,650,99,"pin","当前节点",UI.Accent,UI.BlueTint);
+    UI.Bounds(556,98,54,28).Button(c,"管理",false);
+    UI.Bounds(910,98,54,28).Button(c,"管理",false);
+    if (!space.Ready()) {
+        center(c,424,138,"还没有订阅",UI.Ink,14,true);
+        center(c,424,162,"添加本地 YAML 配置后，可在这里查看订阅信息",UI.Muted,12,false);
+        UI.Bounds(380,187,88,30).Button(c,"添加订阅",true);
+    } else {
+        var name = space.ActivePath();
+        if (name == "") { name = "本地配置"; }
+        UI.Text(c,238,139,UI.Clip(name,292,16,true),UI.Ink,16,true);
+        UI.Bounds(548,136,62,22).Badge(c,"使用中");
+        UI.Text(c,238,170,"来源",UI.Muted,12,false);
+        UI.Text(c,560,170,"本地文件",UI.Ink,12,false);
+        UI.Text(c,238,196,"节点数量",UI.Muted,12,false);
+        const count = ToString(space.kinds.Len()) + " 个";
+        UI.Text(c,608-UI.Width(count,12,false),196,count,UI.Ink,12,false);
+    }
+
+    if (space.selected == "") {
+        center(c,807,138,"尚未选择节点",UI.Ink,14,true);
+        center(c,807,162,"可在节点页选择代理出口",UI.Muted,12,false);
+        UI.Bounds(756,187,102,30).Button(c,"去选择节点",true);
+    } else {
+        UI.Text(c,650,139,UI.Clip(space.selected,307,16,true),UI.Ink,16,true);
+        if (space.kinds.Has(space.selected)) {
+            UI.Bounds(650,166,64,21).Badge(c,space.kinds.Get(space.selected).ToUpper());
+        }
+        c.Rect(650,193,314,1,UI.Border,0);
+        UI.Text(c,650,203,"默认策略组",UI.Muted,12,false);
+        UI.Text(c,900,203,"切换节点",UI.Accent,12,false);
+        UI.Icon(c,950,201,"chevron",UI.Accent);
+    }
+}
+
+fn unavailable(c: Canvas.Canvas,x: int32,icon: string,name: string) {
+    UI.Bounds(x,285,167,35).Frame(c,8,UI.Border,UI.Background);
+    UI.Icon(c,x+10,294,icon,UI.Ink);
+    UI.Text(c,x+33,296,name,UI.Ink,13,true);
+    c.Rect(x+106,292,53,21,UI.Surface,10);
+    UI.Text(c,x+114,296,"未开放",UI.Muted,12,false);
+}
+
+fn routing(c: Canvas.Canvas,space: Workspace.State,running: bool,failed: bool,hover: int32) {
+    UI.Bounds(224,242,371,108).Card(c);
+    UI.Section(c,238,253,"shield","网络接管",UI.Muted,UI.Highlight);
+    unavailable(c,238,"server","系统代理");
+    unavailable(c,414,"bolt","TUN 模式");
+    var info = "当前仅支持手动配置本地代理";
+    var ink = UI.Muted;
+    if (running) { info = "本地代理  127.0.0.1:" + ToString(space.listen); }
+    if (failed) { info = "启动失败，请检查监听端口和配置"; ink = UI.Danger; }
+    if (space.failed) { info = Pages.Notice(space.message); ink = UI.Danger; }
+    UI.Text(c,238,327,UI.Clip(info,342,11,false),ink,11,false);
+    UI.Bounds(607,242,371,108).Card(c);
+    UI.Section(c,623,253,"globe","代理模式",UI.Accent,UI.BlueTint);
+    modes(c,623,285,340,space.book.mode,hover);
+    var hint = "按订阅规则分流";
+    if (space.book.mode == "global") { hint = "所有请求通过代理节点转发"; }
+    if (space.book.mode == "direct") { hint = "所有请求直接连接，不使用代理节点"; }
+    UI.Text(c,624,327,hint,UI.Muted,11,false);
+}
+
+fn stat(c: Canvas.Canvas,index: int32,icon: string,title: string,value: string,ink: int32) {
+    const box = metric(index);
+    box.Frame(c,7,UI.Border,UI.Background);
+    UI.Icon(c,box.x+8,box.y+4,icon,ink);
+    UI.Text(c,box.x+28,box.y+7,title,UI.Muted,11,false);
+    UI.Text(c,box.x+11,box.y+24,value,UI.Ink,16,true);
+}
+
+fn duration(s: int64) -> string {
+    if (s < 60) { return ToString(s)+" 秒"; }
+    if (s < 3600) { return ToString(s/60)+" 分 "+ToString(s%60)+" 秒"; }
+    return ToString(s/3600)+" 时 "+ToString(s/60%60)+" 分";
+}
+
+pub fn Speed(rate: int64,running: bool) -> string {
+    if (!running) { return "0 B/s"; }
+    return Views.Amount(rate)+"/s";
+}
+
+fn traffic(c: Canvas.Canvas,monitor: Views.Panel,running: bool,seconds: int64) {
+    usage().Card(c);
+    UI.Section(c,238,373,"chart","流量统计",UI.Download,UI.GreenTint);
+    UI.Text(c,342,381,"最近两分钟",UI.Muted,11,false);
+    UI.Bounds(848,384,6,6).Dot(c,UI.Download);
+    UI.Text(c,860,380,"下载",UI.Muted,11,false);
+    UI.Bounds(913,384,6,6).Dot(c,UI.Upload);
+    UI.Text(c,925,380,"上传",UI.Muted,11,false);
+    const series = monitor.series;
+    if (series.Count() > 0) { series.Draw(c,238,408,726,54); }
+    else {
+        c.Rect(238,408,726,54,UI.Background,7);
+        var text = "连接后将在这里显示实时曲线";
+        if (running) { text = "正在采集流量"; }
+        center(c,601,429,text,UI.Muted,12,false);
+    }
+    stat(c,0,"up","上传速度",Speed(series.upRate,running),UI.Upload);
+    stat(c,1,"down","下载速度",Speed(series.downRate,running),UI.Download);
+    stat(c,2,"link","活跃连接",ToString(monitor.data.live.Len()),UI.Success);
+    stat(c,3,"up","上传量",Views.Amount(monitor.data.up),UI.Muted);
+    stat(c,4,"down","下载量",Views.Amount(monitor.data.down),UI.Muted);
+    stat(c,5,"clock","在线时长",duration(seconds),UI.Muted);
+}
+
+pub fn Draw(c: Canvas.Canvas,space: Workspace.State,monitor: Views.Panel,running: bool,failed: bool,seconds: int64,hover: int32) {
+    details(c,space);
+    routing(c,space,running,failed,hover);
+    traffic(c,monitor,running,seconds);
+    const icons = ["globe","rules","log"];
+    const names = ["世界地图","规则","日志"];
+    const inks = [UI.Accent,UI.Purple,UI.Danger];
+    for i in 0..3 {
+        const b = shortcut(i);
+        b.Card(c);
+        if (hover == Navigate+destination(i)) { c.Rect(b.x+1,b.y+1,b.w-2,b.h-2,UI.Highlight,9); }
+        UI.Icon(c,b.x+13,b.y+12,icons[i],inks[i]);
+        UI.Text(c,b.x+37,b.y+13,names[i],UI.Ink,13,true);
+        UI.Icon(c,b.x+b.w-28,b.y+12,"chevron",UI.Muted);
+    }
+}

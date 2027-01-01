@@ -1,6 +1,6 @@
 import "Coast.wang" as Coast;
 import Canvas;
-import Style as UI;
+import "Appearance.wang" as UI;
 
 const DEGREE: float64 = 0.017453292519943295;
 
@@ -194,9 +194,9 @@ pub class Globe {
             while (i < row.spans.Len()) {
                 const left = row.spans.Get(i);
                 const right = row.spans.Get(i+1);
-                self.rows.Get(j-1).line(c, cx, top+j-1, left, right, UI.Text);
-                self.rows.Get(j+1).line(c, cx, top+j+1, left, right, UI.Text);
-                row.line(c, cx, top+j, left-1, right+1, UI.Text);
+                self.rows.Get(j-1).line(c, cx, top+j-1, left, right, UI.Ink);
+                self.rows.Get(j+1).line(c, cx, top+j+1, left, right, UI.Ink);
+                row.line(c, cx, top+j, left-1, right+1, UI.Ink);
                 i += 2;
             }
         }

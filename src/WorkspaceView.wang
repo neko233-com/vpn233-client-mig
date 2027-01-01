@@ -80,7 +80,7 @@ fn pill(c: Canvas.Canvas, x: int32, y: int32, name: string, selected: bool) {
     var ink = UI.Muted;
     if (selected) { bg = UI.Accent; ink = UI.Surface; }
     const w = UI.Width(name,12,false)+16;
-    c.Rect(x,y,w,20,bg,10);
+    UI.Bounds(x,y,w,20).Dot(c,bg);
     UI.Text(c,x+8,y+4,name,ink,12,false);
 }
 
@@ -316,7 +316,10 @@ pub class Panel {
         }
         if (page == World) {
             if (mapGroup().Contains(x,y) && self.state.groups != "") { return 232; }
-            if (mapTest().Contains(x,y) && self.samples.total > 0) { return 270; }
+            if (mapTest().Contains(x,y)) {
+                if (self.samples.total == 0) { return 27; }
+                return 270;
+            }
             return self.atlas.Hit(x,y);
         }
         if (page == Profiles || page == Nodes || page == Rules) {
@@ -489,18 +492,6 @@ pub class Panel {
         return "测试全部";
     }
 
-    fn summary() -> string {
-        if (self.samples.busy) {
-            return "正在测试 " + ToString(self.samples.completed) + " / " + ToString(self.samples.total) + "   www.gstatic.com:443";
-        }
-        if (self.samples.notice == "Test cancelled") { return "已取消测试"; }
-        if (self.samples.notice.EndsWith(" tunnels established")) {
-            return "隧道建立成功 " + ToString(self.samples.successful) + " / " + ToString(self.samples.total);
-        }
-        if (self.samples.notice != "") { return self.samples.notice; }
-        return "测试通过节点建立到 www.gstatic.com:443 的隧道，不包含 TLS 握手。";
-    }
-
     fn pager(c: Canvas.Canvas, page: int32) {
         const total = self.count(page);
         const size = self.size(page);
@@ -550,8 +541,7 @@ pub class Panel {
         var border = UI.Border;
         var fill = UI.Background;
         if (active) { border = UI.Accent; fill = UI.BlueTint; }
-        c.Rect(card.x,card.y,card.w,card.h,border,8);
-        c.Rect(card.x+1,card.y+1,card.w-2,card.h-2,fill,7);
+        card.Frame(c,8,border,fill);
         const ms = self.samples.Delay(title);
         var label = "—";
         var color = UI.Muted;
@@ -563,7 +553,7 @@ pub class Panel {
             else if (ms < 0) { label = "失败"; color = UI.Danger; }
             else if (self.samples.busy) { label = "测试中"; }
         } else if (title.ToUpper() == "DIRECT" || title.ToUpper() == "REJECT") { kind = "策略"; }
-        c.Rect(card.x+10,card.y+13,7,7,color,3);
+        UI.Bounds(card.x+10,card.y+13,6,6).Dot(c,color);
         UI.Text(c,card.x+23,card.y+9,UI.Clip(title,161,13,true),UI.Ink,13,true);
         right(c,card.x+card.w-12,card.y+10,label,color);
         pill(c,card.x+10,card.y+28,kind,false);
@@ -657,8 +647,7 @@ pub class Panel {
         if (file.ToLower().EndsWith(".yml")) { suffix = 4; }
         const active = index == self.state.book.active;
         if (active) {
-            c.Rect(box.x,box.y,box.w,box.h,UI.Accent,10);
-            c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.BlueTint,9);
+            box.Frame(c,10,UI.Accent,UI.BlueTint);
             var marker = "使用中";
             if (!self.state.Ready()) { marker = "不可用"; }
             pill(c,box.x+246,box.y+11,marker,true);
@@ -779,11 +768,11 @@ pub class Panel {
         else if (!self.state.Busy()) {
             if (page == Nodes) {
                 hint = "";
-                if (self.samples.total > 0) { hint = self.summary(); }
+                if (self.samples.total > 0) { hint = self.samples.Summary(); }
             }
             if (page == World) {
                 hint = self.atlas.Hint();
-                if (self.samples.busy) { hint = self.summary(); }
+                if (self.samples.busy) { hint = self.samples.Summary(); }
             }
             if (page == Rules && self.state.Ready()) {
                 hint = "按顺序匹配，首条命中的规则生效。";

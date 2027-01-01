@@ -4,13 +4,14 @@ import Utf8;
 pub class Place {
     key: string;
     label: string;
+    localName: string;
     code: string;
     lat: float64;
     lon: float64;
 }
 
 fn unknown() -> Place {
-    return new Place { key:"", label:"", code:"", lat:0.0, lon:0.0 };
+    return new Place { key:"", label:"", localName:"", code:"", lat:0.0, lon:0.0 };
 }
 
 fn synthetic(text: string) -> bool {
@@ -101,7 +102,9 @@ pub class Index {
     fn add(key: string, label: string, lat: float64, lon: float64, cities: string, regions: string) {
         const code = key.Substr(0, 2);
         const place = self.places.Len() as int32;
-        self.places.Push(new Place { key:key, label:label, code:code, lat:lat, lon:lon });
+        var localName = cities.Split("|")[0];
+        if (localName == "") { localName = regions.Split("|")[0]; }
+        self.places.Push(new Place { key:key, label:label, localName:localName, code:code, lat:lat, lon:lon });
         // Prefer an explicit centroid (US, CA), otherwise the first listed
         // city represents a region when only the flag is known.
         if (key == code || !self.regions.Has(code)) { self.regions.Set(code, place); }
@@ -136,7 +139,7 @@ pub class Index {
         if (selected < 0 && self.regions.Has(input.flag)) { selected = self.regions.Get(input.flag); }
         if (selected < 0) { return unknown(); }
         const best = self.places.Get(selected);
-        return new Place { key:best.key, label:best.label, code:best.code, lat:best.lat, lon:best.lon };
+        return new Place { key:best.key, label:best.label, localName:best.localName, code:best.code, lat:best.lat, lon:best.lon };
     }
 }
 
@@ -265,6 +268,7 @@ fn GeoFallbacks() {
     const found = geo.Locate("US-East");
     AssertEq(found.code, "US");
     AssertEq(found.label, "New York");
+    AssertEq(found.localName, "纽约");
     AssertEq(found.lat, 40.71);
     AssertEq(found.lon, -74.01);
     found.key = "";
