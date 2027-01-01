@@ -1,0 +1,345 @@
+// The caller owns both the accepted socket and any eventual upstream socket.
+// Never buffer across the handshake boundary: the next byte can be TLS data.
+import Uri;
+
+pub class Request {
+    host: string;
+    port: int64;
+    kind: string;
+}
+
+fn invalid() -> Request {
+    return new Request { host: "", port: 0, kind: "" };
+}
+
+fn send(client: int64, data: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len()) {
+        const n = Net.TryTcpSendWindow(client, data, offset, data.Len() - offset);
+        if (n <= 0) { return false; }
+        offset += n;
+    }
+    return true;
+}
+
+pub fn Reply(client: int64, kind: string, code: int64) {
+    if (kind == "socks") {
+        const response = Bytes.New(10);
+        response[0] = 5;
+        response[1] = code as int32;
+        response[3] = 1;
+        send(client, response);
+    } else if (kind == "http") {
+        if (code == 0) {
+            send(client, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            return;
+        }
+        var status = "502 Bad Gateway";
+        if (code == 2) { status = "403 Forbidden"; }
+        if (code == 400) { status = "400 Bad Request"; }
+        send(client, Bytes.FromString("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+    }
+}
+
+// A CONNECT target is strictly host:port, not a URL. Use the built-in URI
+// validator for DNS, IPv4, IPv6 and rejection of ambiguous numeric spellings.
+fn target(authority: string, kind: string) -> Request {
+    if (authority.Len() > 260 || !authority.Contains(":") || authority.EndsWith("]")) { return invalid(); }
+    if (authority.Contains("/") || authority.Contains("?") || authority.Contains("#")) { return invalid(); }
+    const origin = Uri.origin("http://" + authority, 267);
+    if (!origin.ok || origin.port <= 0) { return invalid(); }
+    var host = origin.host;
+    const data = Bytes.FromString(host);
+    if (host.StartsWith("[")) {
+        host = data.Slice(1, data.Len() - 1).AsString();
+    } else if (host.EndsWith(".")) {
+        host = data.Slice(0, data.Len() - 1).AsString();
+    }
+    return new Request { host: host, port: origin.port as int64, kind: kind };
+}
+
+fn httpHeaders(data: bytes, length: int32) -> Request {
+    const lines = data.Slice(0, length).AsString().Split("\r\n");
+    if (lines.Len() > 101) { return invalid(); }
+    const first = lines[0].Split(" ");
+    if (first.Len() != 3 || first[0] != "CONNECT") { return invalid(); }
+    if (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") { return invalid(); }
+    const request = target(first[1], "http");
+    if (request.kind == "") { return request; }
+    var hasHost = false;
+    var hasLength = false;
+    var i: int32 = 1;
+    while (i < lines.Len()) {
+        const line = lines[i];
+        const colon = line.IndexOf(":") as int32;
+        if (colon < 1) { return invalid(); }
+        const raw = Bytes.FromString(line);
+        var j: int32 = 0;
+        while (j < colon) {
+            const c = raw[j] as int32;
+            if (!(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45)) {
+                return invalid();
+            }
+            j += 1;
+        }
+        const name = raw.Slice(0, colon).AsString().ToLower();
+        const value = raw.Slice(colon + 1, raw.Len()).AsString().Trim();
+        if (name == "transfer-encoding") { return invalid(); }
+        if (name == "content-length") {
+            if (hasLength || value != "0") { return invalid(); }
+            hasLength = true;
+        }
+        if (name == "host") {
+            if (hasHost || value.ToLower() != first[1].ToLower()) { return invalid(); }
+            hasHost = true;
+        }
+        i += 1;
+    }
+    return request;
+}
+
+fn ipv6(data: bytes) -> string {
+    const digits = b"0123456789abcdef";
+    const text = Bytes.New(39);
+    var i: int32 = 0;
+    var j: int32 = 0;
+    while (i < 16) {
+        if (i > 0 && i % 2 == 0) {
+            text[j] = 58;
+            j += 1;
+        }
+        const c = data[i] as int32;
+        text[j] = digits[c / 16] as int32;
+        text[j + 1] = digits[c % 16] as int32;
+        i += 1;
+        j += 2;
+    }
+    return text.AsString();
+}
+
+// Read only as far as the current frame. A partial header must not stall
+// already established tunnels or consume a pipelined TLS ClientHello.
+pub class Handshake {
+    client: int64;
+    request: Request;
+    data: bytes;
+    used: int32;
+    want: int32;
+    stage: string;
+    deadline: int64;
+
+    fn fail(kind: string, code: int64) -> bool {
+        Reply(self.client, kind, code);
+        return true;
+    }
+
+    fn frame(next: string, length: int32) {
+        self.stage = next;
+        self.used = 0;
+        self.want = length;
+    }
+
+    fn header() -> bool {
+        const data = self.data;
+        const i = self.used - 1;
+        const c = data[i] as int32;
+        if (c == 10) {
+            if (data[i-1] != 13) { return self.fail("http", 400); }
+            if (i >= 4 && data[i-2] == 10) {
+                self.request = httpHeaders(data, i-3);
+                if (self.request.kind == "") { return self.fail("http", 400); }
+                return true;
+            }
+        } else if (data[i-1] == 13 || c > 126 || (c < 32 && c != 13 && c != 9)) {
+            return self.fail("http", 400);
+        }
+        if (self.used == data.Len()) { return self.fail("http", 400); }
+        self.want += 1;
+        return false;
+    }
+
+    fn socks() -> bool {
+        const data = self.data;
+        if (self.stage == "count") {
+            if (data[0] == 0) { send(self.client, Crypto.HexDecodeBytes("05ff")); return true; }
+            self.frame("methods", data[0] as int32);
+        } else if (self.stage == "methods") {
+            var i: int32 = 0;
+            while (i < self.used && data[i] != 0) { i += 1; }
+            if (i == self.used) { send(self.client, Crypto.HexDecodeBytes("05ff")); return true; }
+            if (!send(self.client, Crypto.HexDecodeBytes("0500"))) { return true; }
+            self.frame("request", 4);
+        } else if (self.stage == "request") {
+            if (data[0] != 5 || data[2] != 0) { return self.fail("socks", 1); }
+            if (data[1] != 1) { return self.fail("socks", 7); }
+            if (data[3] == 1) { self.frame("ipv4", 4); }
+            else if (data[3] == 4) { self.frame("ipv6", 16); }
+            else if (data[3] == 3) { self.frame("length", 1); }
+            else { return self.fail("socks", 8); }
+        } else if (self.stage == "length") {
+            if (data[0] == 0) { return self.fail("socks", 8); }
+            self.frame("domain", data[0] as int32);
+        } else if (self.stage == "port") {
+            const port = (data[0] as int64) * 256 + (data[1] as int64);
+            if (port == 0) { return self.fail("socks", 1); }
+            self.request.port = port;
+            self.request.kind = "socks";
+            return true;
+        } else {
+            if (self.stage == "ipv4") {
+                self.request.host = ToString(data[0]) + "." + ToString(data[1]) + "." + ToString(data[2]) + "." + ToString(data[3]);
+            } else if (self.stage == "ipv6") {
+                self.request.host = ipv6(data);
+            } else {
+                var i: int32 = 0;
+                while (i < self.used) {
+                    const c = data[i] as int32;
+                    if (c < 33 || c > 126 || c == 58) { return self.fail("socks", 8); }
+                    i += 1;
+                }
+                const host = target(data.Slice(0, self.used).AsString() + ":1", "socks").host;
+                if (host == "") { return self.fail("socks", 8); }
+                self.request.host = host;
+            }
+            self.frame("port", 2);
+        }
+        return false;
+    }
+
+    // true: final request (empty kind on error); false: poll again.
+    pub fn Advance() -> bool {
+        if (Time.NowMs() >= self.deadline) { return true; }
+        var budget = 1024;
+        while (budget > 0) {
+            const n = Net.TryTcpRecvInto(self.client, self.data, self.used, self.want - self.used);
+            if (n == -1) { return false; }
+            if (n <= 0) { return true; }
+            self.used += n;
+            budget -= n;
+            if (self.used < self.want) { continue; }
+            if (self.stage == "prefix") {
+                if (self.data[0] == 5) { self.frame("count", 1); }
+                else if (self.data[0] == 67) { self.stage = "http"; self.want = 2; }
+                else { return self.fail("http", 400); }
+            } else if (self.stage == "http") {
+                if (self.header()) { return true; }
+            } else if (self.socks()) { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn Begin(client: int64) -> Handshake {
+    Net.TcpSetNonblocking(client, true);
+    return new Handshake {
+        client: client, request: invalid(), data: Bytes.New(8192),
+        used: 0, want: 1, stage: "prefix", deadline: Time.NowMs() + 5000
+    };
+}
+
+fn Read(client: int64) -> Request {
+    const handshake = Begin(client);
+    const until = Time.NowMs() + 1000;
+    var tries = 1000;
+    while (!handshake.Advance()) {
+        Assert(Time.NowMs() < until && tries > 0);
+        Time.SleepMs(1);
+        tries -= 1;
+    }
+    Net.TcpSetNonblocking(client, false);
+    if (handshake.request.kind == "") { return invalid(); }
+    return handshake.request;
+}
+
+@Test
+fn authorityValidation() {
+    AssertEq(target("EXAMPLE.Org.:443", "http").host, "example.org");
+    AssertEq(target("[::1]:80", "http").host, "0000:0000:0000:0000:0000:0000:0000:0001");
+    AssertEq(target("[::1]", "http").kind, "");
+    AssertEq(target("127.1:42", "http").kind, "");
+    AssertEq(target("user@example.org:443", "http").kind, "");
+    AssertEq(target("example.org", "http").kind, "");
+    AssertEq(target("example.org:0", "http").kind, "");
+    AssertEq(target("example.org:65536", "http").kind, "");
+    AssertEq(target("example.org:123/?foo", "http").kind, "");
+}
+
+@Test
+fn httpConnectLeavesEarlyData() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.SetTimeout(client, 1000);
+    Net.TcpSend(client, "CONNE");
+    Net.TcpSend(client, "CT ExAmple.org:443 HTTP/1.1\r\nHost: example.org:443\r\nProxy-Connection: keep-alive\r\n\r\n");
+    Net.TcpSendHex(client, "160300ff");
+    const request = Read(server);
+    AssertEq(request.kind, "http");
+    AssertEq(request.host, "example.org");
+    AssertEq(request.port, 443);
+    Net.SetTimeout(server, 1000);
+    AssertEq(Net.TcpRecvHex(server, 4), "160300ff");
+    Reply(server, request.kind, 0);
+    AssertEq(Net.TcpRecv(client, 128), "HTTP/1.1 200 Connection Established\r\n\r\n");
+    Net.Close(server);
+    Net.Close(client);
+    Net.Close(listener);
+}
+
+@Test
+fn httpRejectsAmbiguity() {
+    const a = b"CONNECT example.org:443 HTTP/1.1\r\nHost: other.org:443";
+    const b = b"CONNECT example.org:443 HTTP/1.1\r\nContent-Length: 2";
+    const c = b"CONNECT example.org:443 HTTP/1.1\r\nTransfer-Encoding: chunked";
+    const d = b"CONNECT example.org:443 HTTP/1.1\r\n Host: example.org:443";
+    AssertEq(httpHeaders(a, a.Len()).kind, "");
+    AssertEq(httpHeaders(b, b.Len()).kind, "");
+    AssertEq(httpHeaders(c, c.Len()).kind, "");
+    AssertEq(httpHeaders(d, d.Len()).kind, "");
+}
+
+fn checkSocks(hex: string, host: string, port: int64, response: string) {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.SetTimeout(client, 1000);
+    Net.TcpSendHex(client, "05");
+    Net.TcpSendHex(client, hex + "ff");
+    const request = Read(server);
+    AssertEq(request.host, host);
+    AssertEq(request.port, port);
+    if (port > 0) {
+        AssertEq(request.kind, "socks");
+        Net.SetTimeout(server, 1000);
+        AssertEq(Net.TcpRecvHex(server, 1), "ff");
+        Reply(server, request.kind, 0);
+    } else {
+        AssertEq(request.kind, "");
+    }
+    var reply = "";
+    while (reply.Len() < response.Len()) {
+        const chunk = Net.TcpRecvHex(client, 12);
+        Assert(chunk.Len() > 0);
+        reply += chunk;
+    }
+    AssertEq(reply, response);
+    Net.Close(server);
+    Net.Close(client);
+    Net.Close(listener);
+}
+
+@Test
+fn socksAddresses() {
+    const success = "050005000001000000000000";
+    checkSocks("020200050100030b6578616d706c652e6f726701bb", "example.org", 443, success);
+    checkSocks("0100050100017f000001ffff", "127.0.0.1", 65535, success);
+    checkSocks("01000501000420010db80000000000000000000000010050", "2001:0db8:0000:0000:0000:0000:0000:0001", 80, success);
+}
+
+@Test
+fn socksRefusals() {
+    checkSocks("0102", "", 0, "05ff");
+    checkSocks("010005030001", "", 0, "050005070001000000000000");
+    checkSocks("01000501000300", "", 0, "050005080001000000000000");
+    checkSocks("0100050100017f0000010000", "", 0, "050005010001000000000000");
+}

@@ -1,37 +1,168 @@
 {
   "concurrency": 32,
   "lanes": [
-    {"id":"L00","name":"integration","owns":["*"],"mode":"merge-only","note":"只做合并、冲突解决和最终门禁；不直接实现页面。"},
-    {"id":"L01","name":"dashboard","owns":["internal/ui/dashboard.go"],"mode":"write"},
-    {"id":"L02","name":"proxies","owns":["internal/ui/proxies.go"],"mode":"write"},
-    {"id":"L03","name":"map-view","owns":["internal/ui/worldmap.go","internal/ui/worldglobe.go"],"mode":"write"},
-    {"id":"L04","name":"map-data","owns":["internal/ui/worldmap_data.go"],"mode":"write"},
-    {"id":"L05","name":"connections","owns":["internal/ui/connections.go"],"mode":"write"},
-    {"id":"L06","name":"profiles","owns":["internal/ui/profiles.go"],"mode":"write"},
-    {"id":"L07","name":"rules","owns":["internal/ui/rules.go"],"mode":"write"},
-    {"id":"L08","name":"logs","owns":["internal/ui/logs.go"],"mode":"write"},
-    {"id":"L09","name":"settings-ui","owns":["internal/ui/settings.go"],"mode":"write"},
-    {"id":"L10","name":"widgets","owns":["internal/ui/widgets.go"],"mode":"write"},
-    {"id":"L11","name":"theme","owns":["internal/ui/theme.go"],"mode":"write"},
-    {"id":"L12","name":"shell","owns":["internal/ui/ui.go"],"mode":"write"},
-    {"id":"L13","name":"geo","owns":["internal/geo/"],"mode":"write"},
-    {"id":"L14","name":"app-state","owns":["internal/app/app.go","internal/app/connections.go","internal/app/connections_test.go","internal/app/logs.go","internal/app/logs_test.go","internal/app/health.go"],"mode":"write"},
-    {"id":"L15","name":"core-api","owns":["internal/core/api.go"],"mode":"write"},
-    {"id":"L16","name":"core-config","owns":["internal/core/config.go","internal/core/config_test.go"],"mode":"write"},
-    {"id":"L17","name":"profile-model","owns":["internal/profile/"],"mode":"write"},
-    {"id":"L18","name":"settings-model","owns":["internal/settings/"],"mode":"write"},
-    {"id":"L19","name":"sysproxy","owns":["internal/sysproxy/"],"mode":"write"},
-    {"id":"L20","name":"main-tray","owns":["main.go","main_test.go","internal/startup/"],"mode":"write"},
-    {"id":"L21","name":"build","owns":["Taskfile.yml","mygo.json"],"mode":"write"},
-    {"id":"L22","name":"release","owns":[".github/workflows/build.yml","package.json","package-lock.json","cloudflare.config.ts"],"mode":"write"},
-    {"id":"L23","name":"openspec","owns":["openspec/"],"mode":"write"},
-    {"id":"L24","name":"design","owns":["DESIGN.md","docs/design/"],"mode":"write"},
-    {"id":"L25","name":"site","owns":["docs/index.html","docs/assets/","docs/CNAME"],"mode":"write"},
-    {"id":"L26","name":"readme","owns":["README.md"],"mode":"write"},
-    {"id":"L27","name":"qa-empty","owns":["docs/audit/ui-empty.md"],"mode":"audit"},
-    {"id":"L28","name":"qa-map","owns":["docs/audit/ui-map.md"],"mode":"audit"},
-    {"id":"L29","name":"qa-layout","owns":["docs/audit/ui-layout.md"],"mode":"audit"},
-    {"id":"L30","name":"qa-a11y-perf","owns":["docs/audit/ui-a11y-perf.md"],"mode":"audit"},
-    {"id":"L31","name":"release-verify","owns":["docs/audit/release.md"],"mode":"audit"}
+    {
+      "id": "L00",
+      "name": "integration",
+      "owns": [
+        "*"
+      ],
+      "mode": "merge-only",
+      "note": "只做合并、冲突解决和最终门禁；不直接实现页面。"
+    },
+    {
+      "id": "L01",
+      "name": "desktop",
+      "owns": [
+        "src/Desktop.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L07",
+      "name": "rules",
+      "owns": [
+        "src/Rules.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L12",
+      "name": "window",
+      "owns": [
+        "src/Window.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L14",
+      "name": "gateway",
+      "owns": [
+        "src/Gateway.wang",
+        "src/Worker.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L15",
+      "name": "protocol",
+      "owns": [
+        "src/Protocol.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L16",
+      "name": "dns",
+      "owns": [
+        "src/Dns.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L17",
+      "name": "profile",
+      "owns": [
+        "src/Profile.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L18",
+      "name": "input",
+      "owns": [
+        "src/Input.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L19",
+      "name": "upstream",
+      "owns": [
+        "src/Upstream.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L20",
+      "name": "cli",
+      "owns": [
+        "src/Main.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L21",
+      "name": "build",
+      "owns": [
+        "Taskfile.yml",
+        "wang.toml",
+        "wang.tasks.toml",
+        "scripts/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L22",
+      "name": "ci",
+      "owns": [
+        ".github/workflows/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L23",
+      "name": "openspec",
+      "owns": [
+        "openspec/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L24",
+      "name": "design",
+      "owns": [
+        "DESIGN.md",
+        "docs/design/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L25",
+      "name": "site",
+      "owns": [
+        "docs/index.html",
+        "docs/assets/",
+        "docs/CNAME"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L26",
+      "name": "readme",
+      "owns": [
+        "README.md",
+        "CHANGELOG.md"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L27",
+      "name": "relay",
+      "owns": [
+        "src/Relay.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L28",
+      "name": "test",
+      "owns": [
+        "src/Client.test.wang",
+        "tests/",
+        "examples/"
+      ],
+      "mode": "write"
+    }
   ]
 }

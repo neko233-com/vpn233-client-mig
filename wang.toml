@@ -1,0 +1,6 @@
+[package]
+name = "vpn233"
+version = "0.10.0-dev"
+entry = "src/Main.wang"
+
+[dependencies]

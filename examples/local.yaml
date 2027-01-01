@@ -1,0 +1,5 @@
+mixed-port: 17780
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - IP-CIDR,127.0.0.0/8,DIRECT
+  - MATCH,REJECT

@@ -1,0 +1,253 @@
+// Decode into a temporary Config. Never return partially validated nodes.
+import Uri;
+import YamlConfig;
+
+pub class Config {
+    error: string;
+    listen: int64;
+    kind: string;
+    server: string;
+    port: int64;
+    name: string;
+    rules: string;
+    names: string;
+
+    fn readNodes(nodes: json, selected: string) -> string {
+        if (Json.Type(nodes) != "array") { return "expected a proxies list"; }
+        const seen: Set<string> = Set.New();
+        const names: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < Json.Len(nodes)) {
+            const node = Json.Get(nodes, "[" + ToString(i) + "]");
+            i += 1;
+            const prefix = "proxy #" + ToString(i) + ": ";
+            if (Json.Type(node) != "object" || Json.Len(node) != 4) {
+                return prefix + "expected only name, type, server, port";
+            }
+            const name = field(node, "name");
+            const kind = field(node, "type");
+            const server = field(node, "server");
+            const port = portNumber(field(node, "port"));
+            if (!singleLine(name) || name.Len() > 128 || name.Contains(",") || policy(name.ToUpper()) || name.ToLower() == "no-resolve") {
+                return prefix + "invalid or reserved name";
+            }
+            if (!seen.Add(name)) { return prefix + "duplicate name"; }
+            if (kind != "http" && kind != "socks5") { return prefix + "expected http or socks5"; }
+            if (!validHost(server)) { return prefix + "invalid server"; }
+            if (port == 0) { return prefix + "invalid port"; }
+            names.Push(name);
+            if ((selected == "" && i == 1) || selected == name) {
+                self.kind = kind;
+                self.server = server;
+                self.port = port;
+                self.name = name;
+            }
+        }
+        self.names = names.Join("\n");
+        return "";
+    }
+
+    // Rules.Valid owns the grammar. Resolve only exact matches with the selected
+    // node; never substitute that node for a different explicitly named proxy.
+    fn readRules(rows: json) -> string {
+        if (Json.Type(rows) != "array" || Json.Len(rows) == 0) { return "expected a non-empty rules list"; }
+        const lines: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < Json.Len(rows)) {
+            const row = Json.Get(rows, "[" + ToString(i) + "]");
+            i += 1;
+            const prefix = "rule #" + ToString(i) + ": ";
+            if (Json.Type(row) != "string") { return prefix + "expected text"; }
+            const line = Json.AsString(row);
+            if (!singleLine(line) || line.StartsWith("#")) { return prefix + "invalid line"; }
+            const parts = line.Split(",");
+            var last = parts.Len() - 1;
+            if (last > 0 && parts[last].Trim().ToLower() == "no-resolve") { last -= 1; }
+            if (last < 1) { return prefix + "missing action"; }
+            const target = parts[last].Trim();
+            if (target != "" && target == self.name) {
+                var start: int32 = 0;
+                var j: int32 = 0;
+                while (j < last) {
+                    start += parts[j].Len() + 1;
+                    j += 1;
+                }
+                const end = start + parts[last].Len();
+                lines.Push(line.Substr(0, start) + "PROXY" + line.Substr(end, line.Len() - end));
+            } else {
+                if (!policy(target.ToUpper())) { return prefix + "unknown or unselected action"; }
+                if (target.ToUpper() == "PROXY" && self.kind == "") { return prefix + "no proxy configured"; }
+                lines.Push(line);
+            }
+        }
+        self.rules = lines.Join("\n");
+        return "";
+    }
+}
+
+fn emptyConfig(reason: string) -> Config {
+    return new Config {
+        error: reason, listen: 0, kind: "", server: "", port: 0, name: "", rules: "", names: ""
+    };
+}
+
+fn field(obj: json, key: string) -> string {
+    const value = Json.Get(obj, key);
+    if (Json.Type(value) != "string") { return ""; }
+    return Json.AsString(value);
+}
+
+// Port numbers are decimal text even for unquoted YAML scalars.
+fn portNumber(text: string) -> int64 {
+    if (text == "" || text.Len() > 5 || text.StartsWith("0")) { return 0; }
+    var port: int64 = 0;
+    const digits = Bytes.FromString(text);
+    var i: int32 = 0;
+    while (i < digits.Len()) {
+        const n = digits[i] as int64;
+        if (n < 48 || n > 57) { return 0; }
+        port = port * 10 + n - 48;
+        i += 1;
+    }
+    if (port > 65535) { return 0; }
+    return port;
+}
+
+fn validHost(server: string) -> bool {
+    if (server == "" || server.Len() > 254) { return false; }
+    var authority = server;
+    if (server.Contains(":")) { authority = "[" + server + "]"; }
+    const address = Uri.parse("//" + authority);
+    return address.ok && address.host == authority;
+}
+
+// A YAML escape must not introduce a second rule or terminal control.
+fn singleLine(text: string) -> bool {
+    if (text == "" || text != text.Trim()) { return false; }
+    const data = Bytes.FromString(text);
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        if (data[i] < 32 || data[i] == 127) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn policy(text: string) -> bool {
+    return text == "DIRECT" || text == "REJECT" || text == "PROXY";
+}
+
+pub fn Parse(text: string, selected: string) -> Config {
+    const parsed = YamlConfig.try_parse_number_text(text, 262144, 2048, 4, 8192);
+    if (!parsed.ok) { return emptyConfig("YAML line " + ToString(parsed.line) + ": " + parsed.code); }
+    const doc = parsed.value;
+    if (Json.Type(doc) != "object") { return emptyConfig("expected a profile mapping"); }
+    const keys = Json.Keys(doc);
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        const key = keys[i];
+        if (key != "mixed-port" && key != "proxies" && key != "rules") {
+            return emptyConfig("unsupported profile field");
+        }
+        i += 1;
+    }
+    const cfg = emptyConfig("");
+    cfg.listen = 7770;
+    if (Json.Has(doc, "mixed-port")) {
+        cfg.listen = portNumber(field(doc, "mixed-port"));
+        if (cfg.listen == 0) { return emptyConfig("invalid mixed-port"); }
+    }
+    if (Json.Has(doc, "proxies")) {
+        const problem = cfg.readNodes(Json.Get(doc, "proxies"), selected);
+        if (problem != "") { return emptyConfig(problem); }
+    }
+    if (selected != "" && cfg.name == "") { return emptyConfig("selected proxy not found"); }
+    const problem = cfg.readRules(Json.Get(doc, "rules"));
+    if (problem != "") { return emptyConfig(problem); }
+    return cfg;
+}
+
+@Test
+fn directOnly() {
+    const cfg = Parse("rules:\n  - DOMAIN,example.org,REJECT\n  - MATCH,DIRECT\n", "");
+    AssertEq(cfg.error, "");
+    AssertEq(cfg.kind, "");
+    AssertEq(cfg.listen, 7770);
+    AssertEq(cfg.rules, "DOMAIN,example.org,REJECT\nMATCH,DIRECT");
+}
+
+fn twoNodes() -> string {
+    return r#"mixed-port: 18080
+proxies:
+  - name: 东区
+    type: http
+    server: relay.example
+    port: '8080'
+  - name: '西区 #2'
+    type: socks5
+    server: '::1'
+    port: 1080
+rules:
+  - MATCH,PROXY
+"#;
+}
+
+@Test
+fn switching() {
+    const first = Parse(twoNodes(), "");
+    AssertEq(first.error, "");
+    AssertEq(first.listen, 18080);
+    AssertEq(first.name, "东区");
+    AssertEq(first.names, "东区\n西区 #2");
+    AssertEq(first.server, "relay.example");
+    AssertEq(first.kind, "http");
+    AssertEq(first.port, 8080);
+    const second = Parse(twoNodes(), "西区 #2");
+    AssertEq(second.error, "");
+    AssertEq(second.name, "西区 #2");
+    AssertEq(second.kind, "socks5");
+    AssertEq(second.server, "::1");
+    AssertEq(second.port, 1080);
+    Assert(Parse(twoNodes(), "missing").error != "");
+}
+
+@Test
+fn namedPolicy() {
+    const input = twoNodes().Replace("MATCH,PROXY", "IP-CIDR,10.0.0.0/8, 东区,no-resolve\n  - MATCH,东区");
+    const cfg = Parse(input, "");
+    AssertEq(cfg.error, "");
+    AssertEq(cfg.rules, "IP-CIDR,10.0.0.0/8,PROXY,no-resolve\nMATCH,PROXY");
+    Assert(Parse(input, "西区 #2").error != "");
+}
+
+@Test
+fn malformedProfiles() {
+    Assert(Parse("", "").error != "");
+    Assert(Parse("rules: []", "").error != "");
+    Assert(Parse("rules:\n  - MATCH,PROXY", "").error != "");
+    Assert(Parse("rules:\n  - MATCH,unknown", "").error != "");
+    Assert(Parse("rules:\n  - \"MATCH,DIRECT\\nMATCH,REJECT\"", "").error != "");
+    Assert(Parse("rules:\n  - MATCH,DIRECT\nrules: []", "").error != "");
+    Assert(Parse("mixed-port: 0\nrules:\n  - MATCH,DIRECT", "").error != "");
+    Assert(Parse("mixed-port: 8.1\nrules:\n  - MATCH,DIRECT", "").error != "");
+    Assert(Parse("mixed-port: 65536\nrules:\n  - MATCH,DIRECT", "").error != "");
+    Assert(Parse("allow-lan: true\nrules:\n  - MATCH,DIRECT", "").error != "");
+}
+
+@Test
+fn malformedNodes() {
+    const input = twoNodes();
+    Assert(Parse(input.Replace("::1", "bad/host"), "").error != "");
+    Assert(Parse(input.Replace("::1", "x.example:443"), "").error != "");
+    Assert(Parse(input.Replace("::1", "257.0.0.1"), "").error != "");
+    Assert(Parse(input.Replace("1080", "0"), "").error != "");
+    Assert(Parse(input.Replace("socks5", "unsupported"), "").error != "");
+    Assert(Parse(input.Replace("西区 #2", "东区"), "").error != "");
+    Assert(Parse(input.Replace("西区 #2", "DIRECT"), "").error != "");
+    const cfg = Parse(input.Replace("1080", "1080\n    unsupported: private-value"), "");
+    Assert(cfg.error != "" && !cfg.error.Contains("private-value"));
+    AssertEq(cfg.listen, 0);
+    AssertEq(cfg.server, "");
+    AssertEq(cfg.names, "");
+    AssertEq(cfg.rules, "");
+}

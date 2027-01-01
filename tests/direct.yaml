@@ -1,0 +1,5 @@
+mixed-port: 17770
+rules:
+  - DOMAIN,blocked.test,REJECT
+  - DOMAIN,localhost,REJECT
+  - MATCH,DIRECT

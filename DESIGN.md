@@ -1,6 +1,8 @@
 # VPN233 DESIGN.md
 
-> 状态：v0.4 设计契约。适用于 MyGo native UI，不是网页设计稿。
+> Wang 开发版：视图与绘制在 `src/Desktop.wang`，窗口事件循环在 `src/Window.wang`。概览、节点和规则三页共享 1000×660 逻辑画布、调色板与键盘交互，真实连接和累计字节通过有界通道更新。其余页面为迁移目标。
+>
+> 以下是 v0.9.35 历史设计基线，不是开发版已实现的功能列表。
 > 唯一实现源：`internal/ui/theme.go`、`internal/ui/widgets.go`、`internal/ui/ui.go`、`internal/ui/layout.go`。
 > 新增页面前先读本文件；页面代码不得绕过 token。
 

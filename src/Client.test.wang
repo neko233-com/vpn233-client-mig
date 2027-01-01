@@ -1,0 +1,55 @@
+import "Gateway.wang" as Gateway;
+import "Desktop.wang" as Desktop;
+import "Input.wang" as Input;
+
+@Test
+fn invalidPolicyDoesNotStart() {
+    const broken = Gateway.Prepare("rules:\n  - MATCH,DIRECT\n  - BAD,example.org,DIRECT\n", "", "");
+    Assert(!broken.Start());
+    AssertEq(broken.listener, 0);
+    AssertEq(broken.plan.Route("example.org"), "REJECT");
+    Assert(!Gateway.Prepare("rules:\n  - MATCH,PROXY\n", "", "").Start());
+    Assert(!Gateway.Prepare("rules:\n  - MATCH,DIRECT\n", "", "not-an-ip").Start());
+}
+
+@Test
+fn preventSelfDial() {
+    const text = "mixed-port: 17770\nproxies:\n  - name: loop\n    type: http\n    server: localhost\n    port: 17770\nrules:\n  - MATCH,PROXY\n";
+    Assert(!Gateway.Prepare(text, "", "").Start());
+}
+
+@Test
+fn listenerLifecycle() {
+    const cfg = "rules:\n  - MATCH,REJECT\n";
+    const service = Gateway.Prepare(cfg, "", "");
+    service.config.listen = 0;
+    Assert(service.Start());
+    const addr = Net.LocalAddr(service.listener);
+    const port = ParseI64(addr.Split(":")[1]);
+    const other = Gateway.Prepare(cfg, "", "");
+    other.config.listen = port;
+    Assert(!other.Start());
+    const client = Net.TcpConnect(addr);
+    Net.SetTimeout(client, 1000);
+    Net.TcpSend(client, "CONNECT example.org:443 HTTP/1.1\r\n\r\n");
+    Assert(service.Step(500));
+    Assert(Net.TcpRecv(client, 64).StartsWith("HTTP/1.1 403"));
+    AssertEq(service.streams.Len(), 0);
+    Net.Close(client);
+    service.Close();
+    service.Close();
+    Assert(!service.Step(0));
+}
+
+@Test
+fn badOptions() {
+    const args: List<string> = List.New();
+    Assert(Input.Load(args, 0).error != "");
+    args.Push("none");
+    args.Push("--node");
+    AssertEq(Input.Load(args, 0).error, "missing option value");
+    args.Push("example");
+    args.Push("--node");
+    args.Push("other");
+    AssertEq(Input.Load(args, 0).error, "unexpected or repeated option");
+}

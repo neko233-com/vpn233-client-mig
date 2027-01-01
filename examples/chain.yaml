@@ -1,0 +1,13 @@
+mixed-port: 17781
+proxies:
+  - name: local-socks
+    type: socks5
+    server: 127.0.0.1
+    port: 17780
+  - name: local-http
+    type: http
+    server: 127.0.0.1
+    port: 17780
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - MATCH,PROXY

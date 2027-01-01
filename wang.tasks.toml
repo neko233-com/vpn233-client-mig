@@ -1,0 +1,23 @@
+version = 1
+
+[tasks.check]
+desc = "Check CLI, desktop, formatting and VM tests"
+cmds = [
+    "wang format --check src",
+    "wang format --check tests",
+    "wang check .",
+    "wang check src/Window.wang",
+    "wang test . --strict --quiet",
+]
+
+[tasks.build]
+desc = "Build the native command line proxy"
+cmds = ["wang build-bin . -o build/cli"]
+
+[tasks.desktop]
+desc = "Build the Windows x64 desktop client"
+cmds = ["wang build-bin src/Window.wang --target windows -o build/desktop"]
+
+[tasks.kiri]
+desc = "Isolated Linux validation and Windows cross-build"
+cmds = ["pwsh -NoProfile -File scripts/check-kiri.ps1"]

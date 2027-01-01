@@ -1,0 +1,24 @@
+// Kiri network namespace only. Answer exactly one A question for local.test.
+fn main() {
+    const fd = Net.UdpBind("127.0.0.1:53");
+    Net.UdpSetNonblocking(fd, true);
+    const peer = Bytes.New(8);
+    const packet = Bytes.New(512);
+    var n = Net.TryUdpRecvFrom(fd, packet, 0, 512, peer);
+    const until = Time.NowMs() + 15000;
+    while (n == -1 && Time.NowMs() < until) {
+        Time.SleepMs(5);
+        n = Net.TryUdpRecvFrom(fd, packet, 0, 512, peer);
+    }
+    const expected = Crypto.HexDecodeBytes("01000001000000000000056c6f63616c04746573740000010001");
+    AssertEq(n, expected.Len() + 2);
+    for i in 0..expected.Len() { AssertEq(packet[i + 2], expected[i]); }
+    packet[2] = 129;
+    packet[3] = 128;
+    packet[7] = 1;
+    const answer = Crypto.HexDecodeBytes("c00c000100010000000100047f000001");
+    for i in 0..answer.Len() { packet[n + i] = answer[i] as int32; }
+    const total = n + answer.Len();
+    AssertEq(Net.TryUdpSendTo(fd, packet, 0, total, peer), total);
+    Net.Close(fd);
+}

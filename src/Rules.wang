@@ -1,0 +1,241 @@
+// Validate once at profile load. Routing never resolves names or opens sockets.
+import Uri;
+
+// Uri.origin validates DNS labels, rejects ambiguous numeric hosts, and
+// expands IPv6 addresses (including dotted tails) to eight hex groups.
+fn canonical(raw: string) -> string {
+    if (raw == "" || raw.Len() > 254 || raw.Contains("/") || raw.Contains("?") || raw.Contains("#")) { return ""; }
+    var authority = raw;
+    if (raw.Contains(":")) {
+        if (raw.StartsWith("[")) {
+            if (!raw.EndsWith("]")) { return ""; }
+        } else {
+            authority = "[" + raw + "]";
+        }
+    }
+    const parsed = Uri.origin("http://" + authority, 261);
+    if (!parsed.ok) { return ""; }
+    if (parsed.host.EndsWith(".")) { return parsed.host.Substr(0, parsed.host.Len() - 1); }
+    return parsed.host;
+}
+
+// Only called with canonical hosts. An empty result denotes a DNS name.
+fn address(host: string) -> bytes {
+    if (host.StartsWith("[")) {
+        const octets = Bytes.New(16);
+        const digits = host.Substr(1, host.Len() - 2).Replace(":", "");
+        var i: int32 = 0;
+        while (i < 16) {
+            const high = "0123456789abcdef".IndexOf(digits.Substr(i * 2, 1));
+            const low = "0123456789abcdef".IndexOf(digits.Substr(i * 2 + 1, 1));
+            octets[i] = high * 16 + low;
+            i += 1;
+        }
+        return octets;
+    }
+    const last = host.Substr(host.Len() - 1, 1);
+    if (!"0123456789".Contains(last)) { return Bytes.New(0); }
+    const parts = host.Split(".");
+    if (parts.Len() != 4) { return Bytes.New(0); }
+    const octets = Bytes.New(4);
+    var i: int32 = 0;
+    while (i < 4) {
+        const octet = decimal(parts[i], 255);
+        if (octet < 0) { return Bytes.New(0); }
+        octets[i] = octet;
+        i += 1;
+    }
+    return octets;
+}
+
+fn decimal(text: string, maximum: int32) -> int32 {
+    if (text == "" || text.Len() > 3 || (text.Len() > 1 && text.StartsWith("0"))) { return -1; }
+    const chars = text.AsBytes();
+    var i: int32 = 0;
+    var count: int32 = 0;
+    while (i < chars.Len()) {
+        const digit = (chars[i] as int32) - 48;
+        if (digit < 0 || digit > 9) { return -1; }
+        count = count * 10 + digit;
+        i += 1;
+    }
+    if (count > maximum) { return -1; }
+    return count;
+}
+
+fn inNetwork(ip: bytes, network: bytes, bits: int32) -> bool {
+    if (ip.Len() != network.Len()) { return false; }
+    var i: int32 = 0;
+    while (i < bits / 8) {
+        if (ip[i] != network[i]) { return false; }
+        i += 1;
+    }
+    if (bits % 8 == 0) { return true; }
+    const divisors: [int32] = [1, 128, 64, 32, 16, 8, 4, 2];
+    return ((ip[i] as int32) / divisors[bits % 8]) == ((network[i] as int32) / divisors[bits % 8]);
+}
+
+class Entry {
+    kind: string;
+    value: string;
+    action: string;
+    network: bytes;
+    bits: int32;
+
+    fn matches(host: string, ip: bytes) -> bool {
+        if (self.kind == "MATCH") { return true; }
+        if (self.kind == "DOMAIN") { return host == self.value; }
+        if (self.kind == "DOMAIN-SUFFIX") { return ip.Len() == 0 && (host == self.value || host.EndsWith("." + self.value)); }
+        if (self.kind == "DOMAIN-KEYWORD") { return ip.Len() == 0 && host.Contains(self.value); }
+        // A mapped IPv4 address must also match IPv4 rules in order.
+        if (self.kind == "IP-CIDR" && host.StartsWith("[0000:0000:0000:0000:0000:ffff:")) {
+            return inNetwork(ip.Slice(12, 16), self.network, self.bits);
+        }
+        return inNetwork(ip, self.network, self.bits);
+    }
+}
+
+pub class Plan {
+    ok: bool;
+    entries: List<Entry>;
+
+    pub fn Route(host: string) -> string {
+        if (!self.ok) { return "REJECT"; }
+        const name = canonical(host);
+        if (name == "") { return "REJECT"; }
+        const ip = address(name);
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            const entry = self.entries.Get(i);
+            if (entry.matches(name, ip)) { return entry.action; }
+            i += 1;
+        }
+        return "REJECT";
+    }
+}
+
+fn keyword(text: string) -> bool {
+    if (text == "" || text.Len() > 253) { return false; }
+    var i: int32 = 0;
+    while (i < text.Len()) {
+        if (!"abcdefghijklmnopqrstuvwxyz0123456789.-".Contains(text.Substr(i, 1))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn invalid() -> Entry {
+    return new Entry {kind: "", action: "REJECT", value: "", network: Bytes.New(0), bits: 0};
+}
+
+fn parseRule(line: string) -> Entry {
+    const fields = line.Split(",");
+    const kind = fields[0].Trim().ToUpper();
+    const cidr = kind == "IP-CIDR" || kind == "IP-CIDR6";
+    var target: int32 = 2;
+    if (kind == "MATCH") { target = 1; }
+    if (fields.Len() != target + 1) {
+        if (!cidr || fields.Len() != 4 || fields[3].Trim().ToLower() != "no-resolve") { return invalid(); }
+    }
+    const action = fields[target].Trim().ToUpper();
+    if (action != "DIRECT" && action != "REJECT" && action != "PROXY") { return invalid(); }
+    const entry = new Entry {kind: kind, action: action, value: "", network: Bytes.New(0), bits: 0};
+    const raw = fields[1].Trim();
+    if (cidr) {
+        const parts = raw.Split("/");
+        if (parts.Len() != 2) { return invalid(); }
+        const name = canonical(parts[0]);
+        if (name == "") { return invalid(); }
+        entry.network = address(name);
+        if (kind == "IP-CIDR" && entry.network.Len() != 4) { return invalid(); }
+        if (kind == "IP-CIDR6" && entry.network.Len() != 16) { return invalid(); }
+        entry.bits = decimal(parts[1], entry.network.Len() * 8);
+        if (entry.bits < 0) { return invalid(); }
+    } else if (kind == "DOMAIN" || kind == "DOMAIN-SUFFIX") {
+        entry.value = canonical(raw);
+        if (entry.value == "") { return invalid(); }
+        if (kind == "DOMAIN-SUFFIX" && address(entry.value).Len() != 0) { return invalid(); }
+    } else if (kind == "DOMAIN-KEYWORD") {
+        entry.value = raw.ToLower();
+        if (!keyword(entry.value)) { return invalid(); }
+    } else if (kind != "MATCH") {
+        return invalid();
+    }
+    return entry;
+}
+
+pub fn Compile(rules: string) -> Plan {
+    const plan = new Plan {ok: false, entries: List.New()};
+    const lines = rules.Split("\n");
+    var i: int32 = 0;
+    while (i < lines.Len()) {
+        const line = lines[i].Trim();
+        if (line != "" && !line.StartsWith("#")) {
+            if (line.Len() > 512) { return plan; }
+            const entry = parseRule(line);
+            if (entry.kind == "") { return plan; }
+            plan.entries.Push(entry);
+        }
+        i += 1;
+    }
+    plan.ok = plan.entries.Len() > 0;
+    return plan;
+}
+
+pub fn Valid(rules: string) -> bool { return Compile(rules).ok; }
+
+pub fn Decide(rules: string, host: string) -> string { return Compile(rules).Route(host); }
+
+@Test
+fn orderedRules() {
+    const plan = Compile("# rules\r\n DOMAIN, A.Example.org , DIRECT \r\nDOMAIN-SUFFIX,example.org,PROXY\nmatch,reject\n");
+    Assert(plan.ok);
+    AssertEq(plan.Route("a.example.org."), "DIRECT");
+    AssertEq(plan.Route("example.org"), "PROXY");
+    AssertEq(plan.Route("b.A.EXAMPLE.org"), "PROXY");
+    AssertEq(plan.Route("notexample.org"), "REJECT");
+    AssertEq(Decide("DOMAIN-KEYWORD,Ab,DIRECT", "lab.test"), "DIRECT");
+    AssertEq(Decide("DOMAIN,example.com,DIRECT", "sub.example.com"), "REJECT");
+}
+
+@Test
+fn literalNetworks() {
+    const plan = Compile("IP-CIDR,192.0.2.128/25,DIRECT,no-resolve\nIP-CIDR6,2001:db8::/32,PROXY");
+    Assert(plan.ok);
+    AssertEq(plan.Route("192.0.2.128"), "DIRECT");
+    AssertEq(plan.Route("192.0.2.127"), "REJECT");
+    AssertEq(plan.Route("::ffff:192.0.2.128"), "DIRECT");
+    AssertEq(Decide("IP-CIDR,127.0.0.0/8,REJECT\nMATCH,DIRECT", "::ffff:7f00:1"), "REJECT");
+    AssertEq(plan.Route("[2001:DB8::abcd]"), "PROXY");
+    AssertEq(plan.Route("2001:db9::"), "REJECT");
+    AssertEq(plan.Route("host.test"), "REJECT");
+    AssertEq(Decide("IP-CIDR,0.0.0.0/0,DIRECT", "8.8.8.8"), "DIRECT");
+    AssertEq(Decide("IP-CIDR6,::1/128,DIRECT", "::1"), "DIRECT");
+}
+
+@Test
+fn invalidRules() {
+    Assert(!Valid(""));
+    Assert(!Valid("DOMAIN,,DIRECT"));
+    Assert(!Valid("DOMAIN-SUFFIX,*example.net,PROXY"));
+    Assert(!Valid("DOMAIN-KEYWORD,,REJECT"));
+    Assert(!Valid("IP-CIDR,10.0.0.0/33,REJECT"));
+    Assert(!Valid("IP-CIDR6,:::/1,PROXY"));
+    Assert(!Valid("IP-CIDR,999.1.1.1/8,DIRECT"));
+    Assert(!Valid("IP-CIDR,0.0.0.0/-1,DIRECT"));
+    Assert(!Valid("MATCH,DIRECT,extra"));
+    Assert(!Valid("MATCH,invalid"));
+    AssertEq(Decide("MATCH,DIRECT\nunknown", "host.test"), "REJECT");
+}
+
+@Test
+fn rejectAmbiguousHosts() {
+    const plan = Compile("MATCH,DIRECT");
+    AssertEq(plan.Route(""), "REJECT");
+    AssertEq(plan.Route("127.1"), "REJECT");
+    AssertEq(plan.Route("host1"), "DIRECT");
+    AssertEq(plan.Route("srv.vpn.net.host1"), "DIRECT");
+    AssertEq(plan.Route("host.test:80"), "REJECT");
+    AssertEq(plan.Route("example.org/path"), "REJECT");
+    AssertEq(plan.Route("user@host.test"), "REJECT");
+}

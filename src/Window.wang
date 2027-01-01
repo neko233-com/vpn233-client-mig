@@ -1,0 +1,67 @@
+import OperatingSystem;
+import "Desktop.wang" as Desktop;
+import "Gateway.wang" as Gateway;
+import "Input.wang" as Input;
+import "Worker.wang" as Worker;
+
+fn active(ui: Desktop.Session, opt: Input.Options) -> string {
+    const stop: Channel<int64> = Channel.Create(1);
+    const stats: Channel<int64> = Channel.Create(3);
+    const worker = Worker.Launch(opt.text, ui.Selected(), opt.resolver, stop, stats);
+    var command = "";
+    var started = false;
+    var connections: int64 = 0;
+    var total: int64 = 0;
+    while (command == "") {
+        if (!started && stats.Len() > 0) {
+            if (stats.Receive() < 0) { command = "failed"; break; }
+            started = true;
+        }
+        if (stats.Len() >= 2) {
+            connections = stats.Receive();
+            total = stats.Receive();
+        }
+        if (worker.IsDone()) { command = "failed"; break; }
+        command = ui.Tick(started, connections, total);
+        if (command == "start") { command = ""; }
+        Time.SleepMs(16);
+    }
+    stop.Send(1);
+    if (!worker.Join()) { return "error"; }
+    return command;
+}
+
+fn main() {
+    const args = OperatingSystem.args();
+    if (args.Len() == 1 && args.Get(0) == "--help") {
+        Io.Println("vpn233 PROFILE [--node NAME] [--dns IPV4]");
+        return;
+    }
+    // With no file, only offer local loopback, and never start automatically.
+    if (args.Len() == 0) {
+        const local = new Input.Options {
+            text: "mixed-port: 17780\nrules:\n  - IP-CIDR,127.0.0.0/8,DIRECT\n  - MATCH,REJECT\n",
+            selected: "", resolver: "", error: ""
+        };
+        window(local);
+        return;
+    }
+    window(Input.Load(args, 0));
+}
+
+fn window(opt: Input.Options) {
+    if (opt.error != "") { Input.Fail(opt.error); return; }
+    const preview = Gateway.Prepare(opt.text, opt.selected, opt.resolver);
+    if (preview.error != "") { Input.Fail(preview.error); return; }
+    const cfg = preview.config;
+    const ui = Desktop.Open(cfg.names, cfg.name, cfg.rules, cfg.listen, true);
+    if (!ui.Available()) { Input.Fail("native window unavailable"); return; }
+    while (true) {
+        var command = ui.Tick(false, 0, 0);
+        if (command == "start") { command = active(ui, opt); }
+        if (command == "failed") { ui.Failed(); }
+        if (command == "close" || command == "error") { break; }
+        Time.SleepMs(16);
+    }
+    ui.Close();
+}

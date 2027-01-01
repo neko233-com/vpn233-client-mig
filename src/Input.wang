@@ -1,0 +1,45 @@
+import FileSystem;
+import Utf8;
+import OperatingSystem;
+
+pub fn Fail(reason: string) {
+    OperatingSystem.stdio_write("stderr", "vpn233: " + reason + "\n");
+    OperatingSystem.exit(2);
+}
+
+// Parse once from bounded UTF-8 bytes. Never reread a different file on Start.
+pub class Options {
+    text: string;
+    selected: string;
+    resolver: string;
+    error: string;
+}
+
+pub fn Load(args: List<string>, first: int32) -> Options {
+    const result = new Options { text: "", selected: "", resolver: "", error: "" };
+    if (args.Len() <= first) { result.error = "expected a local YAML file"; return result; }
+    var index = first + 1;
+    while (index < args.Len()) {
+        const key = args.Get(index);
+        if (index + 1 >= args.Len() || args.Get(index + 1) == "") {
+            result.error = "missing option value";
+            return result;
+        }
+        if (key == "--node" && result.selected == "") {
+            result.selected = args.Get(index + 1);
+        } else if (key == "--dns" && result.resolver == "") {
+            result.resolver = args.Get(index + 1);
+        } else {
+            result.error = "unexpected or repeated option";
+            return result;
+        }
+        index += 2;
+    }
+    const read = FileSystem.read_byte_buf_limited(args.Get(first), 262144);
+    if (!read.ok || !Utf8.valid(read.data)) {
+        result.error = "cannot read local UTF-8 profile (limit: 256 KiB)";
+        return result;
+    }
+    result.text = Bytes.SnapshotUtf8Window(read.data, 0, read.data.Len());
+    return result;
+}

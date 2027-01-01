@@ -1,0 +1,228 @@
+// Bidirectional TCP relay. The caller owns both sockets and the poll table.
+// Keep a single bounded window in each direction, never accumulating more
+// input while a short write is outstanding.
+import Binary;
+
+const WINDOW = 32768;
+const IDLE_US = 120000000;
+
+class Flow {
+    data: bytes;
+    first: int64;
+    limit: int64;
+    eof: bool;
+
+    fn reading() -> int32 {
+        if (!self.eof && self.first == self.limit) { return 1; }
+        return 0;
+    }
+
+    fn writing() -> int32 {
+        if (self.first < self.limit) { return 2; }
+        return 0;
+    }
+
+    // A read may return a final chunk even with HUP. Only recv == 0 is
+    // orderly EOF, and FIN is sent after the last buffered byte is accepted.
+    fn step(src: int64, dst: int64, input: int32, output: int32) -> int64 {
+        if (self.eof) { return 0; }
+        if (self.first == self.limit) {
+            if (input % 2 == 0 && input < 4) { return 0; }
+            const got = Net.TryTcpRecvInto(src, self.data, 0, WINDOW);
+            if (got == -1 && input < 4) { return 0; }
+            if (got < 0) { return -1; }
+            if (got == 0) {
+                if (Net.TryTcpShutdownWrite(dst) != 1) { return -1; }
+                self.eof = true;
+                return 0;
+            }
+            self.first = 0;
+            self.limit = got as int64;
+        } else if (output < 2) {
+            return 0;
+        }
+        const sent = Net.TryTcpSendWindow(dst, self.data, self.first, self.limit - self.first);
+        if (sent == -1 && output < 4) { return 0; }
+        if (sent <= 0) { return -1; }
+        self.first += sent as int64;
+        return sent as int64;
+    }
+}
+
+fn flow() -> Flow {
+    return new Flow { data: Bytes.New(WINDOW), first: 0, limit: 0, eof: false };
+}
+
+pub class Tunnel {
+    client: int64;
+    remote: int64;
+    total: int64;
+    upload: Flow;
+    download: Flow;
+    deadline: int64;
+
+    // Two 16-byte Net.TcpPoll records. Rewrite all interests because the
+    // owner may compact its connection list between polls.
+    pub fn Watch(table: bytes, offset: int32) {
+        Binary.write_le(table, offset, 8, self.client);
+        Binary.write_le(table, offset + 8, 4, (self.upload.reading() + self.download.writing()) as int64);
+        Binary.write_le(table, offset + 16, 8, self.remote);
+        Binary.write_le(table, offset + 24, 4, (self.download.reading() + self.upload.writing()) as int64);
+    }
+
+    // Call once per poll, including poll timeouts. A per-tick limit of one
+    // window per direction keeps a large transfer from starving new requests.
+    // False means the owner must remove the tunnel and close both handles.
+    pub fn Advance(table: bytes, offset: int32) -> bool {
+        const left = table[offset + 12] as int32;
+        const right = table[offset + 28] as int32;
+        if (left >= 16 || right >= 16) { return false; }
+        if (left != 0 || right != 0) {
+            const up = self.upload.step(self.client, self.remote, left, right);
+            if (up < 0) { return false; }
+            self.total += up;
+            const down = self.download.step(self.remote, self.client, right, left);
+            if (down < 0) { return false; }
+            self.total += down;
+            if (self.upload.eof && self.download.eof) { return false; }
+            if (up + down > 0) { self.deadline = Time.NowUs() + IDLE_US; }
+        }
+        return Time.NowUs() < self.deadline;
+    }
+}
+
+// The two handles must be distinct established streams.
+pub fn Start(client: int64, remote: int64) -> Tunnel {
+    Net.TcpSetNonblocking(client, true);
+    Net.TcpSetNonblocking(remote, true);
+    return new Tunnel {
+        client: client, remote: remote, total: 0,
+        upload: flow(), download: flow(), deadline: Time.NowUs() + IDLE_US
+    };
+}
+
+pub fn Pump(client: int64, remote: int64) -> int64 {
+    const session = Start(client, remote);
+    const table = Bytes.New(32);
+    while (true) {
+        session.Watch(table, 0);
+        if (Net.TcpPoll(table, 0, 2, 1000) < 0 || !session.Advance(table, 0)) { break; }
+    }
+    return session.total;
+}
+
+fn readExact(socket: int64, size: int64) -> bytes {
+    const buf = Bytes.New(size);
+    var offset: int64 = 0;
+    while (offset < size) {
+        const n = Net.TryTcpRecvInto(socket, buf, offset, size - offset);
+        Assert(n > 0);
+        offset += n as int64;
+    }
+    return buf;
+}
+
+@Test
+fn RelayBinaryFin() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const a = Net.TcpConnect(Net.LocalAddr(listener));
+    const client = Net.TcpAccept(listener);
+    const b = Net.TcpConnect(Net.LocalAddr(listener));
+    const remote = Net.TcpAccept(listener);
+    Net.Close(listener);
+    Net.SetTimeout(a, 2000);
+    Net.SetTimeout(b, 2000);
+    Net.TcpSendHex(a, "00ff01f09080");
+    Net.TcpSendHex(b, "801200");
+    AssertEq(Net.TryTcpShutdownWrite(a), 1);
+    AssertEq(Net.TryTcpShutdownWrite(b), 1);
+    AssertEq(Pump(client, remote), 9);
+    AssertEq(Crypto.HexEncode(readExact(a, 3)), "801200");
+    AssertEq(Crypto.HexEncode(readExact(b, 6)), "00ff01f09080");
+    AssertEq(Net.TcpRecvHex(a, 1), "");
+    AssertEq(Net.TcpRecvHex(b, 1), "");
+    Net.Close(client);
+    Net.Close(remote);
+    Net.Close(a);
+    Net.Close(b);
+}
+
+@Test
+fn RelayMultiWindowLateResponse() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const a = Net.TcpConnect(Net.LocalAddr(listener));
+    const client = Net.TcpAccept(listener);
+    const b = Net.TcpConnect(Net.LocalAddr(listener));
+    const remote = Net.TcpAccept(listener);
+    Net.Close(listener);
+    Net.SetTimeout(a, 2000);
+    Net.SetTimeout(b, 2000);
+
+    const session = Start(client, remote);
+    const table = Bytes.New(48);
+    table[0] = 42;
+    const payload = Bytes.New(WINDOW + 2);
+    payload[0] = 254;
+    payload[WINDOW - 1] = 255;
+    payload[WINDOW] = 1;
+    payload[WINDOW + 1] = 2;
+    AssertEq(Net.TcpSendBytes(a, payload), WINDOW + 2);
+    AssertEq(Net.TryTcpShutdownWrite(a), 1);
+    var spins = 0;
+    while (!session.upload.eof && spins < 100) {
+        session.Watch(table, 16);
+        Assert(Net.TcpPoll(table, 16, 2, 20) >= 0);
+        Assert(session.Advance(table, 16));
+        spins += 1;
+    }
+    Assert(session.upload.eof);
+    AssertEq(table[0], 42);
+    AssertEq(session.total, WINDOW + 2);
+    const result = readExact(b, WINDOW + 2);
+    AssertEq(result[0], 254);
+    AssertEq(result[WINDOW - 1], 255);
+    AssertEq(result[WINDOW], 1);
+    AssertEq(result[WINDOW + 1], 2);
+    AssertEq(Net.TcpRecvHex(b, 1), "");
+
+    // A response sent after the upload FIN must still reach the client.
+    Net.TcpSendHex(b, "7f");
+    AssertEq(Net.TryTcpShutdownWrite(b), 1);
+    var live = true;
+    spins = 0;
+    while (live && spins < 100) {
+        session.Watch(table, 0);
+        Assert(Net.TcpPoll(table, 0, 2, 20) >= 0);
+        live = session.Advance(table, 0);
+        spins += 1;
+    }
+    Assert(!live);
+    AssertEq(session.total, WINDOW + 3);
+    AssertEq(Net.TcpRecvHex(a, 1), "7f");
+    AssertEq(Net.TcpRecvHex(a, 1), "");
+    Net.Close(client);
+    Net.Close(remote);
+    Net.Close(a);
+    Net.Close(b);
+}
+
+@Test
+fn RelayIdleAndInvalidHandles() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const remote = Net.TcpAccept(listener);
+    Net.Close(listener);
+    const session = Start(client, remote);
+    const table = Bytes.New(32);
+    session.Watch(table, 0);
+    AssertEq(Net.TcpPoll(table, 0, 2, 0), 0);
+    Assert(session.Advance(table, 0));
+    session.deadline = 0;
+    Assert(!session.Advance(table, 0));
+    session.deadline = Time.NowUs() + IDLE_US;
+    Net.Close(client);
+    Assert(Net.TcpPoll(table, 0, 2, 0) > 0);
+    Assert(!session.Advance(table, 0));
+    AssertEq(session.total, 0);
+    Net.Close(remote);
+}

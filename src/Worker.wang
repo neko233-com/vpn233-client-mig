@@ -1,0 +1,28 @@
+import OperatingSystem;
+import "Gateway.wang" as Gateway;
+
+// Networking stays off the window thread, including DNS, handshakes and teardown.
+// Only immutable configuration and bounded channels cross the worker boundary.
+pub fn Run(text: string, choice: string, stop: Channel<int64>, stats: Channel<int64>) {
+    const fields = choice.Split("\n");
+    const proxy = Gateway.Prepare(text, fields[0], fields[1]);
+    if (!proxy.Start()) {
+        OperatingSystem.stdio_write("stderr", proxy.error + "\n");
+        stats.Send(-1);
+        return;
+    }
+    stats.Send(1);
+    while (stop.ReceiveOr(0) == 0 && proxy.Step(100)) {
+        if (stats.Len() == 0) {
+            stats.Send(proxy.streams.Len() as int64);
+            stats.Send(proxy.transferred);
+        }
+    }
+    proxy.Close();
+}
+
+// Task.Launch accepts four arguments. Profile rejects line breaks in names,
+// so the validated node and resolver can safely share one immutable argument.
+pub fn Launch(text: string, node: string, dns: string, stop: Channel<int64>, stats: Channel<int64>) -> Task {
+    return Task.Launch(Run, text, node + "\n" + dns, stop, stats);
+}

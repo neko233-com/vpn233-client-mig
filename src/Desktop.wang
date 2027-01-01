@@ -1,0 +1,508 @@
+import Binary;
+import Utf8;
+
+// Indexed 1000x660 logical canvas. The CPU window receives opaque RGBA tiles.
+// Theme order: background, surface, text, muted, border, hover, focus, success, danger.
+fn palette() -> [int32] {
+    return [0xf7f8fa,0xffffff,0x111827,0x5b6472,0xe3e6ea,0xf1f3f6,0x2563eb,0x15803d,0xb91c1c];
+}
+
+// Five columns per printable ASCII character, low bit at the top. Windows
+// stock Wang provides no font shaper; never substitute an external DLL.
+fn alphabet() -> bytes {
+    return Crypto.HexDecodeBytes(
+    "000000000000005f00000007000700147f147f14242a7f2a12231308646236495522500000070000" +
+    "001c2241000041221c0014083e081408083e08080040300000080808080800606000002010080402" +
+    "3e5149453e00427f4000625149494622414949361814127f1027454545393e494949320101710907" +
+    "3649494936264949493e003636000000403600000814224100141414141400412214080201590906" +
+    "3e415d551e7e0909097e7f494949363e414141227f4141221c7f494949417f090909013e4149493a" +
+    "7f0808087f00417f41002040413f017f081422417f404040407f020c027f7f0408107f3e4141413e" +
+    "7f090909063e4151215e7f09192946264949493201017f01013f4040403f0f3040300f7f2018207f" +
+    "631408146303047804036151494543007f41410002040810200041417f0004020102044040404040" +
+    "000102040020545454787f444444383844444428384444447f3854545418087e0901020c5252523e" +
+    "7f0404047800447d40002040403d007f1028440000417f40007c047804787c040404783844444438" +
+    "7e1212120c0c1212127e7c080404084854545424043f4440203c4040407c1c2040201c3c4030403c" +
+    "44281028440c5050503c4464544c44000836410000007f000000413608000804081008"
+    );
+}
+
+fn escapePoint(point: int32) -> string {
+    const digits = b"0123456789ABCDEF";
+    var n = point;
+    var i = 6;
+    const code = Bytes.New(6);
+    while (i > 2 || n > 0) {
+        i -= 1;
+        code[i] = digits[n % 16];
+        n = n / 16;
+    }
+    return "U+" + code.Slice(i,6).AsString();
+}
+
+fn printable(text: string, limit: int32) -> string {
+    const raw = Bytes.FromString(text);
+    var pos = 0;
+    var start = 0;
+    var out = "";
+    while (pos < raw.Len() && pos - start + out.Len() <= limit) {
+        if (raw[pos] >= 32 && raw[pos] <= 126) {
+            pos += 1;
+        } else {
+            const scalar = Utf8.read(raw,pos);
+            if (scalar.size == 0 || scalar.point < 0) { break; }
+            out += raw.Slice(start,pos).AsString() + escapePoint(scalar.point);
+            pos += scalar.size;
+            start = pos;
+        }
+    }
+    out += raw.Slice(start,pos).AsString();
+    if (out.Len() > limit) { return Bytes.FromString(out).Slice(0,limit - 3).AsString() + "..."; }
+    return out;
+}
+
+class Canvas {
+    pixels: bytes;
+    font: bytes;
+
+    fn rect(x: int32, y: int32, w: int32, h: int32, color: int32, radius: int32) {
+        for dy in 0..h {
+            var edge = dy;
+            if (edge >= h / 2) { edge = h - dy - 1; }
+            var inset = 0;
+            while (edge < radius && (radius-inset)*(radius-inset) + (radius-edge)*(radius-edge) > radius*radius) {
+                inset += 1;
+            }
+            const base = (y+dy)*1000 + x;
+            for dx in inset..(w-inset) { self.pixels[base+dx] = color; }
+        }
+    }
+
+    fn card(x: int32, y: int32, w: int32, h: int32) {
+        self.rect(x,y,w,h,4,12);
+        self.rect(x+1,y+1,w-2,h-2,1,11);
+    }
+
+    fn label(x: int32, y: int32, text: string, color: int32, size: int32) {
+        const raw = Bytes.FromString(printable(text, (976-x)/(size*6)));
+        for i in 0..raw.Len() {
+            const index = ((raw[i] as int32)-32)*5;
+            for dx in 0..5 {
+                var bits = self.font[index+dx];
+                var row = y;
+                while (bits > 0) {
+                    if (bits % 2 == 1) {
+                        self.rect(x+(i*6+dx)*size,row,size,size,color,0);
+                    }
+                    bits = bits/2;
+                    row += size;
+                }
+            }
+        }
+    }
+}
+
+fn manifest(view: bytes, count: int32, revision: int64) -> bytes {
+    const data = Bytes.New(96);
+    data[0]=87; data[1]=71; data[2]=67; data[3]=80; // WGCP
+    data[4]=1; data[6]=96;
+    for i in 0..8 { data[8+i]=view[48+i]; }
+    for i in 0..4 { data[16+i]=view[64+i]; }
+    Binary.write_le(data,20,4,count as int64);
+    Binary.write_le(data,24,4,count as int64);
+    for i in 0..24 { data[32+i]=view[16+i]; }
+    Binary.write_le(data,56,8,revision);
+    for i in 0..count {
+        const at = 64+i/8;
+        data[at] = (data[at] as int32)*2 + 1;
+    }
+    return data;
+}
+
+fn present(handle: int64, view: bytes, pixels: bytes) -> bool {
+    const width = Binary.read_le(view,48,4) as int32;
+    const height = Binary.read_le(view,52,4) as int32;
+    const extent = Binary.read_le(view,64,4) as int32;
+    if (extent <= 0 || width <= 0 || height <= 0) { return false; }
+    const cols = (width+extent-1)/extent;
+    const count = cols*((height+extent-1)/extent);
+    const epoch = Binary.read_le(view,24,8);
+    const revision = Binary.read_le(view,40,8)+1;
+    if (count > 256 || !Result.UnwrapOr(Sys.GuiCpuWindowBegin(handle,manifest(view,count,revision)),false)) {
+        return false;
+    }
+    const colors = palette();
+    for i in 0..count {
+        const x = i%cols*extent;
+        const y = i/cols*extent;
+        var w = width-x;
+        var h = height-y;
+        if (w > extent) { w=extent; }
+        if (h > extent) { h=extent; }
+        const data = Bytes.New(w*h*4);
+        var at = 0;
+        for dy in 0..h {
+            const base = ((dy+y)*660/height)*1000;
+            for dx in 0..w {
+                const index = pixels[base+(dx+x)*1000/width] as int32;
+                const rgb = colors[index];
+                data[at]=rgb/65536;
+                data[at+1]=(rgb/256)%256;
+                data[at+2]=rgb%256;
+                data[at+3]=255;
+                at += 4;
+            }
+        }
+        if (!Result.UnwrapOr(Sys.GuiCpuWindowWriteTile(handle,epoch,revision,i,data),false)) {
+            Sys.GuiCpuWindowCancel(handle,epoch,revision);
+            return false;
+        }
+    }
+    if (!Result.UnwrapOr(Sys.GuiCpuWindowCommit(handle,epoch,revision),false)) {
+        Sys.GuiCpuWindowCancel(handle,epoch,revision);
+        return false;
+    }
+    return true;
+}
+
+fn action(running: bool) -> string {
+    if (running) { return "stop"; }
+    return "start";
+}
+
+fn amount(n: int64) -> string {
+    if (n < 1024) { return ToString(n)+" B"; }
+    if (n < 1048576) { return ToString(n/1024)+" KiB"; }
+    if (n < 1073741824) { return ToString(n/1048576)+" MiB"; }
+    return ToString(n/1073741824)+" GiB";
+}
+
+pub class Session {
+    handle: int64;
+    cursor: int64;
+    names: [string];
+    selected: string;
+    rules: [string];
+    listen: int64;
+    page: int32;
+    offset: int32;
+    dirty: bool;
+    closing: bool;
+    pressed: int32;
+    active: int64;
+    sent: int64;
+    running: bool;
+    failed: bool;
+    refresh: int64;
+
+    pub fn Failed() {
+        self.failed = true;
+        self.dirty = true;
+        self.page = 0;
+    }
+
+    pub fn Available() -> bool { return self.handle > 0; }
+    pub fn Selected() -> string { return self.selected; }
+
+    pub fn Close() {
+        if (self.Available()) {
+            Sys.GuiWindowClose(self.handle);
+            self.handle = 0;
+        }
+    }
+
+    fn count() -> int32 {
+        if (self.page == 2) { return self.rules.Len() as int32; }
+        if (self.names.Len() == 1 && self.names[0] == "") { return 0; }
+        return self.names.Len() as int32;
+    }
+
+    fn hit(x: int32, y: int32) -> int32 {
+        if (self.closing) {
+            if (y >= 344 && y < 388) {
+                if (x >= 344 && x < 488) { return 8; }
+                if (x >= 512 && x < 656) { return 9; }
+            }
+            return 0;
+        }
+        if (x >= 16 && x < 200 && y >= 110 && y < 266 && (y-110)%52 < 44) {
+            return (y-110)/52 + 1;
+        }
+        if (self.page == 0) {
+            if (x >= 744 && x < 948 && y >= 130 && y < 182) { return 4; }
+            if (x >= 240 && x < 976 && y >= 382 && y < 494) { return 2; }
+            if (x >= 240 && x < 976 && y >= 510 && y < 622) { return 3; }
+        } else {
+            if (y >= 570 && y < 618) {
+                if (x >= 680 && x < 812) { return 5; }
+                if (x >= 828 && x < 976) { return 6; }
+            }
+            if (self.page == 1 && !self.running && x >= 240 && x < 976 && y >= 130 && y < 546) {
+                const row = (y-130)/52;
+                if (self.offset+row < self.count()) { return 10+row; }
+            }
+        }
+        return 0;
+    }
+
+    fn choose(id: int32) -> string {
+        if (id == 0) { return ""; }
+        self.dirty = true;
+        if (self.closing) {
+            if (id == 9) { return "close"; }
+            if (id == 8) { self.closing = false; }
+            return "";
+        }
+        if (id <= 3) {
+            self.page = id-1;
+            self.offset = 0;
+        } else if (id == 4) {
+            self.failed = false;
+            return action(self.running);
+        } else if (id == 5 && self.offset >= 8) {
+            self.offset -= 8;
+        } else if (id == 6 && self.offset+8 < self.count()) {
+            self.offset += 8;
+        } else if (id >= 10 && self.page == 1 && !self.running && self.offset+id-10 < self.count()) {
+            self.selected = self.names[self.offset+id-10];
+        }
+        return "";
+    }
+
+    fn key(vk: int32) -> string {
+        if (vk == 27) { return self.choose(8); }
+        if (self.closing) {
+            if (vk == 13) { return "close"; }
+            return "";
+        }
+        if (vk >= 49 && vk <= 51) { return self.choose(vk-48); }
+        if (vk == 13 && self.page == 0) { return self.choose(4); }
+        if (self.page != 0 && vk == 33) { return self.choose(5); }
+        if (self.page != 0 && vk == 34) { return self.choose(6); }
+        return "";
+    }
+
+    fn process(packet: bytes, width: int32, height: int32) -> string {
+        const count = Binary.read_le(packet,8,4) as int32;
+        self.cursor = Binary.read_le(packet,40,8);
+        var command = "";
+        for i in 0..count {
+            const at = 48+i*64;
+            const kind = packet[at];
+            if (kind == 12) {
+                self.closing = true;
+                self.dirty = true;
+                command = "";
+                self.pressed = 0;
+            } else if (kind >= 10) {
+                self.pressed = 0;
+                self.dirty = true;
+            } else if (kind == 5 && packet[at+1] == 0 && command == "") {
+                command = self.key(Binary.read_le(packet,at+36,4) as int32);
+            } else if (kind == 4 && self.page != 0 && !self.closing) {
+                const delta = Binary.read_signed_le(packet,at+36,4);
+                if (delta > 0) { self.choose(6); }
+                if (delta < 0) { self.choose(5); }
+            } else if ((kind == 2 || kind == 3) && packet[at+32] == 1 && width > 0 && height > 0) {
+                const x = Binary.read_signed_le(packet,at+24,4)*1000/256/(width as int64);
+                const y = Binary.read_signed_le(packet,at+28,4)*660/256/(height as int64);
+                const id = self.hit(x as int32,y as int32);
+                if (kind == 2) {
+                    self.pressed = id;
+                } else {
+                    if (id == self.pressed && command == "") { command = self.choose(id); }
+                    self.pressed = 0;
+                }
+            }
+        }
+        return command;
+    }
+
+    fn home(c: Canvas) {
+        c.card(240,96,736,124);
+        if (self.running) {
+            c.rect(264,125,12,12,7,6);
+            c.label(290,124,"Listening",2,2);
+        } else if (self.failed) {
+            c.rect(264,125,12,12,8,6);
+            c.label(290,124,"Stopped: check port and profile",8,2);
+
+        } else {
+            c.rect(264,125,12,12,3,6);
+            c.label(290,124,"Stopped",2,2);
+        }
+        c.label(264,168,"127.0.0.1:"+ToString(self.listen),3,2);
+        c.rect(744,130,204,52,2,8);
+        if (self.running) {
+            c.label(786,149,"Stop proxy",1,2);
+        } else {
+            c.label(780,149,"Start proxy",1,2);
+        }
+        c.card(240,236,360,130);
+        c.card(616,236,360,130);
+        c.label(264,260,"Active connections",3,2);
+        c.label(640,260,"Transferred",3,2);
+        c.label(264,305,ToString(self.active),2,3);
+        c.label(640,305,amount(self.sent),2,3);
+        c.card(240,382,736,112);
+        c.label(264,406,"Upstream",3,2);
+        c.label(924,430,">",3,2);
+        if (self.selected == "") {
+            c.label(264,450,"None configured",2,2);
+        } else {
+            c.label(264,450,printable(self.selected,51),2,2);
+        }
+        c.card(240,510,736,112);
+        c.label(264,534,"Routing policy",3,2);
+        c.label(264,578,ToString(self.rules.Len())+" rules / first match",2,2);
+        c.label(924,558,">",3,2);
+    }
+
+    fn table(c: Canvas) {
+        if (self.page == 2) {
+            c.label(240,92,"Unmatched destinations are rejected.",3,2);
+        } else if (self.running) {
+            c.label(240,92,"Stop the proxy to select another node.",3,2);
+        } else {
+            c.label(240,92,"Select a node for the PROXY route.",3,2);
+        }
+        c.card(240,130,736,416);
+        if (self.count() == 0) {
+            c.label(264,170,"No nodes defined in this profile.",3,2);
+        }
+        for i in 0..8 {
+            const index = self.offset+i;
+            if (index >= self.count()) { break; }
+            const y = 130+i*52;
+            if (i > 0) { c.rect(256,y,704,1,4,0); }
+            c.label(260,y+19,ToString(index+1),3,2);
+            if (self.page == 2) {
+                c.label(332,y+19,printable(self.rules[index],51),2,2);
+            } else {
+                c.label(332,y+19,printable(self.names[index],40),2,2);
+                if (self.selected == self.names[index]) {
+                    c.rect(828,y+9,132,34,6,8);
+                    c.label(846,y+19,"Selected",1,2);
+                }
+            }
+        }
+        c.label(240,587,ToString(self.count())+" items",3,2);
+        c.card(680,570,132,48);
+        c.card(828,570,148,48);
+        c.label(696,587,"Previous",2,2);
+        c.label(878,587,"Next",2,2);
+    }
+
+    fn draw() -> bytes {
+        const c = new Canvas { pixels: Bytes.New(660000), font: alphabet() };
+        c.rect(0,0,216,660,1,0);
+        c.rect(215,0,1,660,4,0);
+        c.rect(22,26,44,44,2,10);
+        c.label(34,34,"V",1,4);
+        c.label(82,41,"VPN233",2,2);
+        const labels = ["Overview","Nodes","Rules"];
+        c.rect(240,31,5,30,6,0);
+        c.label(262,36,labels[self.page],2,3);
+        for i in 0..3 {
+            const y = 110+i*52;
+            if (i == self.page) {
+                c.rect(16,y,184,44,5,8);
+                c.rect(16,y+8,4,28,6,0);
+            }
+            c.label(32,y+15,ToString(i+1),3,2);
+            c.label(62,y+15,labels[i],2,2);
+        }
+        c.label(24,566,"LOCAL ONLY",3,2);
+        c.label(24,604,"HTTP / SOCKS5",2,2);
+        if (self.page == 0) { self.home(c); } else { self.table(c); }
+        if (self.closing) {
+            c.rect(292,236,416,194,2,12);
+            c.rect(294,238,412,190,1,10);
+            c.label(390,275,"Exit VPN233?",2,3);
+            c.card(344,344,144,44);
+            c.label(380,359,"Cancel",2,2);
+            c.rect(512,344,144,44,2,8);
+            c.label(560,359,"Exit",1,2);
+        }
+        return c.pixels;
+    }
+
+    // Pump from the owner thread. No sleeps or connections in the view.
+    pub fn Tick(running: bool, active: int64, transferred: int64) -> string {
+        if (!self.Available()) { return "error"; }
+        const packet = Result.UnwrapOr(Sys.GuiWindowPoll(self.handle,self.cursor,20528),b"");
+        const view = Result.UnwrapOr(Sys.GuiWindowInfo(self.handle),b"");
+        if (view.Len() != 80 || packet.Len() < 48) { return "error"; }
+        const now = Time.NowMs();
+        if (self.running != running || (self.page == 0 && now >= self.refresh && (self.active != active || self.sent != transferred))) {
+            self.dirty = true;
+        }
+        self.running = running;
+        const command = self.process(packet,Binary.read_le(view,48,4) as int32,Binary.read_le(view,52,4) as int32);
+        if (command == "close") { return command; }
+        if (self.dirty && view[12]%2 == 1 && (view[12] as int32)/4%2 == 1) {
+            self.active = active;
+            self.sent = transferred;
+            self.refresh = now+500;
+            if (!present(self.handle,view,self.draw())) { return "error"; }
+            self.dirty = false;
+        }
+        return command;
+    }
+}
+
+fn model(names: string, selected: string, rules: string, listen: int64) -> Session {
+    return new Session {
+        handle:0, cursor:0, names:names.Split("\n"), selected:selected, rules:rules.Split("\n"),
+        listen:listen, page:0, offset:0, dirty:true, closing:false, pressed:0,
+        active:0, sent:0, running:false, failed:false, refresh:0
+    };
+}
+
+pub fn Open(names: string, selected: string, rules: string, listen: int64, interactive: bool) -> Session {
+    var policy: int32 = 0;
+    if (interactive) { policy = 1; }
+    const session = model(names,selected,rules,listen);
+    session.handle = Result.UnwrapOr(Sys.GuiCpuWindowOpen(1000,660,"VPN233",policy),0 as int64);
+    return session;
+}
+
+@Test
+fn Navigation() {
+    const s = model("Paris\n东京","Paris","MATCH,PROXY",7770);
+    Assert(!s.Available());
+    s.Failed();
+    Assert(s.failed);
+    AssertEq(s.choose(s.hit(800,150)),"start");
+    Assert(!s.failed);
+    s.choose(s.hit(42,180));
+    AssertEq(s.page,1);
+    s.choose(s.hit(500,200));
+    AssertEq(s.Selected(),"东京");
+    s.running = true;
+    s.choose(s.hit(500,160));
+    AssertEq(s.Selected(),"东京");
+    s.key(51);
+    AssertEq(s.page,2);
+    s.key(49);
+    AssertEq(s.key(13),"stop");
+    s.closing = true;
+    AssertEq(s.choose(s.hit(400,360)),"");
+    Assert(!s.closing);
+    s.closing = true;
+    AssertEq(s.key(13),"close");
+}
+
+@Test
+fn DrawingPrimitives() {
+    AssertEq(alphabet().Len(),475);
+    AssertEq(printable("A台",20),"AU+53F0");
+    AssertEq(printable("Paris",4),"P...");
+    const frame = manifest(Bytes.New(80),55,7);
+    AssertEq(frame[64],255);
+    AssertEq(frame[70],127);
+    AssertEq(Binary.read_le(frame,56,8),7);
+    const c = new Canvas { pixels: Bytes.New(10000), font:alphabet() };
+    c.label(0,0,"A",2,1);
+    AssertEq(c.pixels[1],2);
+    AssertEq(c.pixels[0],0);
+}

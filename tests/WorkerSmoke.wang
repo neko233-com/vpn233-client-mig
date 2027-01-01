@@ -1,0 +1,24 @@
+// Isolated Kiri-only check for the worker used by the Windows event loop.
+import "../src/Worker.wang" as Worker;
+
+fn main() {
+    const text = "mixed-port: 17773\nrules:\n  - MATCH,REJECT\n";
+    const stop: Channel<int64> = Channel.Create(1);
+    const stats: Channel<int64> = Channel.Create(3);
+    const task = Worker.Launch(text, "", "", stop, stats);
+    AssertEq(stats.Receive(), 1);
+    const client = Net.TryTcpOpen("127.0.0.1:17773", 500);
+    Assert(client > 0);
+    Net.SetTimeout(client, 1000);
+    Net.TcpSend(client, "CONNECT example.test:443 HTTP/1.1\r\n\r\n");
+    Assert(Net.TcpRecv(client, 64).StartsWith("HTTP/1.1 403"));
+    Net.Close(client);
+    AssertEq(stats.Receive(), 0);
+    AssertEq(stats.Receive(), 0);
+    stop.Send(1);
+    Assert(task.Join());
+    const rebound = Net.TryTcpListen("127.0.0.1:17773");
+    Assert(Result.IsOk(rebound));
+    Net.Close(Result.UnwrapOr(rebound, 0 as int64));
+    Io.Println("Desktop network worker passed");
+}

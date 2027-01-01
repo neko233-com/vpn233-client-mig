@@ -1,0 +1,19 @@
+// Native Windows only. Non-activating test surface, no listener or user data.
+import "../src/Desktop.wang" as Desktop;
+import Binary;
+
+fn main() {
+    const ui = Desktop.Open("first\nsecond", "first", "MATCH,PROXY", 17780, false);
+    Assert(ui.Available());
+    var ok = true;
+    for page in 0..3 {
+        ui.page = page;
+        ui.dirty = true;
+        if (ui.Tick(false, 0, 0) == "error") { ok = false; break; }
+        const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
+        if (info.Len() != 80 || Binary.read_le(info, 32, 8) != page + 1) { ok = false; break; }
+    }
+    ui.Close();
+    Assert(ok);
+    Io.Println("Win64 window: three frames committed");
+}

@@ -1,0 +1,154 @@
+import Binary;
+import "Profile.wang" as Profile;
+import "Rules.wang" as Rules;
+import "Protocol.wang" as Protocol;
+import "Upstream.wang" as Upstream;
+import "Relay.wang" as Relay;
+import "Dns.wang" as Dns;
+
+// One listener + two descriptors per active stream, at most 256 poll records.
+const CAPACITY = 127;
+
+fn loops(ip: string, port: int64, listen: int64) -> bool {
+    return ip == "127.0.0.1" && port == listen;
+}
+
+pub class Gateway {
+    config: Profile.Config;
+    plan: Rules.Plan;
+    resolver: string;
+    listener: int64;
+    error: string;
+    streams: List<Relay.Tunnel>;
+    pending: List<Protocol.Handshake>;
+    poll: bytes;
+    transferred: int64;
+
+    pub fn Start() -> bool {
+        if (self.error != "" || self.listener > 0) { return false; }
+        const address = "127.0.0.1:" + ToString(self.config.listen);
+        const bound = Net.TryTcpListen(address);
+        self.listener = Result.UnwrapOr(bound, 0 as int64);
+        if (self.listener <= 0) {
+            self.error = "cannot listen on " + address + ": " + Result.ErrorOr(bound, "bind failed");
+            return false;
+        }
+        Net.TcpSetNonblocking(self.listener, true);
+        Binary.write_le(self.poll, 0, 8, self.listener);
+        Binary.write_le(self.poll, 8, 4, 1);
+        return true;
+    }
+
+    fn dial(route: string, host: string, port: int64) -> int64 {
+        if (route == "DIRECT") {
+            const ip = Dns.Resolve(host, self.resolver);
+            if (ip == "" || loops(ip, port, self.config.listen)) { return -1; }
+            return Upstream.Dial("direct", "", 0, ip, port);
+        }
+        if (route != "PROXY" || self.config.kind == "") { return -1; }
+        // Only the upstream server, never the proxied destination, needs local DNS.
+        const server = Dns.Resolve(self.config.server, self.resolver);
+        if (server == "" || loops(server, self.config.port, self.config.listen)) { return -1; }
+        return Upstream.Dial(self.config.kind, server, self.config.port, host, port);
+    }
+
+    fn acceptClient() {
+        const client = Net.TcpAccept(self.listener);
+        if (client <= 0) { return; }
+        if (self.streams.Len() + self.pending.Len() >= CAPACITY) { Net.Close(client); return; }
+        const handshake = Protocol.Begin(client);
+        if (handshake.Advance()) { self.connect(client, handshake.request); }
+        else { self.pending.Push(handshake); }
+    }
+
+    fn connect(client: int64, request: Protocol.Request) {
+        if (request.kind == "") { Net.Close(client); return; }
+        const route = self.plan.Route(request.host);
+        if (route == "REJECT") {
+            Protocol.Reply(client, request.kind, 2);
+            Net.Close(client);
+            return;
+        }
+        const remote = self.dial(route, request.host, request.port);
+        if (remote <= 0) {
+            Protocol.Reply(client, request.kind, 5);
+            Net.Close(client);
+            return;
+        }
+        Protocol.Reply(client, request.kind, 0);
+        self.streams.Push(Relay.Start(client, remote));
+    }
+
+    fn dropStream(index: int32) {
+        const tunnel = self.streams.RemoveAt(index);
+        Net.Close(tunnel.client);
+        Net.Close(tunnel.remote);
+    }
+
+    pub fn Step(waitMs: int32) -> bool {
+        if (self.listener <= 0) { return false; }
+        const count = self.streams.Len() as int32;
+        var i: int32 = 0;
+        while (i < count) {
+            self.streams.Get(i).Watch(self.poll, 16 + i * 32);
+            i += 1;
+        }
+        const base = 16 + count * 32;
+        var j: int32 = 0;
+        while (j < self.pending.Len()) {
+            Binary.write_le(self.poll, base + j * 16, 8, self.pending.Get(j).client);
+            Binary.write_le(self.poll, base + j * 16 + 8, 4, 1);
+            j += 1;
+        }
+        const ready = Net.TcpPoll(self.poll, 0, 1 + count * 2 + j, waitMs);
+        if (ready < 0 || self.poll[12] >= 4) {
+            self.error = "listener poll failed";
+            return false;
+        }
+        // Compact backwards so each record still corresponds to its owner.
+        while (i > 0) {
+            i -= 1;
+            const tunnel = self.streams.Get(i);
+            const before = tunnel.total;
+            const live = tunnel.Advance(self.poll, 16 + i * 32);
+            self.transferred += tunnel.total - before;
+            if (!live) { self.dropStream(i); }
+        }
+        while (j > 0) {
+            j -= 1;
+            const handshake = self.pending.Get(j);
+            if (self.poll[base + j * 16 + 12] == 0 && Time.NowMs() < handshake.deadline) { continue; }
+            if (handshake.Advance()) {
+                self.pending.RemoveAt(j);
+                self.connect(handshake.client, handshake.request);
+            }
+        }
+        if (self.poll[12] == 1) { self.acceptClient(); }
+        return true;
+    }
+
+    pub fn Close() {
+        while (self.pending.Len() > 0) { Net.Close(self.pending.Pop().client); }
+        while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
+        if (self.listener > 0) { Net.Close(self.listener); self.listener = 0; }
+    }
+}
+
+pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
+    const cfg = Profile.Parse(text, selected);
+    const plan = Rules.Compile(cfg.rules);
+    var error = cfg.error;
+    if (error == "" && !plan.ok) { error = "invalid routing rule"; }
+    if (error == "" && resolver != "" && !Dns.ValidServer(resolver)) { error = "expected an IPv4 DNS server"; }
+    if (error == "" && cfg.kind != "") {
+        const ip = Dns.Resolve(cfg.server, "");
+        if (ip == "" && (resolver == "" || cfg.server.Contains(":"))) {
+            error = "upstream requires IPv4, localhost or an explicit IPv4 DNS resolver";
+        }
+        if (loops(ip, cfg.port, cfg.listen)) { error = "upstream points to this listener"; }
+    }
+    return new Gateway {
+        config: cfg, plan: plan, resolver: resolver, listener: 0, error: error,
+        streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0
+    };
+}
