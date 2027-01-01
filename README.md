@@ -19,11 +19,24 @@ wang run . -- groups examples/groups.yaml
 wang run . -- explain example.org examples/groups.yaml --select Regional East
 wang run . -- route example.org examples/chain.yaml --node local-http
 wang task build
-wang task desktop          # Windows x64
+wang task desktop          # Windows x64 GUI 和 ZIP
 wang task macos            # macOS arm64 .app、ZIP 和 CLI
 ```
 
-Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，只生成 arm64 的 `VPN233.app`。原生门禁不等于完整交互或安装升级验收。两端均不是可替换已安装正式版的发布包。
+## 桌面预览包
+
+两个目标均生成桌面 ZIP 和同名 `.zip.sha256`。不要分发整个编译目录。客户端 ZIP 不含测试数据、配置、命令行工具或编译中间文件，也不改变独立框架只发源码 ZIP 的约定。
+
+| 命令 | 产物 | 内容 |
+| --- | --- | --- |
+| `wang task desktop` | `build/windows-x64/VPN233-windows-x64.zip` | `VPN233/vpn233.exe` 和字体许可。使用 Windows x64 GUI 子系统，正常启动不弹控制台。 |
+| `wang task macos` | `build/macos-arm64/VPN233-macos-arm64.zip` | Apple Silicon 的 `VPN233.app`，含图标、版本信息及字体许可。macOS 本机构建另做临时签名，交叉构建不等同于签名包。 |
+
+Windows 本地运行示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。在 Mac 上可从可写工作目录运行 `/path/to/VPN233.app/Contents/MacOS/vpn233`。请使用可信的独立可写工作目录保存工作区和显示偏好。预览包不含安装器，未做开发者签名或公证，不能替换已安装正式版。
+
+- 桌面应用支持 `--version` 和 `--check-window`。后者打开非激活窗口，提交首页与节点页两帧，核对原生窗口修订号后关闭。它不会读取配置、监听网络或写偏好。Windows 图形程序请通过启动器重定向输出并等候退出码，普通命令行入口仍在 `build/cli/`。
+- `wang task native` 对主机对应的 ZIP 校验 SHA-256、包内路径、权限和逐文件内容，再实际运行解压后的桌面程序，并与 `wang.toml`、CLI 版本核对。额外或重复条目、校验和错误、内容篡改、目标目录已存在都应拒绝。校验和不是发布者身份证明。
+- 打包和验收只用本地构建输出。不会将预览包发布为 Release，也不会执行覆盖安装、修改代理设置或导入旧版数据。
 
 桌面沿用旧版 VPN233 的中文布局，参考 Clash Verge Rev。按 1–9 查看首页、节点、规则、连接、流量、日志、订阅、DNS 和设置，按 0 进入地图。首次打开不创建演示配置也不监听。首页 Enter 进入订阅或启停本地代理，退出需确认。点击活跃连接进入连接页，点击其他统计卡进入流量页。顶部和首页的模式切换共用确认和生效逻辑。
 

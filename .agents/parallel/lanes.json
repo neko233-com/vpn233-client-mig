@@ -156,6 +156,7 @@
       "name": "build",
       "owns": [
         "Taskfile.yml",
+        "src/Version.wang",
         "wang.toml",
         "wang.tasks.toml",
         "scripts/",

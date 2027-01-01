@@ -19,7 +19,7 @@
 | L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang、src/ViewPreferences.wang |
 | L19 | upstream | src/Upstream.wang |
 | L20 | cli | src/Main.wang |
-| L21 | build | Taskfile.yml、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、resources/NotoSansSC-OFL.txt |
+| L21 | build | Taskfile.yml、src/Version.wang、wang.toml、wang.tasks.toml、frameworks.lock.json、scripts/、resources/NotoSansSC-OFL.txt |
 | L22 | ci | .github/workflows/ |
 | L23 | openspec | openspec/ |
 | L24 | design | DESIGN.md、docs/design/ |
