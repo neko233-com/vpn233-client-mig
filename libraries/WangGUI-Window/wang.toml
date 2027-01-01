@@ -1,0 +1,8 @@
+[package]
+name = "WangGUI-Window"
+version = "0.1.0"
+entry = "src/Window.wang"
+description = "Native CPU window, validated input snapshots and tiled presentation"
+
+[dependencies]
+Canvas = { path = "../WangGUI-Canvas" }

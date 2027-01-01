@@ -1,0 +1,7 @@
+[package]
+name = "WangGUI-Canvas"
+version = "0.1.0"
+entry = "src/Canvas.wang"
+description = "Indexed CPU drawing, rounded cards and bitmap labels in pure Wang"
+
+[dependencies]

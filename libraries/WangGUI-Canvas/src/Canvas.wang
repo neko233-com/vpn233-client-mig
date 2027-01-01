@@ -1,0 +1,144 @@
+import Utf8;
+
+// Theme order: background, surface, text, muted, border, hover, focus, success, danger.
+fn palette() -> [int32] {
+    return [0xf7f8fa,0xffffff,0x111827,0x5b6472,0xe3e6ea,0xf1f3f6,0x2563eb,0x15803d,0xb91c1c];
+}
+
+// Five columns per printable ASCII character, low bit at the top. Windows
+// stock Wang provides no font shaper; never substitute an external DLL.
+fn alphabet() -> bytes {
+    return Crypto.HexDecodeBytes(
+    "000000000000005f00000007000700147f147f14242a7f2a12231308646236495522500000070000" +
+    "001c2241000041221c0014083e081408083e08080040300000080808080800606000002010080402" +
+    "3e5149453e00427f4000625149494622414949361814127f1027454545393e494949320101710907" +
+    "3649494936264949493e003636000000403600000814224100141414141400412214080201590906" +
+    "3e415d551e7e0909097e7f494949363e414141227f4141221c7f494949417f090909013e4149493a" +
+    "7f0808087f00417f41002040413f017f081422417f404040407f020c027f7f0408107f3e4141413e" +
+    "7f090909063e4151215e7f09192946264949493201017f01013f4040403f0f3040300f7f2018207f" +
+    "631408146303047804036151494543007f41410002040810200041417f0004020102044040404040" +
+    "000102040020545454787f444444383844444428384444447f3854545418087e0901020c5252523e" +
+    "7f0404047800447d40002040403d007f1028440000417f40007c047804787c040404783844444438" +
+    "7e1212120c0c1212127e7c080404084854545424043f4440203c4040407c1c2040201c3c4030403c" +
+    "44281028440c5050503c4464544c44000836410000007f000000413608000804081008"
+    );
+}
+
+fn escapePoint(point: int32) -> string {
+    const digits = b"0123456789ABCDEF";
+    var n = point;
+    var i = 6;
+    const code = Bytes.New(6);
+    while (i > 2 || n > 0) {
+        i -= 1;
+        code[i] = digits[n % 16];
+        n = n / 16;
+    }
+    return "U+" + code.Slice(i,6).AsString();
+}
+
+pub fn Printable(text: string, limit: int32) -> string {
+    if (limit <= 0) { return ""; }
+    const raw = Bytes.FromString(text);
+    var pos = 0;
+    var start = 0;
+    var out = "";
+    while (pos < raw.Len() && pos - start + out.Len() <= limit) {
+        if (raw[pos] >= 32 && raw[pos] <= 126) {
+            pos += 1;
+        } else {
+            const scalar = Utf8.read(raw,pos);
+            if (scalar.size == 0 || scalar.point < 0) { break; }
+            out += raw.Slice(start,pos).AsString() + escapePoint(scalar.point);
+            pos += scalar.size;
+            start = pos;
+        }
+    }
+    out += raw.Slice(start,pos).AsString();
+    if (out.Len() > limit) {
+        if (limit <= 3) { return "...".Substr(0,limit); }
+        return Bytes.FromString(out).Slice(0,limit - 3).AsString() + "...";
+    }
+    return out;
+}
+
+fn clipped(value: int64, upper: int32) -> int32 {
+    if (value <= 0) { return 0; }
+    if (value >= upper) { return upper; }
+    return value as int32;
+}
+
+pub class Canvas {
+    width: int32;
+    height: int32;
+    pixels: bytes;
+    colors: [int32];
+    font: bytes;
+
+    // Clip against the canvas, not against the caller's logical rectangle:
+    // a partially visible corner remains rounded in its original coordinates.
+    pub fn Rect(x: int32, y: int32, w: int32, h: int32, color: int32, radius: int32) {
+        if (w <= 0 || h <= 0 || color < 0 || color >= self.colors.Len() || color > 255) { return; }
+        const left = x as int64;
+        const right = left + w;
+        const top = y as int64;
+        const bottom = top + h;
+        if (right <= 0 || bottom <= 0 || x >= self.width || y >= self.height) { return; }
+        const first = clipped(top,self.height);
+        const last = clipped(bottom,self.height);
+        var r = clipped(radius as int64,4096);
+        if (r > w/2) { r = w/2; }
+        if (r > h/2) { r = h/2; }
+        for row in first..last {
+            var edge = row - top;
+            if (edge >= h/2) { edge = bottom - row - 1; }
+            var inset = 0;
+            if (edge < r) {
+                const dy = r - (edge as int32);
+                while ((r-inset)*(r-inset) + dy*dy > r*r) { inset += 1; }
+            }
+            const begin = clipped(left+inset,self.width);
+            const end = clipped(right-inset,self.width);
+            const base = row*self.width;
+            for col in begin..end { self.pixels[base+col] = color; }
+        }
+    }
+
+    pub fn Card(x: int32, y: int32, w: int32, h: int32) {
+        if (x >= self.width || y >= self.height) { return; }
+        self.Rect(x,y,w,h,4,12);
+        if (w > 2 && h > 2) { self.Rect(x+1,y+1,w-2,h-2,1,11); }
+    }
+
+    pub fn Label(x: int32, y: int32, text: string, color: int32, size: int32) {
+        if (size <= 0 || size > 8192 || x >= self.width || y >= self.height || y <= -7*size) { return; }
+        const limit = (((self.width as int64)-x)/(size*6)) as int32;
+        const raw = Bytes.FromString(Printable(text,limit));
+        for i in 0..raw.Len() {
+            const index = ((raw[i] as int32)-32)*5;
+            for dx in 0..5 {
+                var bits = self.font[index+dx];
+                var row = y;
+                while (bits > 0) {
+                    if (bits % 2 == 1) {
+                        const px = (x as int64) + ((i as int64)*6+dx)*size;
+                        self.Rect(px as int32,row,size,size,color,0);
+                    }
+                    bits = bits/2;
+                    row += size;
+                }
+            }
+        }
+    }
+}
+
+// A rejected allocation yields an empty, inert canvas.
+pub fn New(width: int32, height: int32) -> Canvas {
+    var w = width;
+    var h = height;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || w*h > 16777216) {
+        w = 0;
+        h = 0;
+    }
+    return new Canvas { width:w, height:h, pixels:Bytes.New(w*h), colors:palette(), font:alphabet() };
+}

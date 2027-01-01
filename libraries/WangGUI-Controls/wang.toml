@@ -1,0 +1,8 @@
+[package]
+name = "WangGUI-Controls"
+version = "0.1.0"
+entry = "src/Controls.wang"
+description = "Stateless controls with shared drawing and hit geometry"
+
+[dependencies]
+Canvas = { path = "../WangGUI-Canvas" }

@@ -1,0 +1,25 @@
+// No platform APIs: run the real model and pixel renderer in a container.
+import "Gallery.wang" as Gallery;
+
+fn main() {
+    const app = Gallery.New();
+    const before = app.Draw();
+    app.Press(96, 264);
+    Assert(!app.Release(400, 264));
+    AssertEq(app.count, 0);
+    app.Press(96, 264);
+    Assert(app.Release(96, 264));
+    AssertEq(app.count, 1);
+    const after = app.Draw();
+    AssertEq(after.pixels.Len(), Gallery.Width * Gallery.Height);
+    Assert(Crypto.HexEncode(before.pixels) != Crypto.HexEncode(after.pixels));
+    app.Press(400, 264);
+    Assert(app.Release(400, 264));
+    Assert(app.asking);
+    app.Press(96, 264);
+    Assert(!app.Release(96, 264));
+    app.Press(325, 193);
+    Assert(app.Release(325, 193));
+    Assert(!app.asking && app.count == 0);
+    Io.Println("WangGUI gallery passed");
+}
