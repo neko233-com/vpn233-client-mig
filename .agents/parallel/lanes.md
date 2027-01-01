@@ -6,6 +6,9 @@
 | --- | --- | --- |
 | L00 | integration | * |
 | L01 | desktop | src/Desktop.wang、src/SessionViews.wang、src/WorkspaceView.wang |
+| L02 | offline geography | src/Geo.wang、src/Coast.wang |
+| L03 | map | src/Globe.wang、src/Atlas.wang |
+| L04 | node timing | src/Latency.wang、src/DelayBoard.wang |
 | L07 | rules | src/Rules.wang |
 | L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang、src/Refresh.wang、src/RefreshWorker.wang、src/transport/ |
 | L12 | window | src/Window.wang |

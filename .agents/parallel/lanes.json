@@ -21,6 +21,33 @@
       "mode": "write"
     },
     {
+      "id": "L02",
+      "name": "offline geography",
+      "owns": [
+        "src/Geo.wang",
+        "src/Coast.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L03",
+      "name": "map",
+      "owns": [
+        "src/Globe.wang",
+        "src/Atlas.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L04",
+      "name": "node timing",
+      "owns": [
+        "src/Latency.wang",
+        "src/DelayBoard.wang"
+      ],
+      "mode": "write"
+    },
+    {
       "id": "L07",
       "name": "rules",
       "owns": [

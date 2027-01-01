@@ -1,0 +1,402 @@
+import Canvas;
+import Style as UI;
+import "Geo.wang" as Geo;
+import "Globe.wang" as Globe;
+import "DelayBoard.wang" as Delays;
+
+const CX = 458;
+const CY = 344;
+const RADIUS = 181;
+const PAGE = 7;
+const DEFAULT_YAW: float64 = 105.0;
+
+fn names() -> UI.Box { return UI.Bounds(700, 174, 276, PAGE*48); }
+fn back() -> UI.Box { return UI.Bounds(712, 520, 70, 36); }
+fn next() -> UI.Box { return UI.Bounds(894, 520, 70, 36); }
+fn reset() -> UI.Box { return UI.Bounds(558, 527, 106, 34); }
+fn sortBox() -> UI.Box { return UI.Bounds(760, 86, 216, 40); }
+
+pub fn Inside(x: int32, y: int32) -> bool {
+    if (x < CX-RADIUS || x > CX+RADIUS || y < CY-RADIUS || y > CY+RADIUS) { return false; }
+    return (x-CX)*(x-CX) + (y-CY)*(y-CY) <= RADIUS*RADIUS;
+}
+
+class Region {
+    place: Geo.Place;
+    nodes: List<string>;
+    primary: bool;
+    best: string;
+    delay: int64;
+}
+
+pub class Atlas {
+    private gazetteers: List<Geo.Index>;
+    private globes: List<Globe.Globe>;
+    private regions: List<Region>;
+    private order: List<int32>;
+    private sort: int32;
+    private offset: int32;
+    private current: int32;
+    private preview: int32;
+    private hover: int32;
+    private startX: int32;
+    private startY: int32;
+    private startYaw: float64;
+    private moved: bool;
+    private lastTap: int64;
+    private lastX: int32;
+    private lastY: int32;
+    yaw: float64;
+    dragging: bool;
+    located: int32;
+    unknown: int32;
+    message: string;
+
+    pub fn Count() -> int32 { return self.regions.Len() as int32; }
+
+    pub fn Bind(scope: [string], picked: string, delays: Delays.Board) {
+        self.regions.Clear();
+        self.preview = -1;
+        self.current = -1;
+        self.offset = 0;
+        self.located = 0;
+        self.unknown = 0;
+        if (self.gazetteers.Len() == 0) { self.gazetteers.Push(Geo.New()); }
+        const index = self.gazetteers.Get(0);
+        const byKey: Map<string,int32> = Map.New();
+        for i in 0..scope.Len() {
+            const name = scope[i];
+            if (name == "" || !delays.Has(name)) { continue; }
+            const place = index.Locate(name);
+            if (place.key == "") { self.unknown += 1; continue; }
+            self.located += 1;
+            const key = place.key;
+            if (!byKey.Has(key)) {
+                byKey.Set(key, self.Count());
+                self.regions.Push(new Region {place:place,nodes:List.New(),primary:false,best:"",delay:0});
+            }
+            const id = byKey.Get(key);
+            const row = self.regions.Get(id);
+            row.nodes.Push(name);
+            if (name == picked) { row.primary = true; self.current = id; }
+        }
+        self.Rank(delays);
+        self.Reset();
+    }
+
+    fn precedes(left: int32, right: int32) -> bool {
+        const a = self.regions.Get(left);
+        const b = self.regions.Get(right);
+        if (self.sort == 0 && a.primary != b.primary) { return a.primary; }
+        if (self.sort == 1 && a.delay != b.delay) { return Delays.Faster(a.delay,b.delay); }
+        if (self.sort != 2 && a.nodes.Len() != b.nodes.Len()) { return a.nodes.Len() > b.nodes.Len(); }
+        return a.place.label < b.place.label;
+    }
+
+    fn reorder() {
+        self.order.Clear();
+        for id in 0..self.Count() {
+            self.order.Push(id);
+            var i = id;
+            while (i > 0 && self.precedes(id,self.order.Get(i-1))) {
+                self.order.Swap(i,i-1);
+                i -= 1;
+            }
+        }
+        if (self.preview >= 0) { self.reveal(self.preview); }
+    }
+
+    pub fn Rank(delays: Delays.Board) {
+        for i in 0..self.Count() {
+            const region = self.regions.Get(i);
+            region.delay = 0;
+            region.best = "";
+            for j in 0..region.nodes.Len() {
+                const name = region.nodes.Get(j);
+                const ms = delays.Delay(name);
+                if (Delays.Faster(ms,region.delay)) { region.delay = ms; region.best = name; }
+            }
+        }
+        self.reorder();
+    }
+
+    fn reveal(id: int32) {
+        for i in 0..self.order.Len() {
+            if (self.order.Get(i) == id) { self.offset = (i / PAGE)*PAGE; return; }
+        }
+    }
+
+    pub fn Cancel() {
+        self.dragging = false;
+        self.moved = false;
+        self.lastTap = -1;
+        self.hover = -1;
+    }
+
+    pub fn Reset() {
+        self.Cancel();
+        self.message = "";
+        var id = self.current;
+        if (id < 0) { id = self.preview; }
+        self.yaw = DEFAULT_YAW;
+        if (id >= 0) {
+            self.yaw = self.regions.Get(id).place.lon;
+            self.reveal(id);
+        }
+        self.preview = -1;
+    }
+
+    pub fn Rotate(degrees: float64) {
+        self.yaw = Globe.Wrap(self.yaw + degrees);
+        self.hover = -1;
+    }
+
+    fn marker(x: int32, y: int32) -> int32 {
+        var best = 196;
+        var hit = -1;
+        if (!Inside(x,y)) { return hit; }
+        for i in 0..self.Count() {
+            const r = self.regions.Get(i).place;
+            const p = Globe.Project(r.lat,r.lon,self.yaw,CX,CY,RADIUS);
+            if (!p.visible) { continue; }
+            const distance = (x-p.x)*(x-p.x)+(y-p.y)*(y-p.y);
+            if (distance < best) { best = distance; hit = i; }
+        }
+        return hit;
+    }
+
+    pub fn Press(x: int32, y: int32) {
+        self.dragging = Inside(x,y);
+        self.moved = false;
+        self.startX = x;
+        self.startY = y;
+        self.startYaw = self.yaw;
+    }
+
+    pub fn Move(x: int32, y: int32) -> bool {
+        if (!self.dragging) {
+            const id = self.marker(x,y);
+            if (id == self.hover) { return false; }
+            self.hover = id;
+            return true;
+        }
+        const dx = x - self.startX;
+        const dy = y - self.startY;
+        if (!self.moved && dx*dx+dy*dy <= 25) { return false; }
+        self.moved = true;
+        self.hover = -1;
+        self.lastTap = -1;
+        self.yaw = Globe.Wrap(self.startYaw - (dx as float64)*0.5);
+        return true;
+    }
+
+    pub fn Release(x: int32, y: int32, now: int64) -> string {
+        if (!self.dragging) { return ""; }
+        self.Move(x,y);
+        self.dragging = false;
+        if (self.moved || !Inside(x,y)) { return ""; }
+        const dx = x - self.lastX;
+        const dy = y - self.lastY;
+        if (self.lastTap >= 0 && now >= self.lastTap && now-self.lastTap <= 340 && dx*dx+dy*dy < 64) {
+            self.Reset();
+            return "";
+        }
+        self.lastTap = now;
+        self.lastX = x;
+        self.lastY = y;
+        return self.activate(self.marker(x,y));
+    }
+
+    fn activate(id: int32) -> string {
+        if (id < 0 || id >= self.Count()) { return ""; }
+        const r = self.regions.Get(id);
+        self.yaw = r.place.lon;
+        self.reveal(id);
+        self.hover = -1;
+        if (self.preview == id) {
+            if (r.best == "") {
+                self.message = "No successful sample here. Test nodes first.";
+                return "";
+            }
+            self.message = "";
+            return r.best;
+        }
+        self.preview = id;
+        self.message = "";
+        return "";
+    }
+
+    pub fn Page(delta: int32) {
+        if (delta > 0 && self.offset + PAGE < self.Count()) { self.offset += PAGE; }
+        if (delta < 0 && self.offset >= PAGE) { self.offset -= PAGE; }
+    }
+
+    pub fn Hit(x: int32, y: int32) -> int32 {
+        if (reset().Contains(x,y)) { return 302; }
+        if (sortBox().Contains(x,y)) { return 303; }
+        if (back().Contains(x,y)) { return 304; }
+        if (next().Contains(x,y)) { return 305; }
+        const row = names().RowAt(x,y,48);
+        if (row >= 0 && self.offset + row < self.Count()) { return 310 + self.order.Get(self.offset+row); }
+        return 0;
+    }
+
+    pub fn Choose(id: int32) -> string {
+        if (id == 302) { self.Reset(); }
+        if (id == 303) {
+            self.sort = (self.sort+1)%4;
+            self.offset = 0;
+            self.reorder();
+        }
+        if (id == 304) { self.Page(-1); }
+        if (id == 305) { self.Page(1); }
+        if (id >= 310) { return self.activate(id-310); }
+        return "";
+    }
+
+    fn dot(c: Canvas.Canvas, id: int32) {
+        const r = self.regions.Get(id);
+        const p = Globe.Project(r.place.lat,r.place.lon,self.yaw,CX,CY,RADIUS);
+        if (!p.visible) { return; }
+        if (id == self.preview || id == self.hover) {
+            c.Rect(p.x-12,p.y-12,25,25,UI.Accent,12);
+            c.Rect(p.x-9,p.y-9,19,19,UI.Surface,9);
+        }
+        var ink = UI.Accent;
+        if (r.primary) { ink = UI.Success; }
+        c.Rect(p.x-7,p.y-7,15,15,UI.Surface,7);
+        c.Rect(p.x-5,p.y-5,11,11,ink,5);
+    }
+
+    fn drawGlobe(c: Canvas.Canvas) {
+        UI.Bounds(240,142,442,428).Card(c);
+        if (self.globes.Len() == 0) { self.globes.Push(Globe.New()); }
+        self.globes.Get(0).Draw(c,CX,CY,RADIUS,self.yaw);
+        for i in 0..self.Count() {
+            if (i != self.current && i != self.preview && i != self.hover) { self.dot(c,i); }
+        }
+        if (self.current >= 0) { self.dot(c,self.current); }
+        if (self.preview >= 0) { self.dot(c,self.preview); }
+        if (self.hover >= 0) { self.dot(c,self.hover); }
+        var highlighted = self.preview;
+        if (self.hover >= 0) { highlighted = self.hover; }
+        var legend = "Drag to rotate";
+        if (highlighted >= 0) {
+            const region = self.regions.Get(highlighted);
+            legend = region.place.label + " / " + ToString(region.nodes.Len());
+        }
+        c.Label(258,537,Canvas.Printable(legend,24),UI.Text,2);
+        reset().Button(c,"Reset",false);
+    }
+
+    fn drawRegions(c: Canvas.Canvas) {
+        UI.Bounds(700,142,276,428).Card(c);
+        c.Label(712,153,ToString(self.Count()) + " REGIONS",UI.Muted,2);
+        if (self.Count() == 0) {
+            c.Label(714,212,"No mapped nodes",UI.Text,2);
+            c.Label(714,258,"Use a city name or",UI.Muted,2);
+            c.Label(714,282,"country code in a",UI.Muted,2);
+            c.Label(714,306,"node label.",UI.Muted,2);
+        }
+        for i in 0..PAGE {
+            if (self.offset+i >= self.Count()) { break; }
+            const id = self.order.Get(i+self.offset);
+            const item = self.regions.Get(id);
+            const row = names().Row(i,48);
+            if (id == self.preview || id == self.hover) {
+                c.Rect(row.x+6,row.y+1,264,46,UI.Highlight,6);
+            }
+            if (item.primary) { c.Rect(row.x+10,row.y+7,4,32,UI.Success,1); }
+            c.Label(722,row.y+7,Canvas.Printable(item.place.label,15),UI.Text,2);
+            c.Label(910,row.y+7,ToString(item.nodes.Len()),UI.Muted,2);
+            var info = item.place.code;
+            if (item.primary) { info += " / ACTIVE"; }
+            if (item.delay > 0) { info += " / " + Delays.Label(item.delay); }
+            c.Label(722,row.y+29,info,UI.Muted,1);
+        }
+        back().Button(c,"<",false);
+        next().Button(c,">",false);
+        c.Label(793,531,"Page " + ToString(self.offset/PAGE+1),UI.Text,2);
+    }
+
+    pub fn Draw(c: Canvas.Canvas) {
+        const labels = ["Active","Delay","Name","Count"];
+        sortBox().Button(c, "Sort: " + labels[self.sort] + " >", false);
+        self.drawGlobe(c);
+        self.drawRegions(c);
+        c.Label(240,588,"Offline name hints / " + ToString(self.located) + " mapped / " +
+        ToString(self.unknown)+" unknown", UI.Muted, 2);
+    }
+
+    pub fn Hint() -> string {
+        if (self.message != "") { return self.message; }
+        if (self.preview < 0) { return "Preview a region; select again for its fastest node."; }
+        const row = self.regions.Get(self.preview);
+        if (row.best == "") { return "Test nodes to compare this region."; }
+        return "Select again: " + Canvas.Printable(row.best,30) + " / " + Delays.Label(row.delay);
+    }
+}
+
+pub fn New() -> Atlas {
+    return new Atlas {gazetteers:List.New(), globes:List.New(), regions:List.New(), order:List.New(),
+        sort:0, offset:0, current:-1, preview:-1, hover:-1, startX:0, startY:0, startYaw:0.0,
+        moved:false, lastTap:-1, lastX:0, lastY:0, yaw:DEFAULT_YAW, dragging:false,
+        located:0, unknown:0, message:""};
+}
+
+@Test
+fn OfflineRegionSelection() {
+    const delays = Delays.New();
+    const names = "Tokyo A\nLondon\nTokyo B\nUnlisted";
+    delays.Bind("test", "", "", 0, names);
+    const map = New();
+    map.Bind(names.Split("\n"), "London", delays);
+    AssertEq(map.Count(),2);
+    AssertEq(map.located,3);
+    AssertEq(map.unknown,1);
+    const tokyo = map.Hit(840,240);
+    AssertEq(map.Choose(tokyo),"");
+    Assert(map.yaw > 139.0 && map.yaw < 141.0);
+    AssertEq(map.Choose(tokyo),"");
+    Assert(map.message.Contains("No successful"));
+    Assert(delays.Start("manual"));
+    const prefix = ToString(delays.generation) + "\t";
+    delays.Receive(prefix+"Tokyo A\t70");
+    delays.Receive(prefix+"Tokyo B\t19");
+    delays.Receive(prefix+"London\t-1");
+    delays.Receive(prefix+"done");
+    map.Rank(delays);
+    AssertEq(map.Choose(tokyo),"Tokyo B");
+    map.Choose(303);
+    AssertEq(map.Hit(840,183),tokyo);
+    map.Rotate(180.0);
+    const place = map.regions.Get(tokyo-310).place;
+    const rear = Globe.Project(place.lat,place.lon,map.yaw,CX,CY,RADIUS);
+    Assert(!rear.visible);
+    Assert(map.marker(rear.x,rear.y) != tokyo-310);
+    map.Reset();
+    Assert(map.yaw > -1.0 && map.yaw < 1.0);
+}
+
+@Test
+fn MapGestureBoundaries() {
+    const map = New();
+    Assert(Inside(CX,CY));
+    Assert(!Inside(CX+RADIUS,CY+1));
+    map.Press(CX,CY);
+    Assert(map.Move(CX-170,CY));
+    Assert(map.yaw < -150.0);
+    AssertEq(map.Release(CX-170,CY,1000),"");
+    Assert(!map.dragging);
+    AssertEq(map.lastTap,-1);
+    map.Press(CX,CY);
+    map.Release(CX,CY,1100);
+    map.Press(CX+1,CY);
+    map.Release(CX+1,CY,1220);
+    AssertEq(map.yaw,DEFAULT_YAW);
+    AssertEq(map.preview,-1);
+    map.Press(CX,CY);
+    map.Cancel();
+    AssertEq(map.Release(CX+110,CY,2000),"");
+    AssertEq(map.yaw,DEFAULT_YAW);
+}

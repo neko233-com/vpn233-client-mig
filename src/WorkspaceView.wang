@@ -1,4 +1,7 @@
 import Canvas;
+import "DelayBoard.wang" as Delays;
+import "Latency.wang" as Latency;
+import "Atlas.wang" as Atlas;
 import Controls;
 import Style as UI;
 import "Workspace.wang" as Workspace;
@@ -8,13 +11,22 @@ pub const Rules = 2;
 pub const Profiles = 6;
 pub const DNS = 7;
 pub const Settings = 8;
+pub const World = 9;
+pub const PageCount = 10;
 
 pub fn PageName(page: int32) -> string {
-    const labels = ["Overview","Nodes","Rules","Connections","Traffic","Logs","Profiles","DNS","Settings"];
+    const labels = ["Overview","Nodes","Rules","Connections","Traffic","Logs","Profiles","DNS","Settings","Map"];
     if (page < 0 || page >= labels.Len()) { return ""; }
     return labels[page];
 }
 
+fn mapGroup() -> UI.Box { return UI.Bounds(240,86,328,40); }
+fn mapTest() -> UI.Box { return UI.Bounds(580,86,168,40); }
+fn testButton() -> UI.Box { return UI.Bounds(476,544,192,44); }
+fn ordering() -> UI.Box { return UI.Bounds(240,544,224,44); }
+fn nodeBox(i: int32) -> UI.Box {
+    return UI.Bounds(240+(i%2)*374,142+(i/2)*98,362,88);
+}
 fn search() -> UI.Box { return UI.Bounds(240, 86, 492, 40); }
 fn groupSearch() -> UI.Box { return UI.Bounds(240,86,280,40); }
 fn groupTab() -> UI.Box { return UI.Bounds(532,86,320,40); }
@@ -57,6 +69,9 @@ fn listen(value: string) -> int64 {
 
 pub class Panel {
     state: Workspace.State;
+    samples: Delays.Board;
+    atlas: Atlas.Atlas;
+    private byDelay: bool;
     offset: int32;
     editor: Controls.Editor;
     private query: Controls.Filter;
@@ -76,7 +91,7 @@ pub class Panel {
 
     fn rebuild(page: int32) {
         self.index.Clear();
-        if (page == Nodes) {
+        if (page == Nodes || page == World) {
             self.groupName = "";
             self.picked = self.state.selected;
             self.items = self.state.names.Split("\n");
@@ -96,12 +111,23 @@ pub class Panel {
         for i in 0..self.items.Len() {
             if (self.items[i] != "" && self.query.Matches(self.items[i])) { self.index.Push(i); }
         }
+        if (page == World) { self.atlas.Bind(self.items, self.picked, self.samples); }
+        if (page == Nodes && self.byDelay && !self.samples.busy) {
+            self.index = self.samples.Ordered(self.items, self.index);
+        }
         if (self.offset >= self.index.Len()) { self.offset = 0; }
     }
 
-    pub fn Enter(page: int32) {
+    fn bind() {
         self.revision = self.state.revision;
-        self.group = 0;
+        if (self.samples.Bind(self.state.text, self.state.ActivePath(), self.state.book.resolver, self.state.listen, self.state.names)) {
+            self.group = 0;
+        }
+    }
+
+    pub fn Enter(page: int32) {
+        self.bind();
+        self.atlas.Cancel();
         self.offset = 0;
         self.question = "";
         self.removing = -1;
@@ -124,13 +150,44 @@ pub class Panel {
 
     pub fn Sync(page: int32) -> bool {
         if (self.revision == self.state.revision) { return false; }
-        self.revision = self.state.revision;
-        if (page == Nodes || page == Rules) { self.rebuild(page); }
+        self.bind();
+        if (page == Nodes || page == Rules || page == World) { self.rebuild(page); }
         else { self.Enter(page); }
         return true;
     }
 
+    pub fn Measurements(page: int32) -> bool {
+        if (!self.samples.Drain()) { return false; }
+        if (!self.samples.busy) {
+            if (page == Nodes) { self.rebuild(page); }
+            if (page == World) { self.atlas.Rank(self.samples); }
+        }
+        return page == Nodes || page == World;
+    }
+
+    fn test(page: int32) {
+        if (self.samples.busy) { self.samples.Cancel(); }
+        else if (self.state.Ready() && self.samples.total > 0) {
+            if (!self.samples.Start(Latency.Pack(self.samples.generation+1,self.state.text,self.state.book.resolver,self.state.listen))) {
+                self.samples.notice = "Waiting for the previous test. Try again.";
+            }
+        }
+        if (page == World) { self.atlas.Rank(self.samples); self.atlas.message = ""; }
+        if (page == Nodes && !self.samples.busy) { self.rebuild(page); }
+    }
+
+    fn applyMap(name: string, running: bool) {
+        if (self.state.Busy() || self.samples.busy || name == "") { return; }
+        if (self.picked == name) { self.atlas.message = "Already selected"; return; }
+        self.state.ChooseIn(self.groupName, name, running);
+    }
+
+    pub fn ReleaseMap(x: int32, y: int32, running: bool) {
+        self.applyMap(self.atlas.Release(x,y,Time.NowUs()/1000), running);
+    }
+
     pub fn Page(page: int32, delta: int32) {
+        if (page == World) { self.atlas.Page(delta); return; }
         if (self.Modal() || self.Focused()) { return; }
         var size = 8;
         var count = self.index.Len();
@@ -145,6 +202,11 @@ pub class Panel {
             if (d.cancel.Contains(x,y)) { return 201; }
             if (d.confirm.Contains(x,y)) { return 202; }
             return 0;
+        }
+        if (page == World) {
+            if (mapGroup().Contains(x,y) && self.state.groups != "") { return 232; }
+            if (mapTest().Contains(x,y) && self.samples.total > 0) { return 270; }
+            return self.atlas.Hit(x,y);
         }
         if (page == Profiles || page == Nodes || page == Rules) {
             if (previous().Contains(x,y)) { return 203; }
@@ -169,8 +231,13 @@ pub class Panel {
                 if (search().Contains(x,y)) { return 230; }
                 if (clear().Contains(x,y)) { return 231; }
             }
-            const row = table().RowAt(x,y,48);
-            if (page == Nodes && row >= 0 && self.offset+row < self.index.Len()) { return 240+row; }
+            if (page == Nodes) {
+                if (testButton().Contains(x,y) && self.samples.total > 0) { return 270; }
+                if (ordering().Contains(x,y)) { return 271; }
+                for i in 0..8 {
+                    if (self.offset+i < self.index.Len() && nodeBox(i).Contains(x,y)) { return 240+i; }
+                }
+            }
         }
         if (page == DNS || page == Settings) {
             if (save().Contains(x,y)) { return 250; }
@@ -215,7 +282,10 @@ pub class Panel {
             self.removing = self.offset + id-220;
             self.question = "Forget profile " + ToString(self.removing+1) + "? File stays.";
         }
-        if (id == 232 && page == Nodes) {
+        if (id >= 300 && page == World) { self.applyMap(self.atlas.Choose(id), running); return; }
+        if (id == 270) { self.test(page); return; }
+        if (id == 271) { self.byDelay = !self.byDelay; self.offset = 0; self.rebuild(page); return; }
+        if (id == 232 && (page == Nodes || page == World)) {
             self.group = (self.group+1) % (1 + self.state.groups.Split("\n").Len());
         }
         if (id == 231 || id == 232) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
@@ -224,7 +294,7 @@ pub class Panel {
             if (self.picked != name) { self.state.ChooseIn(self.groupName, name, running); }
         }
         if (id == 251) { self.editor.Set(""); }
-        if (id == 252) { self.initial = (self.initial+1)%9; }
+        if (id == 252) { self.initial = (self.initial+1)%PageCount; }
         if (id >= 260 && id < 263) { self.currentMode = mode(id-260); }
         if (id == 250) {
             const book = self.state.book;
@@ -256,7 +326,12 @@ pub class Panel {
             }
             return true;
         }
-        if (vk == 9) {
+        if (page == World) {
+            if (vk == 37) { self.atlas.Rotate(-15.0); return true; }
+            if (vk == 39) { self.atlas.Rotate(15.0); return true; }
+            if (vk == 36) { self.atlas.Reset(); return true; }
+        }
+        if (vk == 9 && page != World) {
             if (page == Nodes || page == Rules) { self.query.Focus(true); }
             else if (page >= Profiles) { self.editor.Focus(true); }
             return true;
@@ -275,6 +350,51 @@ pub class Panel {
         return self.editor.Input(text);
     }
 
+    fn testLabel() -> string {
+        if (self.samples.busy) { return "Cancel"; }
+        if (self.samples.total == 0) { return "No nodes"; }
+        return "Test all";
+    }
+
+    fn drawNodes(c: Canvas.Canvas) {
+        for i in 0..8 {
+            if (i + self.offset >= self.index.Len()) { break; }
+            const index = self.index.Get(i + self.offset);
+            const title = self.items[index];
+            const card = nodeBox(i);
+            card.Card(c);
+            const active = title == self.picked;
+            if (active) { c.Rect(card.x+4,card.y+12,4,64,UI.Accent,0); }
+            c.Label(card.x+20,card.y+18,Canvas.Printable(title,26),UI.Text,2);
+            if (active) { UI.Bounds(card.x+238,card.y+44,108,32).Badge(c,"Active"); }
+            const ms = self.samples.Delay(title);
+            var label = Delays.Label(ms);
+            var color = UI.Muted;
+            if (!self.samples.Has(title)) { label = "Policy"; }
+            else if (ms > 0) { color = UI.Success; }
+            else if (ms == -1) { color = UI.Danger; }
+            else if (ms == 0 && self.samples.busy) { label = "Waiting"; }
+            UI.Bounds(card.x+20,card.y+46,210,28).Status(c,label,color);
+        }
+        var order = "Order: profile";
+        if (self.byDelay) { order = "Order: delay"; }
+        ordering().Button(c,order,false);
+        testButton().Button(c,self.testLabel(),self.samples.total > 0);
+    }
+
+    fn drawMap(c: Canvas.Canvas) {
+        if (self.state.groups == "") {
+            c.Label(240,98,"Default selection",UI.Muted,2);
+        } else {
+            var name = self.groupName;
+            if (name == "") { name = "Default"; }
+            mapGroup().Button(c, "Group: " + Canvas.Printable(name,15) + " >", true);
+        }
+        if (self.samples.total == 0) { mapTest().Button(c,"Profiles",false); }
+        else { mapTest().Button(c,self.testLabel(),false); }
+        self.atlas.Draw(c);
+    }
+
     fn list(c: Canvas.Canvas, page: int32) {
         var hint = "Search nodes";
         if (page == Rules) { hint = "Search rules"; }
@@ -289,21 +409,22 @@ pub class Panel {
             clear().Button(c, "Clear filter", false);
         }
         const area = table();
-        area.Card(c);
         if (self.index.Len() == 0) {
+            area.Card(c);
             var empty = "No matches. Clear the filter to see all rows.";
             if (self.query.text == "") { empty = "Import a YAML file in Profiles."; }
             c.Label(264, 182, empty, UI.Muted, 2);
         }
-        for i in 0..8 {
-            if (self.offset+i >= self.index.Len()) { break; }
-            const index = self.index.Get(self.offset+i);
-            const title = self.items[index];
-            var marker = "";
-            if (page == Nodes && title == self.picked) { marker = "Active"; }
-            area.Row(i,48).Item(c, ToString(index+1), title, marker, i>0);
+        if (page == Nodes) { self.drawNodes(c); }
+        else {
+            if (self.index.Len() > 0) { area.Card(c); }
+            for i in 0..8 {
+                if (self.offset+i >= self.index.Len()) { break; }
+                const index = self.index.Get(self.offset+i);
+                area.Row(i,48).Item(c,ToString(index+1),self.items[index],"",i>0);
+            }
+            c.Label(240,558,ToString(self.index.Len())+" items   Page "+ToString(self.offset/8+1),UI.Muted,2);
         }
-        c.Label(240,558,ToString(self.index.Len())+" items   Page "+ToString(self.offset/8+1),UI.Muted,2);
         previous().Button(c, "Previous", false);
         next().Button(c, "Next", false);
     }
@@ -379,7 +500,8 @@ pub class Panel {
     }
 
     pub fn Draw(c: Canvas.Canvas, page: int32) {
-        if (page == Profiles) { self.files(c); }
+        if (page == World) { self.drawMap(c); }
+        else if (page == Profiles) { self.files(c); }
         else if (page == DNS) { self.dns(c); }
         else if (page == Settings) { self.settings(c); }
         else { self.list(c,page); }
@@ -392,6 +514,15 @@ pub class Panel {
             if (page == Rules) { hint = "First match wins in rule mode."; }
             if (page == Profiles) { hint = "Click a row to load it. Forget never deletes YAML."; }
         }
+        if (!self.state.failed && !self.state.Busy()) {
+            if (page == Nodes) {
+                hint = "Pg " + ToString(1+self.offset/8) + " / " + ToString(self.index.Len()) + "  " + self.samples.Summary();
+            }
+            if (page == World) {
+                hint = self.atlas.Hint();
+                if (self.samples.busy) { hint = self.samples.Summary(); }
+            }
+        }
         c.Label(240, 616, Canvas.Printable(hint, 60), color, 2);
         if (self.Modal()) { dialog().Draw(c, self.question, "Cancel", "Confirm"); }
     }
@@ -399,7 +530,7 @@ pub class Panel {
 
 pub fn New() -> Panel {
     return new Panel {
-        state:Workspace.New(), offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
+        state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
         index:List.New(), items:[""], group:0, groupName:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
 }

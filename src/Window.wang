@@ -1,4 +1,5 @@
 import OperatingSystem;
+import "Latency.wang" as Latency;
 import "Desktop.wang" as Desktop;
 import "Input.wang" as Input;
 import "Workspace.wang" as Workspace;
@@ -73,16 +74,19 @@ fn main() {
     const requests: Channel<string> = Channel.Create(2);
     const results: Channel<string> = Channel.Create(1);
     const idle: Channel<string> = Channel.Create(1);
+    const timing = Latency.Launch(ui.workspace.samples.requests, ui.workspace.samples.results);
     const files = Workspace.Launch(requests, results, state.generation);
     while (true) {
         ui.Advance(requests, results, idle, false);
         var command = ui.Tick(false);
         if (command == "start" && !state.Busy() && state.Ready()) { command = active(ui, requests, results); }
         if (command == "failed") { ui.Failed(); }
-        if (command == "close" || command == "error" || files.IsDone()) { break; }
+        if (command == "close" || command == "error" || timing.IsDone() || files.IsDone()) { break; }
         Time.SleepMs(16);
     }
     ui.Close();
     requests.Send("");
+    ui.workspace.samples.requests.Send("stop");
+    if (!timing.Join()) { Input.Fail("measurement worker stopped"); }
     if (!files.Join()) { Input.Fail("workspace worker stopped"); }
 }

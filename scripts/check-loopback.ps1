@@ -1,7 +1,7 @@
 #Requires -Version 7.3
 . "$PSScriptRoot/native-fixtures.ps1"
 Invoke-NativeFixtures {
-    foreach ($name in 'Main', 'DnsFixture', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke') {
+    foreach ($name in 'Main', 'DnsFixture', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke', 'LatencySmoke') {
         $dir = if ($name -eq 'Main') { 'src' } else { 'tests' }
         wang build-bin "$dir/$name.wang" -o (Join-Path $work $name)
     }
@@ -48,4 +48,5 @@ Invoke-NativeFixtures {
     }
     Wait-Success (Start-Fixture WorkerSmoke) 15
     Wait-Success (Start-Fixture SwitchSmoke) 15
+    Wait-Success (Start-Fixture LatencySmoke) 25
 }

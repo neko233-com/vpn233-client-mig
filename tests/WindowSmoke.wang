@@ -6,7 +6,7 @@ fn main() {
     const ui = Desktop.Open(false);
     Assert(ui.Available());
     var ok = true;
-    for page in 0..9 {
+    for page in 0..10 {
         ui.Select(page);
         ui.dirty = true;
         if (ui.Tick(false) == "error") { ok = false; break; }
@@ -14,15 +14,22 @@ fn main() {
         if (info.Len() != 80 || Binary.read_le(info, 32, 8) != page + 1) { ok = false; break; }
     }
     if (ok) {
-        const text = "proxies:\n  - \{name: alpha, type: http, server: localhost, port: 8110\}\nproxy-groups:\n  - \{name: Region, type: select, proxies: [alpha, REJECT]\}\nrules:\n  - MATCH,Region\n";
+        const text = "proxies:\n  - \{name: Tokyo, type: http, server: localhost, port: 8110\}\nproxy-groups:\n  - \{name: Region, type: select, proxies: [Tokyo, REJECT]\}\nrules:\n  - MATCH,Region\n";
         ui.workspace.state.Open("sample.yaml",text,"","");
         ui.Select(1);
         ui.workspace.Choose(1,232,false);
         if (ui.workspace.state.failed || ui.Tick(false) == "error") { ok = false; }
+        ui.Select(9);
+        if (ui.workspace.atlas.Count() != 1 || ui.Tick(false) == "error") { ok = false; }
+        ui.workspace.atlas.Press(458,344);
+        Assert(ui.workspace.atlas.Move(680,344));
+        ui.workspace.ReleaseMap(680,344,false);
+        ui.dirty = true;
+        if (ui.Tick(false) == "error") { ok = false; }
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 10) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 13) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: nine pages and group controls committed");
+    Io.Println("Native window: ten pages, group controls, populated map and rotated frame committed");
 }

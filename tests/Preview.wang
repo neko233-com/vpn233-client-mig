@@ -7,11 +7,29 @@ import Checksum;
 
 fn main() {
     const args = OperatingSystem.args();
-    Assert(args.Len() <= 2);
+    Assert(args.Len() <= 3);
     const ui = Desktop.Model();
-    if (args.Len() == 2) {
+    if (args.Len() == 3) {
+        Assert(args.Get(2) == "--fixture");
+        const text = r#"proxies:
+  - {name: Tokyo A, type: http, server: localhost, port: 8111}
+  - {name: Tokyo B, type: socks5, server: localhost, port: 8112}
+  - {name: Sydney, type: http, server: localhost, port: 8113}
+  - {name: Seoul, type: http, server: localhost, port: 8114}
+  - {name: Taipei, type: http, server: localhost, port: 8115}
+  - {name: London, type: http, server: localhost, port: 8116}
+  - {name: Singapore, type: http, server: localhost, port: 8117}
+  - {name: Hong Kong, type: http, server: localhost, port: 8118}
+  - {name: Unlisted, type: http, server: localhost, port: 8119}
+rules:
+  - MATCH,PROXY
+"#;
+        ui.workspace.state.Open("fixture.yaml",text,"","");
+        Assert(ui.workspace.state.Ready());
+    }
+    if (args.Len() >= 2) {
         const page = args.Get(1).ToInt();
-        Assert(page > 0 && page <= 9);
+        Assert(page > 0 && page <= 10);
         ui.Select(page - 1);
     }
     const c = ui.Draw();

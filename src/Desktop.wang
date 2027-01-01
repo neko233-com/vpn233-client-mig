@@ -1,4 +1,6 @@
 import Canvas;
+import Binary;
+import "Atlas.wang" as Atlas;
 import Controls;
 import Style as UI;
 import NativeWindow;
@@ -7,10 +9,10 @@ import "SessionViews.wang" as Views;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
-const PAGE_COUNT = 9;
+const PAGE_COUNT = 10;
 
 // Drawing and input share the same logical geometry.
-fn nav(i: int32) -> UI.Box { return UI.Bounds(16, 100 + i * 48, 184, 42); }
+fn nav(i: int32) -> UI.Box { return UI.Bounds(16, 100 + i * 46, 184, 42); }
 fn toggle() -> UI.Box { return UI.Bounds(744, 130, 204, 52); }
 fn nodes() -> UI.Box { return UI.Bounds(240, 382, 736, 112); }
 fn policy() -> UI.Box { return UI.Bounds(240, 510, 736, 112); }
@@ -82,6 +84,11 @@ pub class Session {
         self.page = 0;
     }
 
+    fn cancelInput() {
+        self.pointer.Cancel();
+        self.workspace.atlas.Cancel();
+    }
+
     pub fn Available() -> bool { return self.handle > 0; }
 
     pub fn Close() {
@@ -116,6 +123,7 @@ pub class Session {
         for i in 0..PAGE_COUNT {
             if (nav(i).Contains(x,y)) { return i+21; }
         }
+        if (self.page == Pages.World && self.workspace.samples.total == 0 && x >= 580 && x < 748 && y >= 86 && y < 126) { return 27; }
         if (self.workspacePage()) { return self.workspace.Hit(self.page,x,y); }
         if (self.page == 3 || self.page == 5) { return self.monitor.Hit(x,y); }
         if (self.page == 0) {
@@ -168,22 +176,47 @@ pub class Session {
             if (vk == 13) { return self.choose(9); }
             return "";
         }
+        if (vk == 48) { return self.choose(30); }
         if (vk >= 49 && vk <= 57) { return self.choose(21 + vk-49); }
         if (vk == 13 && self.page == 0) { return self.choose(4); }
         return "";
+    }
+
+    // Window 0.1 exposes motion in the validated WGIE packet, but only
+    // decodes coordinates for button events. Use the same Q8 scaling here.
+    fn motion(frame: NativeWindow.Frame, i: int32) {
+        if (frame.width <= 0 || frame.height <= 0) { return; }
+        const base = 48 + i*64;
+        const x = Binary.read_signed_le(frame.packet,base+24,4) * WIDTH / 256 / frame.width;
+        const y = Binary.read_signed_le(frame.packet,base+28,4) * HEIGHT / 256 / frame.height;
+        if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) { return; }
+        if (self.workspace.atlas.Move(x as int32,y as int32)) { self.dirty = true; }
     }
 
     fn process(frame: NativeWindow.Frame) -> string {
         var command = "";
         for i in 0..frame.Count() {
             const event = frame.EventAt(i, WIDTH, HEIGHT);
+            if (!self.closing && self.page == Pages.World) {
+                if (event.kind == 1) { self.motion(frame,i); continue; }
+                if (event.primary && event.kind == NativeWindow.Down && Atlas.Inside(event.x,event.y)) {
+                    self.pointer.Cancel();
+                    self.workspace.atlas.Press(event.x,event.y);
+                    continue;
+                }
+                if (event.primary && event.kind == NativeWindow.Up && self.workspace.atlas.dragging) {
+                    self.workspace.ReleaseMap(event.x,event.y,self.running);
+                    self.dirty = true;
+                    continue;
+                }
+            }
             if (event.kind == NativeWindow.CloseRequest) {
                 self.closing = true;
                 self.dirty = true;
                 command = "";
-                self.pointer.Cancel();
+                self.cancelInput();
             } else if (event.kind >= 10) {
-                self.pointer.Cancel();
+                self.cancelInput();
                 self.dirty = true;
             } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
                 command = self.key(event.key);
@@ -264,7 +297,7 @@ pub class Session {
         UI.Sidebar(c, 216, "VPN233", "V");
         UI.Heading(c, 240, 24, 736, Pages.PageName(self.page));
         for i in 0..PAGE_COUNT {
-            nav(i).Nav(c, ToString(i + 1), Pages.PageName(i), i == self.page);
+            nav(i).Nav(c, ToString((i + 1)%10), Pages.PageName(i), i == self.page);
         }
         c.Label(24, 566, "LOCAL ONLY", UI.Muted, 2);
         c.Label(24, 604, "HTTP / SOCKS5", UI.Muted, 2);
@@ -280,13 +313,18 @@ pub class Session {
     }
 
     pub fn Tick(running: bool) -> string {
-        if (self.workspace.Sync(self.page)) { self.pointer.Cancel(); self.dirty = true; }
+        if (self.workspace.Sync(self.page)) { self.cancelInput(); self.dirty = true; }
+        const testing = self.workspace.samples.busy;
+        if (self.workspace.Measurements(self.page)) {
+            if (testing && !self.workspace.samples.busy) { self.pointer.Cancel(); }
+            self.dirty = true;
+        }
         const active = self.monitor.data.live.Len() as int64;
         const transferred = self.monitor.data.up + self.monitor.data.down;
         const frame = NativeWindow.Poll(self.handle, self.cursor);
         if (!frame.ok) { return "error"; }
         self.cursor = frame.cursor;
-        if (frame.reset) { self.pointer.Cancel(); self.dirty = true; }
+        if (frame.reset) { self.cancelInput(); self.dirty = true; }
         const now = Time.NowMs();
         if (self.running != running || (self.page == 0 && now >= self.refresh && (self.active != active || self.sent != transferred))) {
             self.dirty = true;
@@ -405,7 +443,7 @@ rules:
     s.Select(1);
     s.running = true;
     s.choose(s.hit(650,105));
-    s.choose(s.hit(345,207));
+    s.choose(s.hit(700,170));
     Assert(state.Busy());
     const req: Channel<string> = Channel.Create(1);
     const res: Channel<string> = Channel.Create(1);
@@ -418,4 +456,52 @@ rules:
     AssertEq(state.selected, "east");
     AssertEq(state.book.nodes.Get(0),"east\tSelect\twest");
     AssertEq(state.rules,"MATCH,Select");
+}
+
+@Test
+fn MapChoiceCommitsOnlyAfterAck() {
+    const ui = Model();
+    const state = ui.workspace.state;
+    const profile = r#"proxies:
+  - {name: Tokyo A, type: socks5, server: localhost, port: 18001}
+  - {name: Tokyo B, type: http, server: localhost, port: 18002}
+  - {name: London, type: http, server: localhost, port: 18003}
+proxy-groups:
+  - {name: Asia, type: select, proxies: [Tokyo A, Tokyo B]}
+rules:
+  - MATCH,Asia
+"#;
+    state.Open("test.yaml",profile,"London","");
+    Assert(!state.failed);
+    ui.key(48);
+    AssertEq(ui.page,Pages.World);
+    ui.choose(ui.hit(350,110));
+    AssertEq(ui.workspace.atlas.Count(),1);
+    const samples = ui.workspace.samples;
+    AssertEq(samples.requests.Len(),0);
+    ui.choose(ui.hit(620,110));
+    Assert(samples.busy);
+    const prefix = ToString(samples.generation)+"\t";
+    Assert(samples.requests.Receive().StartsWith(prefix));
+    samples.results.Send(prefix+"Tokyo A\t60");
+    samples.results.Send(prefix+"Tokyo B\t33");
+    samples.results.Send(prefix+"London\t5");
+    samples.results.Send(prefix+"done");
+    Assert(ui.workspace.Measurements(ui.page));
+    ui.running = true;
+    ui.choose(ui.hit(777,185));
+    Assert(!state.Busy());
+    ui.choose(ui.hit(777,185));
+    Assert(state.Busy());
+    Assert(state.groups.StartsWith("Asia\tTokyo A\t"));
+    const requests:Channel<string> = Channel.Create(1);
+    const results:Channel<string> = Channel.Create(1);
+    const changes:Channel<string> = Channel.Create(1);
+    ui.Advance(requests,results,changes,true);
+    Assert(changes.Receive().StartsWith("London\tAsia\tTokyo B\n"));
+    ui.Acknowledge("applied");
+    AssertEq(state.selected,"London");
+    Assert(state.groups.StartsWith("Asia\tTokyo B\t"));
+    Assert(ui.workspace.Sync(ui.page));
+    AssertEq(samples.Delay("Tokyo B"),33);
 }

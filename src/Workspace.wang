@@ -191,7 +191,7 @@ pub class State {
     pub fn Settings(resolver: string, port: int64, mode: string, page: int32, running: bool) {
         if (self.Busy()) { return; }
         if (resolver != "" && !Dns.ValidServer(resolver)) { self.abort("Expected IPv4 or 127.0.0.1:port."); return; }
-        if (port < 0 || port > 65535 || page < 0 || page > 8) { self.abort("Invalid port or initial page."); return; }
+        if (port < 0 || port > 65535 || page < 0 || page > 9) { self.abort("Invalid port or initial page."); return; }
         if (mode != "rule" && mode != "global" && mode != "direct") { self.abort("Invalid mode."); return; }
         if (!self.Ready() && mode == "global") { self.abort("Select a proxy node first."); return; }
         self.copy();
