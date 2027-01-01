@@ -68,9 +68,22 @@ fn apply(proxy: Gateway.Gateway, packet: string) -> string {
     return "applied";
 }
 
-fn Run(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) {
-    const first = unpack(initial);
+// Keep startup preferences outside the live-change wire format. The stock
+// AOT task entry accepts at most four arguments including the three channels.
+@ThreadSafe
+class Startup {
+    initial: string;
+    level: string;
+}
+
+fn Run(start: Arc<Startup>, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) {
+    const prefs = start.Get();
+    const first = unpack(prefs.initial);
     const proxy = Gateway.PrepareDesktop(first.text, first.selected, first.resolver, first.port, first.mode);
+    if (!proxy.monitor.SetLevel(prefs.level)) {
+        updates.Send("error:invalid log level");
+        return;
+    }
     if (!proxy.Start()) {
         updates.Send("error:" + proxy.error);
         return;
@@ -96,13 +109,18 @@ fn Run(initial: string, commands: Channel<int64>, updates: Channel<string>, chan
         if (!proxy.Step(40)) { break; }
     }
     proxy.Close();
-    if (proxy.error != "") { proxy.monitor.Log(proxy.error); }
+    if (proxy.error != "") { proxy.monitor.Log("error:" + proxy.error); }
     proxy.monitor.Log("Listener stopped");
     updates.Send(proxy.monitor.Take(Time.NowMs()));
 }
 
 pub fn LaunchLive(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>) -> Task {
-    return Task.Launch(Run, initial, commands, updates, changes);
+    return LaunchWithLevel(initial,commands,updates,changes,"info");
+}
+
+pub fn LaunchWithLevel(initial: string, commands: Channel<int64>, updates: Channel<string>, changes: Channel<string>, level: string) -> Task {
+    const start = new Startup {initial:initial,level:level};
+    return Task.Launch(Run,Arc.New(start),commands,updates,changes);
 }
 
 pub fn Launch(text: string, node: string, dns: string, commands: Channel<int64>, updates: Channel<string>) -> Task {
@@ -126,6 +144,18 @@ fn WorkerFrameBoundaries() {
     AssertEq(unpack("\n\n65536\nrule\n" + text).port, -1);
     AssertEq(unpack("\n\n0\nrule\n").port, -1);
     AssertEq(unpack("unframed").port, -1);
+}
+
+@Test
+fn WorkerLevelSurvivesLiveChange() {
+    const text = "rules:\n  - MATCH,REJECT\n";
+    const proxy = Gateway.Prepare(text,"","");
+    Assert(proxy.monitor.SetLevel("warning"));
+    AssertEq(apply(proxy,Pack(text,"","",0,"direct")),"applied");
+    AssertEq(proxy.monitor.level,"warning");
+    AssertEq(proxy.monitor.logs.Len(),0);
+    Assert(apply(proxy,Pack("bad","","",0,"direct")).StartsWith("refused:"));
+    AssertEq(proxy.monitor.level,"warning");
 }
 
 @Test

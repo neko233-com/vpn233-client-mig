@@ -50,15 +50,41 @@ pub class Tracker {
     live: List<Record>;
     closed: List<Record>;
     logs: List<string>;
+    level: string;
     up: int64;
     down: int64;
     now: int64;
     private nextId: int64;
     private sequence: int64;
 
+    pub fn SetLevel(value: string) -> bool {
+        if (value != "silent" && value != "error" && value != "warning" && value != "info" && value != "debug") { return false; }
+        self.level = value;
+        return true;
+    }
+
+    // Only filter diagnostics, never snapshots, connection IDs or accounting.
+    // Keep the existing event prefixes consumed by the desktop log filters.
     pub fn Log(message: string) {
+        if (self.level == "silent") { return; }
+        if (self.level == "error" || self.level == "warning") {
+            const failure = message.StartsWith("Dial failed ") || message.StartsWith("error:");
+            if (!failure && !(self.level == "warning" && message.StartsWith("Reject "))) { return; }
+        }
         if (self.logs.Len() >= MAX_LOGS) { self.logs.RemoveAt(0); }
         self.logs.Push(message);
+    }
+
+    // Use only the one-based index and a known protocol, never rule text.
+    pub fn Trace(index: int32, kind: string) {
+        if (self.level != "debug" || index < 0) { return; }
+        var protocol = "";
+        if (kind == "socks") { protocol = "TCP SOCKS5"; }
+        else if (kind == "udp") { protocol = "UDP SOCKS5"; }
+        else if (kind == "http") { protocol = "TCP CONNECT"; }
+        else if (kind == "forward") { protocol = "TCP HTTP"; }
+        else { return; }
+        self.Log("Rule #" + ToString(index+1) + " " + protocol);
     }
 
     fn makeHistoryRoom() {
@@ -194,9 +220,64 @@ fn perSecond(delta: int64, elapsed: int64) -> int64 {
 
 pub fn New() -> Tracker {
     return new Tracker {
-        live:List.New(), closed:List.New(), logs:List.New(),
+        live:List.New(), closed:List.New(), logs:List.New(), level:"info",
         up:0, down:0, now:0, nextId:1, sequence:0
     };
+}
+
+@Test
+fn DiagnosticThresholds() {
+    const levels = ["silent","error","warning","info","debug"];
+    for i in 0..levels.Len() {
+        const tracker = New();
+        AssertEq(tracker.level,"info");
+        Assert(tracker.SetLevel(levels[i]));
+        Assert(!tracker.SetLevel(""));
+        Assert(!tracker.SetLevel("verbose"));
+        AssertEq(tracker.level,levels[i]);
+        tracker.Log("Listening");
+        tracker.Log("Reject destination");
+        tracker.Log("Dial failed via proxy");
+        tracker.Log("error:listener poll failed");
+        tracker.Trace(6,"socks");
+        const lines = tracker.logs.Join("|");
+        AssertEq(lines.Contains("Listening"),i >= 3);
+        AssertEq(lines.Contains("Reject destination"),i >= 2);
+        AssertEq(lines.Contains("Dial failed via proxy"),i >= 1);
+        AssertEq(lines.Contains("error:listener poll failed"),i >= 1);
+        AssertEq(lines.Contains("Rule #7 TCP SOCKS5"),i == 4);
+    }
+}
+
+@Test
+fn TraceUsesOnlyKnownProtocols() {
+    const tracker = New();
+    Assert(tracker.SetLevel("debug"));
+    tracker.Trace(-1,"http");
+    tracker.Trace(0,"unexpected input");
+    tracker.Trace(0,"http");
+    tracker.Trace(1,"forward");
+    tracker.Trace(2,"udp");
+    const view = New();
+    view.Apply(tracker.Take(1));
+    AssertEq(view.logs.Join("|"),"Rule #1 TCP CONNECT|Rule #2 TCP HTTP|Rule #3 UDP SOCKS5");
+}
+
+@Test
+fn SilentSnapshotsKeepConnectionData() {
+    const source = New();
+    Assert(source.SetLevel("silent"));
+    const id = source.Open("local:80","http","DIRECT","MATCH",1);
+    source.Transfer(0,7,9);
+    const view = New();
+    view.Apply(source.Take(2));
+    AssertEq(view.live.Get(0).id,id);
+    source.Close(0,3);
+    view.Apply(source.Take(4));
+    AssertEq(view.logs.Len(),0);
+    AssertEq(view.closed.Get(0).id,id);
+    AssertEq(view.up,7);
+    AssertEq(view.down,9);
 }
 
 @Test

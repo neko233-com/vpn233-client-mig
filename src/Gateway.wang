@@ -170,6 +170,7 @@ pub class Gateway {
             if (frame.offset == 0) { continue; }
             flow.Pin();
             const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
+            self.monitor.Trace(index,"udp");
             const route = self.plan.Action(index);
             var chain = route;
             if (route == "DIRECT") {
@@ -213,6 +214,7 @@ pub class Gateway {
         if (request.kind == "socks") { inbound = "SOCKS"; }
         const index = self.plan.MatchFlow(request.host,"TCP",request.port,
         socketPort(Net.PeerAddr(client)),socketPort(Net.LocalAddr(client)),inbound);
+        self.monitor.Trace(index,request.kind);
         const route = self.plan.Action(index);
         var address = request.host;
         if (address.Contains(":")) { address = "[" + address + "]"; }

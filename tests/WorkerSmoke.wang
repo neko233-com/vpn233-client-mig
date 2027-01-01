@@ -27,6 +27,47 @@ fn ended(socket: int64) {
     Net.Close(socket);
 }
 
+fn denied(address: string) {
+    const fd = Net.TryTcpOpen(address,1000);
+    Assert(fd > 0);
+    Net.SetTimeout(fd,1500);
+    Net.TcpSend(fd,"CONNECT deny.test:443 HTTP/1.1\r\n\r\n");
+    var response = "";
+    while (response.Len() < 12) {
+        const chunk = Net.TcpRecv(fd,64);
+        Assert(chunk != "");
+        response += chunk;
+    }
+    Assert(response.StartsWith("HTTP/1.1 403"));
+    Net.Close(fd);
+}
+
+fn levelSmoke(level: string) {
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const port = address.Split(":")[1];
+    const text = "mixed-port: {port}\nrules:\n  - DOMAIN,other.test,REJECT\n  - MATCH,REJECT\n";
+    const commands: Channel<int64> = Channel.Create(2);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const task = Worker.LaunchWithLevel(Worker.Pack(text,"","",0,"rule"),commands,updates,changes,level);
+    observe(view,updates,0,0,0);
+    denied(address);
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) { view.Apply(updates.Receive()); }
+    const lines = view.logs.Join("|");
+    if (level == "silent" || level == "error") { AssertEq(lines,""); }
+    if (level == "warning") { AssertEq(lines,"Reject deny.test:443 : MATCH,REJECT"); }
+    if (level == "debug") {
+        Assert(lines.Contains("Rule #2 TCP CONNECT"));
+        Assert(lines.Contains("Reject deny.test:443 : MATCH,REJECT"));
+        Assert(lines.Contains("Listener stopped"));
+    }
+}
+
 fn main() {
     const target = Net.TcpListen("127.0.0.1:0");
     const address = Net.LocalAddr(target);
@@ -39,11 +80,7 @@ fn main() {
     const task = Worker.Launch("mixed-port: {port}\nrules:\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n", "", "", commands, updates);
     const view = Monitor.New();
     observe(view, updates, 0, 0, 0);
-    const blocked = Net.TryTcpOpen(proxy, 500);
-    Net.SetTimeout(blocked, 1500);
-    Net.TcpSend(blocked, "CONNECT deny.test:443 HTTP/1.1\r\n\r\n");
-    Assert(Net.TcpRecv(blocked, 64).StartsWith("HTTP/1.1 403"));
-    Net.Close(blocked);
+    denied(proxy);
 
     const a = tunnel(proxy, address);
     const first = Net.TcpAccept(target);
@@ -98,4 +135,9 @@ fn main() {
     Assert(Result.IsOk(rebound));
     Net.Close(Result.UnwrapOr(rebound, 0 as int64));
     Io.Println("Desktop worker: directional counters, history, stale ID, close all, final flush passed");
+    levelSmoke("silent");
+    levelSmoke("error");
+    levelSmoke("warning");
+    levelSmoke("debug");
+    Io.Println("Desktop worker: diagnostic levels and rule trace passed");
 }
