@@ -1,0 +1,17 @@
+# Example references only; no servers start during check / explain.
+mixed-port: 17784
+proxies:
+  - {name: alpha, type: http, server: 127.0.0.1, port: 17780}
+  - {name: beta, type: socks5, udp: true, server: 127.0.0.1, port: 17781}
+proxy-groups:
+  - name: Browsing
+    type: select
+    proxies: [Pool, REJECT]
+  - name: Pool
+    type: load-balance
+    strategy: round-robin
+    proxies: [alpha, beta]
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - DOMAIN-SUFFIX,example.org,Browsing
+  - MATCH,Pool

@@ -1,7 +1,7 @@
 #Requires -Version 7.3
 . "$PSScriptRoot/native-fixtures.ps1"
 Invoke-NativeFixtures {
-    foreach ($name in 'Main', 'DnsFixture', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke', 'LatencySmoke', 'UdpSmoke', 'RuleSmoke') {
+    foreach ($name in 'Main', 'DnsFixture', 'Smoke', 'WorkerSmoke', 'SwitchSmoke', 'ForwardSmoke', 'LatencySmoke', 'UdpSmoke', 'RuleSmoke', 'PoolSmoke') {
         $dir = if ($name -eq 'Main') { 'src' } else { 'tests' }
         wang build-bin "$dir/$name.wang" -o (Join-Path $work $name)
     }
@@ -23,6 +23,11 @@ Invoke-NativeFixtures {
     Assert-Query @('route','example.org','transport.yaml','--network','udp','--port','53','--in-type','socks','--src-port','51823') 'PROXY'
     Assert-Query @('route','example.org','transport.yaml') 'incomplete route context' 2
     Write-Host 'Route CLI: original policy, TCP/UDP split and incomplete context passed'
+    Copy-Item -LiteralPath (Join-Path $root 'examples/pool.yaml') -Destination $work
+    Assert-Query @('explain','example.org','pool.yaml','--network','udp') 'PROXY Pool [round-robin TCP=2 UDP=1] : DOMAIN-SUFFIX,example.org,Browsing'
+    Assert-Query @('route','example.org','pool.yaml','--select','Browsing','REJECT') 'REJECT'
+    Assert-Query @('check','pool.yaml','--select','Pool','alpha') 'cannot be selected manually' 2
+    Write-Host 'Pool CLI: eligible counts, parent selection and rejected member override passed'
 
     $names = 'direct','socks5','http'
     $ports = foreach ($name in $names) {
@@ -64,7 +69,8 @@ Invoke-NativeFixtures {
     foreach ($server in $profiles) {
         if ($server.HasExited) { throw "Listener PID $($server.Id) terminated prematurely" }
     }
-    Wait-Success (Start-Fixture UdpSmoke) 30
+    Wait-Success (Start-Fixture UdpSmoke) 45
+    Wait-Success (Start-Fixture PoolSmoke) 30
     Wait-Success (Start-Fixture RuleSmoke) 20
     Wait-Success (Start-Fixture WorkerSmoke) 15
     Wait-Success (Start-Fixture SwitchSmoke) 15

@@ -86,7 +86,7 @@ fn observe(view: Monitor.Tracker,updates: Channel<string>,target: string,rule: s
         const row = view.live.Get(count-1);
         AssertEq(row.rule,rule);
         AssertEq(row.target,target);
-        Assert(row.route.Contains(node));
+        AssertEq(row.route,"http / "+node+" · Pool");
         AssertEq(row.up,1);
         AssertEq(row.down,1);
         return;

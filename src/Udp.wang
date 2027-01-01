@@ -5,6 +5,7 @@ import "Datagram.wang" as Wire;
 import "Dns.wang" as Dns;
 import "Protocol.wang" as Protocol;
 import "Upstream.wang" as Upstream;
+import "Rotation.wang" as Rotation;
 
 pub const LIMIT = 16;
 pub const MAX_PACKET = 65507;
@@ -48,6 +49,7 @@ pub class Association {
     private direct: int64;
     private targets: List<Target>;
     private relays: List<Relay>;
+    private choices: Map<int32,int32>;
     private deadline: int64;
     private retry: int64;
 
@@ -57,7 +59,17 @@ pub class Association {
         if (self.direct > 0) { Net.Close(self.direct); self.direct = 0; }
         while (self.relays.Len() > 0) { self.relays.Pop().Close(); }
         self.targets.Clear();
+        self.choices = Map.New();
         self.retry = 0;
+    }
+
+    // Keep one choice per logical pool until this control connection ends
+    // or a committed policy reset removes all its relay sockets.
+    pub fn Member(index: int32, pool: Rotation.Pool) -> int32 {
+        if (self.choices.Has(index)) { return self.choices.Get(index); }
+        const node = pool.TakeUdp();
+        if (node >= 0) { self.choices.Set(index,node); }
+        return node;
     }
 
     pub fn Close() {
@@ -202,7 +214,7 @@ pub class Association {
 pub fn Open(control: int64,host: string,port: int64) -> Association {
     const result = new Association {
         control:0,inbound:0,record:0,packet:Bytes.New(MAX_PACKET+10),socket:0,localPort:0,client:b"",sender:Bytes.New(8),
-        direct:0,targets:List.New(),relays:List.New(),deadline:0,retry:0
+        direct:0,targets:List.New(),relays:List.New(),choices:Map.New(),deadline:0,retry:0
     };
     if (!Net.PeerAddr(control).StartsWith("127.0.0.1:") || (host != "0.0.0.0" && host != "127.0.0.1")) { return result; }
     if (port != 0) {

@@ -2,6 +2,7 @@ import Binary;
 import "Monitor.wang" as Monitor;
 import "Profile.wang" as Profile;
 import "Policy.wang" as Policy;
+import "Rotation.wang" as Rotation;
 import "Rules.wang" as Rules;
 import "RuleFields.wang" as Fields;
 import "Protocol.wang" as Protocol;
@@ -31,6 +32,7 @@ fn loops(ip: string, port: int64, listen: int64) -> bool {
 pub class Gateway {
     connector: Relay.Connector;
     config: Profile.Config;
+    pools: List<Rotation.Pool>;
     plan: Rules.Plan;
     resolver: string;
     mode: string;
@@ -77,6 +79,7 @@ pub class Gateway {
         // route descriptions and counters. New handshakes use the new plan.
         for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = candidate.config;
+        self.pools = candidate.pools;
         self.plan = candidate.plan;
         self.resolver = candidate.resolver;
         self.mode = candidate.mode;
@@ -95,11 +98,13 @@ pub class Gateway {
         if (next.error != "" || next.config.listen != self.config.listen) { return false; }
         for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = next.config;
+        self.pools = next.pools;
         self.plan = next.plan;
         self.monitor.Log("Subscription updated");
         return true;
     }
 
+    // Read-only: route/explain and monitoring must never consume a turn.
     pub fn Exit(index: int32) -> int32 {
         if (index < 0 || self.plan.Action(index) != "PROXY") { return -1; }
         if (self.mode == "global") { return self.config.graph.Default(); }
@@ -112,6 +117,13 @@ pub class Gateway {
             return self.config.sources.Get(index);
         }
         return self.plan.Source(index);
+    }
+
+    fn chain(id: int32, pool: int32) -> string {
+        const node = self.config.nodes.Get(id);
+        var label = node.kind+" / "+node.name;
+        if (pool >= 0) { label += " · "+self.config.graph.groups.Get(pool).name; }
+        return label;
     }
 
     fn dial(route: string, id: int32, host: string, port: int64) -> Relay.Endpoint {
@@ -176,12 +188,14 @@ pub class Gateway {
             if (route == "DIRECT") {
                 if (!flow.Direct(n,frame,self.resolver)) { continue; }
             } else if (route == "PROXY") {
-                const id = self.Exit(index);
+                var id = self.Exit(index);
+                const pool = Policy.PoolIndex(id);
+                if (pool >= 0) { id = flow.Member(pool,self.pools.Get(pool)); }
                 if (id < 0 || id >= self.config.nodes.Len()) { continue; }
                 const node = self.config.nodes.Get(id);
                 if (node.kind != "socks5" || !node.udp) { continue; }
                 if (!flow.Proxy(n,id,node.server,node.port,self.resolver,self.config.listen)) { continue; }
-                chain = "socks5 / "+node.name;
+                chain = self.chain(id,pool);
             } else { continue; }
             up += n-frame.offset;
             const item = self.monitor.live.Get(row);
@@ -196,8 +210,8 @@ pub class Gateway {
                 item.rule = self.Rule(index);
             } else if (item.target != target || item.route != chain || item.rule != self.Rule(index)) {
                 item.target = "多个目标";
-                item.route = "UDP";
-                item.rule = "按目标分流";
+                if (item.route != chain) { item.route = "UDP"; }
+                if (item.rule != self.Rule(index)) { item.rule = "按目标分流"; }
             }
         }
         const down = flow.Replies();
@@ -225,11 +239,15 @@ pub class Gateway {
             Net.Close(client);
             return;
         }
-        const id = self.Exit(index);
+        var id = self.Exit(index);
+        const pool = Policy.PoolIndex(id);
+        if (pool >= 0) { id = self.pools.Get(pool).TakeTcp(); }
+        var chain = route;
+        if (id >= 0) { chain = self.chain(id,pool); }
         const endpoint = self.dial(route, id, request.host, request.port);
         const remote = endpoint.Handle();
         if (remote <= 0) {
-            self.monitor.Log("Dial failed " + target + " via " + route);
+            self.monitor.Log("Dial failed " + target + " via " + chain);
             Protocol.Reply(client, request.kind, 5);
             Net.Close(client);
             return;
@@ -244,12 +262,7 @@ pub class Gateway {
             Net.Close(client);
             return;
         }
-        var chain = route;
-        if (id >= 0) {
-            const node = self.config.nodes.Get(id);
-            tunnel.buffered = node.kind == "https";
-            chain = node.kind + " / " + node.name;
-        }
+        if (id >= 0) { tunnel.buffered = self.config.nodes.Get(id).kind == "https"; }
         self.streams.Push(tunnel);
         tunnel.record = self.monitor.Open(target, request.kind, chain, self.Rule(index), Time.NowMs());
     }
@@ -388,7 +401,17 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
         const used: Set<int32> = Set.New();
         if (cfg.graph.Default() >= 0) { used.Add(cfg.graph.Default()); }
         if (mode == "rule") {
-            for i in 0..cfg.targets.Len() { used.Add(cfg.targets.Get(i)); }
+            for i in 0..cfg.targets.Len() {
+                const target = cfg.targets.Get(i);
+                if (!used.Add(target)) { continue; }
+                const pool = Policy.PoolIndex(target);
+                if (pool >= 0) {
+                    // Validate every possible exit before accepting the new
+                    // listener, not only the pool's first concrete member.
+                    const members = cfg.graph.groups.Get(pool).exits;
+                    for j in 0..members.Len() { used.Add(members.Get(j)); }
+                }
+            }
         }
         for i in 0..cfg.nodes.Len() {
             if (!used.Has(i)) { continue; }
@@ -406,9 +429,39 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     if (error == "" && mode == "direct") { plan = Rules.Compile("MATCH,DIRECT"); }
     if (error == "" && mode == "global") { plan = Rules.Compile("MATCH,PROXY"); }
     return new Gateway {
-        connector: Relay.PlainConnector(), config: cfg, plan: plan, resolver: resolver, mode: mode, secure:secure, listener: 0, error: error,
+        connector: Relay.PlainConnector(), config: cfg, pools: Rotation.Build(cfg), plan: plan, resolver: resolver, mode: mode, secure:secure, listener: 0, error: error,
         streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
+}
+
+@Test
+fn ValidateEntireEnabledPoolBeforeActivation() {
+    const text = r#"mixed-port: 18000
+proxies:
+  - {name: a, type: http, server: localhost, port: 8101}
+  - {name: b, type: http, server: localhost, port: 8102}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [Pool, a]}
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [a, b]}
+rules:
+  - MATCH,Pick
+"#;
+    const service = Prepare(text,"","");
+    AssertEq(service.error,"");
+    AssertEq(service.pools.Get(1).TakeTcp(),0);
+    const encrypted = text.Replace("name: b, type: http","name: b, type: https");
+    Assert(service.Reconfigure(encrypted,"","",0,"rule").Contains("TLS"));
+    Assert(service.Reconfigure(text.Replace("8102","18000"),"","",0,"rule").Contains("listener"));
+    Assert(service.Reconfigure(text.Replace("localhost, port: 8102","dns.test, port: 8102"),"","",0,"rule") != "");
+    AssertEq(service.pools.Get(1).TakeTcp(),1);
+    AssertEq(service.Reconfigure(encrypted,"a\tPick\ta","",0,"rule"),"");
+    AssertEq(service.Exit(0),0);
+    Assert(service.Reconfigure(encrypted,"a\tPick\tPool","",0,"rule") != "");
+    AssertEq(service.Exit(0),0);
+    AssertEq(service.Reconfigure(text,"b","",0,"global"),"");
+    AssertEq(service.Exit(0),1);
+    AssertEq(service.Reconfigure(text,"b","",0,"rule"),"");
+    AssertEq(service.pools.Get(1).TakeTcp(),0);
 }
 
 @Test

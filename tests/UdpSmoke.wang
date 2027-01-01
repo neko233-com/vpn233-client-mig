@@ -328,6 +328,9 @@ fn roundRobin() {
     observe(updates,view,2,4);
     AssertEq(view.live.Get(0).up,18);
     AssertEq(view.live.Get(1).up,6);
+    AssertEq(view.live.Get(0).target,"多个目标");
+    AssertEq(view.live.Get(0).route,"socks5 / alpha · Pool");
+    AssertEq(view.live.Get(1).route,"socks5 / beta · Pool");
     Assert(!ready(blocked,100));
 
     Net.Close(controlA);

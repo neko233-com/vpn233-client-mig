@@ -1,6 +1,7 @@
 import OperatingSystem;
 import "Gateway.wang" as Gateway;
 import "Input.wang" as Input;
+import "Policy.wang" as Policy;
 
 // Match the active policy before formatting. A missing observation is not
 // the same as a complete query that matches no rule (REJECT).
@@ -9,7 +10,17 @@ fn query(service: Gateway.Gateway, host: string, opt: Input.Options, explain: bo
     if (index == -2) { return ""; }
     const id = service.Exit(index);
     var action = service.plan.Action(index);
-    if (id >= 0) {
+    const group = Policy.PoolIndex(id);
+    if (group >= 0) {
+        const pool = service.pools.Get(group);
+        const name = service.config.graph.groups.Get(group).name;
+        if (opt.network == "UDP" && pool.udp.Len() == 0) {
+            action = "REJECT";
+            if (explain) { action += " (UDP unavailable via " + name + ")"; }
+        } else if (explain) {
+            action += " "+name+" [round-robin TCP="+ToString(pool.tcp.Len())+" UDP="+ToString(pool.udp.Len())+"]";
+        }
+    } else if (id >= 0) {
         const node = service.config.nodes.Get(id);
         if (opt.network == "UDP" && (node.kind != "socks5" || !node.udp)) {
             action = "REJECT";
@@ -33,7 +44,7 @@ pub fn Run(args: List<string>, service: Gateway.Gateway, opt: Input.Options) {
         return;
     }
     if (cmd == "groups") {
-        Io.Println(service.config.graph.Display());
+        Io.Println(service.config.graph.Display().Replace("\t\t","\t[round-robin]\t"));
         return;
     }
     if (cmd == "nodes") { Io.Println(service.config.names); return; }
@@ -75,6 +86,30 @@ fn main() {
         return;
     }
     Run(args, Gateway.Prepare(opt.text, opt.selected, opt.resolver), opt);
+}
+
+@Test
+fn QueryPoolHasNoSelectionSideEffects() {
+    const text = r#"proxies:
+  - {name: alpha, type: http, server: localhost, port: 8101}
+  - {name: beta, type: socks5, server: localhost, port: 8102, udp: true}
+proxy-groups:
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [alpha, beta]}
+  - {name: Web, type: load-balance, strategy: round-robin, proxies: [alpha]}
+rules:
+  - DOMAIN,web.test,Web
+  - MATCH,Pool
+"#;
+    const service = Gateway.Prepare(text,"","");
+    AssertEq(service.error,"");
+    const opt = Input.Local("");
+    AssertEq(query(service,"demo.test",opt,true),"PROXY Pool [round-robin TCP=2 UDP=1] : MATCH,Pool");
+    opt.network = "UDP";
+    AssertEq(query(service,"web.test",opt,true),"REJECT (UDP unavailable via Web) : DOMAIN,web.test,Web");
+    AssertEq(query(service,"web.test",opt,false),"REJECT");
+    AssertEq(query(service,"demo.test",opt,false),"PROXY");
+    AssertEq(service.pools.Get(0).TakeTcp(),0);
+    AssertEq(service.pools.Get(0).TakeUdp(),1);
 }
 
 @Test
