@@ -5,6 +5,10 @@ desc = "Check CLI, desktop, formatting and VM tests"
 cmds = [
     "wang format --check src",
     "wang format --check tests",
+    "wang format --check libraries",
+    "wang format --check examples/WidgetGallery",
+    "wang check examples/WidgetGallery/src/Window.wang",
+    "wang run examples/WidgetGallery",
     "wang check .",
     "wang check src/Window.wang",
     "wang test . --strict --quiet",
@@ -21,3 +25,7 @@ cmds = ["wang build-bin src/Window.wang --target windows -o build/desktop"]
 [tasks.kiri]
 desc = "Isolated Linux validation and Windows cross-build"
 cmds = ["pwsh -NoProfile -File scripts/check-kiri.ps1"]
+
+[tasks.gallery]
+desc = "Build the independent Windows control gallery"
+cmds = ["wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o build/gallery"]

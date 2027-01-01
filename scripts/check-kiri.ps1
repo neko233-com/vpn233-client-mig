@@ -19,7 +19,7 @@ if (!(Test-Path -LiteralPath $exe)) {
 if ((Get-FileHash $exe).Hash -ne '63412b8b59ceaf38681620231b38f37ca93f5346ed38fa10aa49f06042dce6fc') {
     throw 'Linux Wang executable hash mismatch'
 }
-$mounts = foreach ($part in 'src','tests','wang.toml','build/toolchain/wang') {
+$mounts = foreach ($part in 'src','tests','libraries','examples/WidgetGallery','wang.toml','build/toolchain/wang') {
     '--mount'
     "type=bind,src=$(Join-Path $root $part),dst=/app/$part,readonly"
 }
@@ -43,6 +43,14 @@ try {
     if (!$SmokeOnly) {
         Wang format --check src
         Wang format --check tests
+        Wang format --check libraries
+        Wang format --check examples/WidgetGallery
+        foreach ($lib in "Canvas","Controls","Window") {
+            Wang check "libraries/WangGUI-$lib"
+        }
+        Wang build-bin examples/WidgetGallery -o /tmp/gallery
+        kiri exec $id timeout 10 /tmp/gallery/widget-gallery
+        Wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o /tmp/gallery-win
         Wang check src/Window.wang
         Wang build-bin src/Window.wang --target windows -o /tmp/desktop
         Wang build-bin tests/WindowSmoke.wang --target windows -o /tmp/window-smoke

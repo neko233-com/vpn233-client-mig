@@ -4,3 +4,6 @@ version = "0.10.0-dev"
 entry = "src/Main.wang"
 
 [dependencies]
+Canvas = { path = "libraries/WangGUI-Canvas" }
+Controls = { path = "libraries/WangGUI-Controls" }
+NativeWindow = { path = "libraries/WangGUI-Window" }

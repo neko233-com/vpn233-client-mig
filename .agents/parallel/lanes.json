@@ -19,6 +19,30 @@
       "mode": "write"
     },
     {
+      "id": "L02",
+      "name": "WangGUI-Canvas",
+      "owns": [
+        "libraries/WangGUI-Canvas/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L03",
+      "name": "WangGUI-Controls",
+      "owns": [
+        "libraries/WangGUI-Controls/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L04",
+      "name": "WangGUI-Window",
+      "owns": [
+        "libraries/WangGUI-Window/"
+      ],
+      "mode": "write"
+    },
+    {
       "id": "L07",
       "name": "rules",
       "owns": [

@@ -37,6 +37,24 @@ wang run . -- serve examples/chain.yaml --node local-socks
 - 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
 - 暂不支持远程订阅、加密节点协议、普通 HTTP 正向代理、UDP 转发、TUN、系统代理切换、托盘、签名更新及旧版完整页面。尚未验证 macOS 或 Linux 桌面。不要用开发版替换正式安装。
 
+## WangGUI 组件库
+
+桌面端使用三个自研的本地源码包。命令行不引入 UI。按需复制整个包目录，在消费项目的 `wang.toml` 中声明相对路径即可，不需要联网取包或启动代理。
+
+| 包 | 功能 | 本地依赖 |
+| --- | --- | --- |
+| [WangGUI-Canvas](libraries/WangGUI-Canvas/README.md) | 索引色画布、裁切、圆角、文字与主题 | 无 |
+| [WangGUI-Controls](libraries/WangGUI-Controls/README.md) | 按钮、导航、指标卡、状态、列表、弹窗和点击判定 | Canvas |
+| [WangGUI-Window](libraries/WangGUI-Window/README.md) | 原生窗口、输入事件、逻辑坐标和缩放提交 | Canvas |
+
+[独立计数器](examples/WidgetGallery/)不依赖客户端代码。可在仓库根目录运行：
+
+```powershell
+wang run examples/WidgetGallery       # 无头演练：点击、绘图、模态确认
+wang task gallery                     # 构建 Windows x64 示例
+.\build\gallery\widget-gallery.exe
+```
+
 ## 验证
 
 ```powershell

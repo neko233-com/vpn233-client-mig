@@ -6,6 +6,9 @@
 | --- | --- | --- |
 | L00 | integration | * |
 | L01 | desktop | src/Desktop.wang |
+| L02 | WangGUI-Canvas | libraries/WangGUI-Canvas/ |
+| L03 | WangGUI-Controls | libraries/WangGUI-Controls/ |
+| L04 | WangGUI-Window | libraries/WangGUI-Window/ |
 | L07 | rules | src/Rules.wang |
 | L12 | window | src/Window.wang |
 | L14 | gateway | src/Gateway.wang、src/Worker.wang |
