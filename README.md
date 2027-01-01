@@ -48,7 +48,7 @@ wang run . -- serve examples/chain.yaml --node local-socks
 ## 桌面工作区
 
 - 首次打开点 **添加订阅**，或按 7，在输入框填写当前工作目录下的相对路径（如 `profiles/home.yaml`），按 Enter 导入。支持最多 64 个本地 YAML 引用。选卡片切换，「载入当前」重读文件，「移除」二次确认后只忘记引用，原件不动。移除活动配置前需要停止代理。
-- 节点和规则页可搜索。点击节点页左侧的策略组，再点成员切换。默认节点和其他组独立记忆选择；某条规则固定指定节点时不会被默认选择替换。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
+- 节点和规则页可搜索。点击节点页左侧的手动策略组，再点成员切换。默认节点和其他组独立记忆选择；某条规则固定指定节点时不会被默认选择替换。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
 - DNS 只支持显式 IPv4 解析器和本地转发器。设置页支持端口覆盖、启动页和 Rule / Global / Direct 模式。**Global 和 Direct 会忽略全部规则，包括 REJECT**，切换前需确认。Global 必须有节点。
 - 工作区在 Wang 文件沙箱根目录的 `vpn233.local.json` 中保存相对路径、每个配置的选中节点、DNS、端口、模式和启动页。请使用可写且可信的私有工作目录，避免多个实例共用。损坏、不可写或被修改的工作区不会用默认值主动覆盖；保存失败时界面标明只在本次会话生效。启动时不会自动接管网络。
 - Tab 聚焦输入，方向键、Home / End、退格和 Delete 编辑，Esc 撤销编辑，PgUp / PgDn 翻页。未收录的字符显示为方框，不改变原文件名或节点名。
@@ -56,9 +56,25 @@ wang run . -- serve examples/chain.yaml --node local-socks
 ## 地图与节点测试
 
 - 地图使用离线海岸线（源自本项目原有的 Natural Earth 110m 公共领域数据）和 79 个地点、370 条别名。地区由**节点名称**推断，并非真实 IP、GPS 或 GeoIP 定位。未识别的节点只计入未知数。地图不加载在线瓦片，不自动联网。
-- 向左右拖动地球或使用左右方向键旋转；双击、Home 或「重置视角」复位。右侧列表可按当前选择、延迟、名称或节点数排序，支持 PgUp / PgDn。第一次选地区仅预览，第二次选相同地区才申请切换至其中实测最快的节点。无成功测量时不会盲选。
+- 向左右拖动地球或使用左右方向键旋转；双击、Home 或「重置视角」复位。右侧列表可按当前选择、延迟、名称或节点数排序，支持 PgUp / PgDn。第一次选地区仅预览，手动组第二次选相同地区才申请切换至其中实测最快的节点。轮询组只预览。无成功测量时不会盲选。
 - 节点与地图共享策略组选择。地图只显示当前组直接包含的具体节点；嵌套组、DIRECT、REJECT 不是地理节点。切换仍由运行中的代理确认，已打开的连接不受影响。
 - **「测试全部」会主动联网**，最多 4 个并发，经配置中的 HTTP / SOCKS5 节点请求建立到固定 `www.gstatic.com:443` 的隧道。显示的毫秒数包含解析上游、连接和代理协商，不含目标 TLS 握手、HTTP 请求，不代表网站可用或下载速度。只有手动点击才开始。取消会停止派发并丢弃迟到结果；已拨出的任务在超时内结束。结果仅驻留内存，配置来源、解析器或监听端口变化时清空。
+
+## 轮询负载均衡
+
+[pool.yaml](examples/pool.yaml) 展示了手动组 Browsing 如何选择 Pool。Pool 的 `type: load-balance` 和 `strategy: round-robin` 都要显式填写。该功能参考 [Mihomo 负载均衡](https://wiki.metacubex.one/config/proxy-groups/load-balance/) 的轮询策略，只处理静态节点列表，不接受其他策略、外部提供者、健康检查 URL 或自动测速参数。
+
+- 每次新 TCP 连接尝试按声明顺序选下一个成员。多个规则或嵌套手动组指向同一轮询组时共享进度。失败占用一次轮次，不将这次请求改发到其他节点或直连。已有隧道不因轮询而更换出口。
+- UDP 只在显式支持 UDP 的 SOCKS5 成员间独立轮询。同一关联访问同一组的不同目标时固定出口，下一关联才轮到下一个成员。没有合格成员时拒绝，不回退。
+- 轮询组只能包含具体节点，不能包含其他组、内置动作、未知或重复成员。可以在手动组选择轮询组，不能指定轮询组内某个节点。切换和重载前会检查所有启用成员的地址、监听冲突和传输支持。成功应用配置后重新开始轮询，原 UDP 出口重新绑定；失败保留现有配置及轮次。轮次不写入工作区。
+- 节点页仍可过滤、排序和测速，地图可旋转及预览地区。这些操作不改变轮询顺序。连接详情显示实际出口；`groups` 标注 `[round-robin]`，`explain` 显示 TCP/UDP 候选数，不预占轮次。
+
+```powershell
+wang run . -- groups examples/pool.yaml
+wang run . -- explain example.org examples/pool.yaml --network udp
+wang run . -- route example.org examples/pool.yaml --select Browsing REJECT
+wang run tests/Preview.wang -- build/pool.png 2 --pool
+```
 
 ## SOCKS5 UDP
 
@@ -86,7 +102,7 @@ wang run . -- explain example.org examples/transport.yaml --network udp --in-typ
 wang run . -- route example.org examples/transport.yaml --network udp --in-type socks --port 53 --src-port 51823
 ```
 
-`route` 只输出动作，`explain` 另显示命中的原始规则及实际选择的节点。只需提供判定所必需的参数，监听端口来自配置。如果缺少信息导致无法判断首条命中，命令退出码为 2；不会假设协议、端口或跳到下一条。
+`route` 只输出动作，`explain` 另显示命中的原始规则及所选节点或轮询组信息。只需提供判定所必需的参数，监听端口来自配置。如果缺少信息导致无法判断首条命中，命令退出码为 2；不会假设协议、端口或跳到下一条。
 
 ## 配置和边界
 
@@ -94,7 +110,7 @@ wang run . -- route example.org examples/transport.yaml --network udp --in-type 
 - 节点为无认证的 `http`（CONNECT）或 `socks5`（TCP CONNECT、可选 UDP ASSOCIATE），需要 name/type/server/port。未指定 `--node` 时使用第一项。**这两种代理协议本身不加密流量。**
 - 除上述条件外，规则还支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定任意已声明节点或选择组。无匹配拒绝。
 - 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。本机回环 DNS 还可写为 `127.0.0.1:端口`。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
-- `proxy-groups` 支持最多 64 个 `type: select` 组，可嵌套、前向引用，默认选择第一项。循环、空组、未知成员、重复名称或不支持的策略会拒绝整个候选配置。可重复指定 `--select 组名 成员`；`--node` 设置默认节点。组名为 `PROXY` 时该组接管规则中的同名目标。Global 模式使用默认节点。工作区文件格式升级至版本 2，仍读取旧版选择。
+- `proxy-groups` 最多支持 64 个组（手动与轮询合计）。`type: select` 手动组可嵌套、前向引用，默认选择第一项。循环、空组、未知成员、重复名称或不支持的策略会拒绝整个候选配置。可重复指定 `--select 组名 成员`；`--node` 设置默认节点。组名为 `PROXY` 时该组接管规则中的同名目标。Global 模式使用默认节点。工作区文件格式升级至版本 2，仍读取旧版选择。
 - 同一回环端口支持 HTTP CONNECT、SOCKS5 TCP、UDP ASSOCIATE 以及普通 `http://` 绝对地址请求。普通请求只转发一笔交易，支持 Content-Length 和 chunked 流式请求体；要求 Host 一致，不转发逐跳字段、代理认证或后续流水线请求。不支持协议升级、非空分块尾字段和持久连接。普通 HTTP 不提供端到端加密。
 - 暂不支持全设备 TUN、系统代理接管、托盘、自动更新及旧版全部页面。不要用开发版替换正式安装。
 

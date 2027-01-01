@@ -12,7 +12,7 @@
 | L07 | rules | src/Rules.wang、src/RuleFields.wang |
 | L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang、src/Refresh.wang、src/RefreshWorker.wang、src/transport/ |
 | L12 | window | src/Window.wang |
-| L14 | gateway | src/Gateway.wang、src/Udp.wang、src/Worker.wang、src/Monitor.wang |
+| L14 | gateway | src/Gateway.wang、src/Rotation.wang、src/Udp.wang、src/Worker.wang、src/Monitor.wang |
 | L15 | protocol | src/Protocol.wang、src/Datagram.wang、src/RequestBody.wang |
 | L16 | dns | src/Dns.wang |
 | L17 | profile | src/Profile.wang、src/FlowYaml.wang、src/Policy.wang |
