@@ -4,6 +4,25 @@ import "Policy.wang" as Policy;
 pub const Stop: int64 = -1;
 pub const CloseAll: int64 = -2;
 
+// Connection IDs are positive. Keep level controls separate from both
+// lifecycle commands and the configuration transaction channel.
+fn levelName(command: int64) -> string {
+    if (command == -3) { return "silent"; }
+    if (command == -4) { return "error"; }
+    if (command == -5) { return "warning"; }
+    if (command == -6) { return "info"; }
+    if (command == -7) { return "debug"; }
+    return "";
+}
+
+pub fn LevelCommand(level: string) -> int64 {
+    for i in 3..8 {
+        const command = -(i as int64);
+        if (levelName(command) == level) { return command; }
+    }
+    return 0;
+}
+
 // Reserve one slot for the terminal snapshot. The network owner publishes a
 // snapshot or an acknowledgement only while the other slot is empty.
 pub fn Updates() -> Channel<string> {
@@ -91,18 +110,29 @@ fn Run(start: Arc<Startup>, commands: Channel<int64>, updates: Channel<string>, 
     proxy.monitor.Log("Listening on 127.0.0.1:" + ToString(proxy.config.listen));
     updates.Send(proxy.monitor.Take(Time.NowMs()));
     var next = Time.NowMs() + 120;
+    var levelPending = false;
+    var lastWasLevel = false;
     while (true) {
         const op = commands.ReceiveOr(0);
         if (op == Stop) { break; }
         if (op == CloseAll) { proxy.DisconnectAll(); }
         if (op > 0) { proxy.Disconnect(op); }
+        // Apply immediately, even when the reader is behind. Keep only the
+        // latest acknowledgement pending, never occupying the shutdown slot.
+        if (op < CloseAll && proxy.monitor.SetLevel(levelName(op))) { levelPending = true; }
         const now = Time.NowMs();
         if (updates.Len() == 0) {
+            const snapshotDue = op > 0 || op == CloseAll || now >= next || next - now > 120;
             if (changes.Len() > 0) {
                 updates.Send(apply(proxy, changes.Receive()));
                 next = now;
-            } else if (op != 0 || now >= next || next - now > 120) {
+            } else if (levelPending && (!lastWasLevel || !snapshotDue)) {
+                updates.Send("level:" + proxy.monitor.level);
+                levelPending = false;
+                lastWasLevel = true;
+            } else if (snapshotDue) {
                 updates.Send(proxy.monitor.Take(now));
+                lastWasLevel = false;
                 next = now + 120;
             }
         }
@@ -126,6 +156,22 @@ pub fn LaunchWithLevel(initial: string, commands: Channel<int64>, updates: Chann
 pub fn Launch(text: string, node: string, dns: string, commands: Channel<int64>, updates: Channel<string>) -> Task {
     const changes: Channel<string> = Channel.Create(1);
     return LaunchLive(Pack(text, node, dns, 0, "rule"), commands, updates, changes);
+}
+
+@Test
+fn LiveLevelOpcodes() {
+    const levels = ["silent","error","warning","info","debug"];
+    for i in 0..levels.Len() {
+        const code = LevelCommand(levels[i]);
+        AssertEq(code,-3-(i as int64));
+        AssertEq(levelName(code),levels[i]);
+    }
+    AssertEq(LevelCommand(""),0);
+    AssertEq(LevelCommand("verbose"),0);
+    AssertEq(levelName(-8),"");
+    AssertEq(levelName(Stop),"");
+    AssertEq(levelName(CloseAll),"");
+    AssertEq(levelName(1),"");
 }
 
 @Test

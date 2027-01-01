@@ -68,6 +68,98 @@ fn levelSmoke(level: string) {
     }
 }
 
+// Keep updating the same view while waiting for a control reply. A snapshot
+// already in flight when the user changed the threshold is still valid.
+fn expect(view: Monitor.Tracker, updates: Channel<string>, reply: string) {
+    const until = Time.NowUs()+3000000;
+    while (Time.NowUs() < until) {
+        if (updates.Len() == 0) { Time.SleepMs(1); continue; }
+        const packet = updates.Receive();
+        if (packet == reply) { return; }
+        Assert(!packet.StartsWith("error:") && !packet.StartsWith("level:"));
+        Assert(packet != "applied" && !packet.StartsWith("refused:"));
+        view.Apply(packet);
+    }
+    Panic("Missing worker acknowledgement");
+}
+
+fn liveLevels() {
+    const target = Net.TcpListen("127.0.0.1:0");
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const port = address.Split(":")[1];
+    const text = "mixed-port: {port}\nrules:\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n";
+    const initial = Worker.Pack(text,"","",0,"rule");
+    const commands: Channel<int64> = Channel.Create(8);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const task = Worker.LaunchLive(initial,commands,updates,changes);
+    observe(view,updates,0,0,0);
+    const client = tunnel(address,Net.LocalAddr(target));
+    const server = Net.TcpAccept(target);
+    Net.SetTimeout(server,1500);
+    observe(view,updates,1,0,0);
+    const id = view.live.Get(0).id;
+    const history = view.logs.Join("|");
+    Assert(history.Contains("Open #"));
+
+    // Hold the normal slot full. All three commands must be consumed
+    // without waiting on the reader or taking over the terminal slot.
+    const until = Time.NowUs()+3000000;
+    while (updates.Len() == 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    AssertEq(updates.Len(),1);
+    commands.Send(Worker.LevelCommand("warning"));
+    commands.Send(Worker.LevelCommand("debug"));
+    commands.Send(Worker.LevelCommand("silent"));
+    while (commands.Len() > 0 && Time.NowUs() < until) { Time.SleepMs(1); }
+    AssertEq(commands.Len(),0);
+    AssertEq(updates.Len(),1);
+    expect(view,updates,"level:silent");
+    changes.Send(initial);
+    expect(view,updates,"applied");
+    commands.Send(-8);
+    denied(address);
+    Net.TcpSend(client,"abc");
+    AssertEq(Net.TcpRecv(server,3),"abc");
+    observe(view,updates,1,0,3);
+    AssertEq(view.logs.Join("|"),history);
+    AssertEq(view.live.Get(0).id,id);
+    AssertEq(view.live.Get(0).up,3);
+
+    commands.Send(Worker.LevelCommand("debug"));
+    expect(view,updates,"level:debug");
+    denied(address);
+    Net.TcpSend(server,"de");
+    AssertEq(Net.TcpRecv(client,2),"de");
+    observe(view,updates,1,0,5);
+    AssertEq(view.live.Get(0).id,id);
+    AssertEq(view.live.Get(0).up,3);
+    AssertEq(view.live.Get(0).down,2);
+    const lines = view.logs.Join("|");
+    Assert(lines.StartsWith(history));
+    Assert(lines.Contains("Rule #1 TCP CONNECT"));
+    Assert(lines.Contains("Reject deny.test:443 : DOMAIN,deny.test,REJECT"));
+
+    // No reader left. Even an undelivered level change must not block Stop.
+    commands.Send(Worker.LevelCommand("silent"));
+    commands.Send(Worker.Stop);
+    Assert(task.Join());
+    while (updates.Len() > 0) {
+        const packet = updates.Receive();
+        if (packet != "level:silent") { view.Apply(packet); }
+    }
+    AssertEq(view.live.Len(),0);
+    AssertEq(view.closed.Len(),1);
+    AssertEq(view.closed.Get(0).id,id);
+    AssertEq(view.logs.Join("|"),lines);
+    ended(server);
+    ended(client);
+    Net.Close(target);
+    Io.Println("Desktop worker: live thresholds, coalesced acknowledgements, retained tunnel and counters passed");
+}
+
 fn main() {
     const target = Net.TcpListen("127.0.0.1:0");
     const address = Net.LocalAddr(target);
@@ -140,4 +232,5 @@ fn main() {
     levelSmoke("warning");
     levelSmoke("debug");
     Io.Println("Desktop worker: diagnostic levels and rule trace passed");
+    liveLevels();
 }
