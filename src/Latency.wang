@@ -1,0 +1,162 @@
+// Manual, in-memory CONNECT timing. Only the upstream proxy may resolve the
+// fixed destination. Neither a TLS handshake nor a service check is implied.
+import "Dns.wang" as Dns;
+import "Profile.wang" as Profile;
+import "Upstream.wang" as Upstream;
+
+const PARALLEL = 4;
+
+pub fn Pack(generation: int64, text: string, resolver: string, listen: int64) -> string {
+    if (generation < 0 || listen < 0 || listen > 65535 || text == "" || text.Len() > 262144 ||
+    (resolver != "" && !Dns.ValidServer(resolver))) { return ""; }
+    return "{generation}\t{listen}\t{resolver}\n" + text;
+}
+
+fn decimal(text: string, width: int32) -> bool {
+    if (text == "" || text.Len() > width) { return false; }
+    const bytes = Bytes.FromString(text);
+    for i in 0..bytes.Len() {
+        if (bytes[i] < 48 || bytes[i] > 57) { return false; }
+    }
+    return true;
+}
+
+fn measure(kind: string, server: string, port: int64, resolver: string, listen: int64, requests: Channel<string>) -> int64 {
+    if (kind != "http" && kind != "socks5") { return -2; }
+    if (requests.Len() > 0) { return -1; }
+    const start = Time.NowUs();
+    const ip = Dns.Resolve(server, resolver);
+    if (ip == "" || ip == "0.0.0.0" || (ip.StartsWith("127.") && port == listen) || requests.Len() > 0) { return -1; }
+    // Existing bounded operations: DNS 1 s, TCP open 5 s, CONNECT 5 s.
+    const fd = Upstream.Dial(kind, ip, port, "www.gstatic.com", 443);
+    if (fd <= 0) { return -1; }
+    const elapsed = (Time.NowUs() - start + 999)/1000;
+    Net.Close(fd);
+    if (elapsed < 0 || elapsed > 11000) { return -1; }
+    if (elapsed == 0) { return 1; }
+    return elapsed;
+}
+
+@ThreadSafe
+class Job {
+    name: string;
+    kind: string;
+    server: string;
+    port: int64;
+    resolver: string;
+    listen: int64;
+}
+
+fn probe(job: Arc<Job>, requests: Channel<string>, completed: Channel<string>) {
+    const node = job.Get();
+    const ms = measure(node.kind, node.server, node.port, node.resolver, node.listen, requests);
+    completed.Send(node.name + "\t" + ToString(ms));
+}
+
+fn batch(packet: string, requests: Channel<string>, results: Channel<string>) {
+    const end = packet.IndexOf("\n");
+    if (end < 0 || end > 48 || packet.Len() - end - 1 > 262144) { return; }
+    const fields = packet.Substr(0, end).Split("\t");
+    if (fields.Len() != 3 || !decimal(fields[0], 19) || !decimal(fields[1], 5)) { return; }
+    const prefix = fields[0] + "\t";
+    const resolver = fields[2];
+    var listen = ParseI64(fields[1]);
+    if (listen > 65535 || (resolver != "" && !Dns.ValidServer(resolver))) { return; }
+    const cfg = Profile.Parse(packet.Substr(end+1, packet.Len()-end-1), "");
+    if (listen == 0) { listen = cfg.listen; }
+
+    // A queued command supersedes this entire batch. Leave it visible until
+    // outstanding work has drained, so even a just-resolved node can skip
+    // dialing. No old completion can be forwarded to the next generation.
+    const completed: Channel<string> = Channel.Create(PARALLEL);
+    var next: int32 = 0;
+    var active: int32 = 0;
+    while (requests.Len() == 0) {
+        while (next < cfg.nodes.Len() && active < PARALLEL && requests.Len() == 0) {
+            const node = cfg.nodes.Get(next);
+            const job = new Job {
+                name:node.name, kind:node.kind, server:node.server, port:node.port, resolver:resolver, listen:listen
+            };
+            Task.Launch(probe, Arc.New(job), requests, completed);
+            next += 1;
+            active += 1;
+        }
+        if (requests.Len() > 0) { break; }
+        if (active == 0) {
+            if (results.TrySend(prefix + "done")) { return; }
+        } else if (completed.Len() > 0 && results.Len() < results.Capacity()) {
+            // The coordinator is the only producer on the UI channel.
+            results.Send(prefix + completed.Receive());
+            active -= 1;
+            continue;
+        }
+        Time.SleepMs(4);
+    }
+    while (active > 0) { completed.Receive(); active -= 1; }
+}
+
+fn run(requests: Channel<string>, results: Channel<string>) {
+    while (true) {
+        const packet = requests.Receive();
+        if (packet == "stop") { return; }
+        if (packet != "cancel" && requests.Len() == 0) { batch(packet, requests, results); }
+    }
+}
+
+pub fn Launch(requests: Channel<string>, results: Channel<string>) -> Task {
+    return Task.Launch(run, requests, results);
+}
+
+@Test
+fn LatencyFrames() {
+    const text = "rules:\r\n  - MATCH,DIRECT\r\n";
+    AssertEq(Pack(12, text, "127.0.0.1:1234", 65535), "12\t65535\t127.0.0.1:1234\n" + text);
+    AssertEq(Pack(0, text, "", 0), "0\t0\t\n" + text);
+    AssertEq(Pack(-1, text, "", 0), "");
+    AssertEq(Pack(1, text, "", 65536), "");
+    AssertEq(Pack(1, text, "localhost\n", 0), "");
+    const requests: Channel<string> = Channel.Create(1);
+    const results: Channel<string> = Channel.Create(1);
+    batch("1\tinvalid\t\n" + text, requests, results);
+    AssertEq(results.Len(), 0);
+    batch(Pack(2, text, "", 0), requests, results);
+    AssertEq(results.Receive(), "2\tdone");
+}
+
+@Test
+fn LatencyRejectsUnsafeRoutes() {
+    const requests: Channel<string> = Channel.Create(1);
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const port = ParseI64(Net.LocalAddr(guard).Split(":")[1]);
+    AssertEq(measure("direct", "localhost", port, "", 0, requests), -2);
+    AssertEq(measure("https", "localhost", port, "", 0, requests), -2);
+    AssertEq(measure("http", "unresolved.test", port, "", 0, requests), -1);
+    AssertEq(measure("http", "localhost", port, "", port, requests), -1);
+    AssertEq(measure("socks5", "127.0.0.1", port, "", port, requests), -1);
+    Net.Close(guard);
+}
+
+@Test
+fn LatencyLocalBatch() {
+    const guard = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(guard, true);
+    const port = Net.LocalAddr(guard).Split(":")[1];
+    const text = r#"mixed-port: PORT
+proxies:
+  - {name: loop, type: http, server: localhost, port: PORT}
+  - {name: secure, type: https, server: localhost, port: PORT}
+rules:
+  - MATCH,DIRECT
+"#;
+    const requests: Channel<string> = Channel.Create(4);
+    const results: Channel<string> = Channel.Create(4);
+    batch(Pack(7, text.Replace("PORT", port), "", 0), requests, results);
+    AssertEq(results.Len(), 3);
+    const first = results.Receive();
+    const second = results.Receive();
+    Assert(first == "7\tloop\t-1" || second == "7\tloop\t-1");
+    Assert(first == "7\tsecure\t-2" || second == "7\tsecure\t-2");
+    AssertEq(results.Receive(), "7\tdone");
+    AssertEq(Net.TcpAccept(guard), -1);
+    Net.Close(guard);
+}

@@ -1,0 +1,182 @@
+// In-memory measurements scoped to the exact profile, endpoint resolution
+// settings and listener. Changing just the selected node keeps valid samples.
+pub class Board {
+    requests: Channel<string>;
+    results: Channel<string>;
+    busy: bool;
+    generation: int64;
+    completed: int32;
+    successful: int32;
+    total: int32;
+    notice: string;
+    private values: Map<string, int64>;
+    private source: string;
+    private resolver: string;
+    private listen: int64;
+    private path: string;
+
+    pub fn Bind(text: string, path: string, resolver: string, listen: int64, names: string) -> bool {
+        if (self.source == text && self.path == path && self.resolver == resolver && self.listen == listen) { return false; }
+        self.Cancel();
+        self.source = text;
+        self.path = path;
+        self.resolver = resolver;
+        self.listen = listen;
+        self.total = 0;
+        self.values.Clear();
+        for name in names.Split("\n") {
+            if (name == "") { continue; }
+            self.values.Set(name, 0);
+            self.total += 1;
+        }
+        self.completed = 0;
+        self.successful = 0;
+        self.notice = "";
+        return true;
+    }
+
+    pub fn Cancel() {
+        if (self.busy) {
+            self.requests.TrySend("cancel");
+            self.notice = "Test cancelled";
+        }
+        self.busy = false;
+        self.generation += 1;
+    }
+
+    pub fn Start(frame: string) -> bool {
+        if (self.busy || self.total == 0 || frame == "" || self.requests.Len() >= 2 || !self.requests.TrySend(frame)) {
+            return false;
+        }
+        self.generation += 1;
+        self.completed = 0;
+        self.successful = 0;
+        self.notice = "";
+        self.busy = true;
+        const keys = self.values.Keys();
+        for i in 0..keys.Len() { self.values.Set(keys[i], 0); }
+        return true;
+    }
+
+    pub fn Has(name: string) -> bool { return self.values.Has(name); }
+
+    pub fn Delay(name: string) -> int64 {
+        if (!self.values.Has(name)) { return 0; }
+        return self.values.Get(name);
+    }
+
+    // The queue is private to this application. A late response from a
+    // cancelled batch must not populate a different node with the same name.
+    pub fn Receive(message: string) -> bool {
+        if (!self.busy) { return false; }
+        const fields = message.Split("\t");
+        if (fields.Len() < 2 || fields[0] != ToString(self.generation)) { return false; }
+        if (fields.Len() == 2 && fields[1] == "done") {
+            self.busy = false;
+            self.notice = ToString(self.successful) + " / " + ToString(self.total) + " tunnels established";
+            return true;
+        }
+        if (fields.Len() != 3 || !self.values.Has(fields[1]) || self.Delay(fields[1]) != 0) { return false; }
+        const ms = ParseI64(fields[2]);
+        if (ms == 0 || ms < -2) { return false; }
+        self.values.Set(fields[1], ms);
+        self.completed += 1;
+        if (ms > 0) { self.successful += 1; }
+        return true;
+    }
+
+    pub fn Drain() -> bool {
+        var changed = false;
+        while (self.results.Len() > 0) {
+            if (self.Receive(self.results.Receive())) { changed = true; }
+        }
+        return changed;
+    }
+
+    // Stable merge across the entire filtered list, never per page.
+    pub fn Ordered(names: [string], matched: List<int32>) -> List<int32> {
+        var order: List<int32> = List.New();
+        const n = matched.Len() as int32;
+        for i in 0..n { order.Push(matched.Get(i)); }
+        var size: int32 = 1;
+        while (size < n) {
+            const next: List<int32> = List.New();
+            var start: int32 = 0;
+            while (start < n) {
+                var a = start;
+                var b = start + size;
+                var end = b + size;
+                if (end > n) { end = n; }
+                const mid = b;
+                while (a < mid && a < n || b < end) {
+                    if (b < end && (a >= mid || Faster(self.Delay(names[order.Get(b)]), self.Delay(names[order.Get(a)])))) {
+                        next.Push(order.Get(b));
+                        b += 1;
+                    } else {
+                        next.Push(order.Get(a));
+                        a += 1;
+                    }
+                }
+                start += size * 2;
+            }
+            order = next;
+            size *= 2;
+        }
+        return order;
+    }
+
+    pub fn Summary() -> string {
+        if (self.busy) { return "Testing " + ToString(self.completed) + " / " + ToString(self.total) + "  -  www.gstatic.com:443"; }
+        if (self.notice != "") { return self.notice; }
+        return "CONNECT www.gstatic.com:443 (not TLS)";
+    }
+}
+
+pub fn New() -> Board {
+    return new Board {
+        requests:Channel.Create(4), results:Channel.Create(128),
+        busy:false, generation:0, completed:0, successful:0, total:0, notice:"",
+        values:Map.New(), source:"", resolver:"", listen:0, path:""
+    };
+}
+
+pub fn Label(ms: int64) -> string {
+    if (ms > 0) { return ToString(ms) + " ms"; }
+    if (ms == -2) { return "Unsupported"; }
+    if (ms < 0) { return "Failed"; }
+    return "Not tested";
+}
+
+pub fn Faster(a: int64, b: int64) -> bool {
+    return a > 0 && (b <= 0 || a < b);
+}
+
+@Test
+fn GenerationAndOrdering() {
+    const board = New();
+    Assert(board.Bind("a","first.yaml","",7770,"One\nTwo\nThree"));
+    Assert(board.Start("request"));
+    const gen = ToString(board.generation);
+    Assert(board.Receive(gen + "\tOne\t30"));
+    Assert(!board.Receive(gen + "\tOne\t20"));
+    Assert(board.Receive(gen + "\tTwo\t-1"));
+    Assert(board.Receive(gen + "\tThree\t-2"));
+    Assert(board.Receive(gen + "\tdone"));
+    Assert(!board.Bind("a","first.yaml","",7770,"One\nTwo\nThree"));
+    AssertEq(board.Delay("One"),30);
+    AssertEq(board.successful,1);
+    const order: List<int32> = List.New();
+    order.Push(1); order.Push(2); order.Push(0);
+    const sorted = board.Ordered(["One","Two","Three"],order);
+    AssertEq(sorted.Get(0),0);
+    AssertEq(sorted.Get(1),1);
+    AssertEq(sorted.Get(2),2);
+    AssertEq(order.Get(0),1);
+    Assert(Faster(1,0) && Faster(2,-1) && !Faster(0,2) && !Faster(-2,0));
+    Assert(board.Bind("b","other.yaml","",7770,"One"));
+    Assert(board.Start("request2"));
+    Assert(!board.Receive(gen + "\tOne\t10"));
+    board.Cancel();
+    Assert(!board.Receive(ToString(board.generation-1)+"\tOne\t12"));
+    AssertEq(board.Delay("One"),0);
+}
