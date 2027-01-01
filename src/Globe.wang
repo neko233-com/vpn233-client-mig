@@ -1,0 +1,269 @@
+import "Coast.wang" as Coast;
+import Canvas;
+import Style as UI;
+
+const DEGREE: float64 = 0.017453292519943295;
+
+pub class Point {
+    x: int32;
+    y: int32;
+    visible: bool;
+}
+
+pub fn Wrap(yaw: float64) -> float64 {
+    const lon = yaw % 360.0;
+    if (lon > 180.0) { return lon - 360.0; }
+    if (lon < -180.0) { return lon + 360.0; }
+    return lon;
+}
+
+pub fn Project(lat: float64, lon: float64, yaw: float64, cx: int32, cy: int32, radius: int32) -> Point {
+    const delta = Wrap(lon - yaw);
+    const phi = lat * DEGREE;
+    const horizontal = (radius as float64) * Math.Cos(phi);
+    return new Point {
+        x:cx + (Math.Round(horizontal * Math.Sin(delta * DEGREE)) as int32),
+        y:cy - (Math.Round((radius as float64) * Math.Sin(phi)) as int32),
+        visible:radius > 0 && lat > -90.0 && lat < 90.0 && delta > -90.0 && delta < 90.0
+    };
+}
+
+// A horizontal spin never changes a point's projected scanline. Cache the
+// sorted longitude crossings once per radius, then clip *intervals* to
+// the front hemisphere, not individual vertices. No chords across the
+// horizon, even for Antarctica or a continent spanning the date line.
+class Row {
+    half: float64;
+    inner: int32;
+    outer: int32;
+    crossings: List<float64>;
+    spans: List<int32>;
+
+    fn add(lon: float64) {
+        var i = self.crossings.Len() as int32;
+        while (i > 0 && self.crossings.Get(i-1) > lon) { i -= 1; }
+        self.crossings.Insert(i, lon);
+    }
+
+    fn clip(west: float64, east: float64) {
+        if (west >= 90.0 || east <= -90.0) { return; }
+        var a = -self.inner;
+        var b = self.inner;
+        if (west > -90.0) { a = Math.Round(self.half * Math.Sin(west * DEGREE)) as int32; }
+        if (east < 90.0) { b = Math.Round(self.half * Math.Sin(east * DEGREE)) as int32; }
+        if (a < -self.inner) { a = -self.inner; }
+        if (b > self.inner) { b = self.inner; }
+        if (a <= b) { self.spans.Push(a); self.spans.Push(b); }
+    }
+
+    fn rotate(yaw: float64) {
+        self.spans.Clear();
+        var i = 0;
+        while (i + 1 < self.crossings.Len()) {
+            const west = self.crossings.Get(i) - yaw;
+            const east = self.crossings.Get(i+1) - yaw;
+            self.clip(west, east);
+            if (west < -270.0) { self.clip(west + 360.0, east + 360.0); }
+            if (east > 270.0) { self.clip(west - 360.0, east - 360.0); }
+            i += 2;
+        }
+    }
+
+    fn line(c: Canvas.Canvas, x: int32, y: int32, left: int32, right: int32, color: int32) {
+        var a = left;
+        var b = right;
+        if (a < -self.inner) { a = -self.inner; }
+        if (b > self.inner) { b = self.inner; }
+        if (a <= b) { c.Rect(x+a, y, b-a+1, 1, color, 0); }
+    }
+}
+
+fn word(data: bytes, pos: int32) -> int32 {
+    return (data[pos] as int32)*256 + (data[pos+1] as int32);
+}
+
+pub class Globe {
+    private radius: int32;
+    private rows: List<Row>;
+    private yaw: float64;
+    private meridians: List<float64>;
+
+    // Half-open edges count a vertex exactly once, skipping horizontal
+    // edges. The source already has matching cut edges at ±180°.
+    fn edge(x0: float64, y0: float64, x1: float64, y1: float64) {
+        const start = Math.Ceil(y0) as int32;
+        const end = Math.Ceil(y1) as int32;
+        for j in start..end {
+            const t = ((j as float64) - y0) / (y1 - y0);
+            self.rows.Get(j).add(x0 + t*(x1-x0));
+        }
+    }
+
+    fn prepare(radius: int32) {
+        self.rows.Clear();
+        self.radius = radius;
+        // Circle extents at r ± 0.5 form a continuous one-pixel rim.
+        const r = radius as float64;
+        for j in 0..(2*radius+1) {
+            const dy = (j-radius) as float64;
+            const square = r*r - dy*dy;
+            var inner = -1;
+            if (square >= r) { inner = Math.Sqrt(square-r+0.25) as int32; }
+            self.rows.Push(new Row {
+                half:Math.Sqrt(square), inner:inner, outer:Math.Sqrt(square+r+0.25) as int32,
+                crossings:List.New(), spans:List.New()
+            });
+        }
+        const data = Coast.Rings();
+        var at = 0;
+        while (at < data.Len()) {
+            const count = word(data, at);
+            at += 2;
+            var x = 0.0;
+            var y = 0.0;
+            for i in 0..count {
+                const lon = ((word(data, at)-18000) as float64) / 100.0;
+                const lat = ((word(data, at+2)-9000) as float64) / 100.0;
+                const row = r - r*Math.Sin(lat*DEGREE);
+                if (i > 0) {
+                    if (row > y) { self.edge(x, y, lon, row); }
+                    else if (row < y) { self.edge(lon, row, x, y); }
+                }
+                x = lon;
+                y = row;
+                at += 4;
+            }
+        }
+    }
+
+    fn rotate(center: float64) {
+        self.yaw = center;
+        self.meridians.Clear();
+        for i in 0..12 {
+            const delta = Wrap(((i*30) as float64) - center);
+            if (delta > -90.0 && delta < 90.0) { self.meridians.Push(Math.Sin(delta*DEGREE)); }
+        }
+        for j in 1..(2*self.radius) { self.rows.Get(j).rotate(center); }
+    }
+
+    fn grid(c: Canvas.Canvas, cx: int32, top: int32) {
+        const radius = self.radius;
+        var ocean = UI.Highlight;
+        if (c.colors.Len() > 12) { ocean = 12; }
+        const low = Math.Round((radius as float64) * Math.Sin(30.0*DEGREE)) as int32;
+        const high = Math.Round((radius as float64) * Math.Sin(60.0*DEGREE)) as int32;
+
+        for j in 0..(radius*2+1) {
+            const row = self.rows.Get(j);
+            c.Rect(cx-row.outer, top+j, 2*row.outer+1, 1, UI.Muted, 0);
+            if (row.inner < 0) { continue; }
+            var d = j-radius;
+            if (d < 0) { d = -d; }
+            if (d == 0 || d == low || d == high) {
+                row.line(c, cx, top+j, -radius, radius, UI.Surface);
+            } else {
+                row.line(c, cx, top+j, -radius, radius, ocean);
+                const prev = self.rows.Get(j-1);
+                for i in 0..self.meridians.Len() {
+                    const k = self.meridians.Get(i);
+                    const a = Math.Round(k*row.half) as int32;
+                    const b = Math.Round(k*prev.half) as int32;
+                    if (a < b) { row.line(c, cx, top+j, a, b-1, UI.Surface); }
+                    else if (a > b) { row.line(c, cx, top+j, b+1, a, UI.Surface); }
+                    else { row.line(c, cx, top+j, a, a, UI.Surface); }
+                }
+            }
+        }
+    }
+
+    pub fn Draw(c: Canvas.Canvas, cx: int32, cy: int32, radius: int32, yaw: float64) {
+        if (radius < 1 || radius > 4096 || cx < -radius || cy < -radius ||
+        cx >= c.width + radius || cy >= c.height + radius) { return; }
+        const center = Wrap(yaw);
+        if (self.radius != radius || self.yaw != center) {
+            if (self.radius != radius) { self.prepare(radius); }
+            self.rotate(center);
+        }
+        const top = cy - radius;
+        self.grid(c, cx, top);
+        // Stroke the union of land intervals before filling. In particular
+        // the two halves of a ring on the date line share no visible seam.
+        for j in 1..(2*radius) {
+            const row = self.rows.Get(j);
+            var i = 0;
+            while (i < row.spans.Len()) {
+                const left = row.spans.Get(i);
+                const right = row.spans.Get(i+1);
+                self.rows.Get(j-1).line(c, cx, top+j-1, left, right, UI.Text);
+                self.rows.Get(j+1).line(c, cx, top+j+1, left, right, UI.Text);
+                row.line(c, cx, top+j, left-1, right+1, UI.Text);
+                i += 2;
+            }
+        }
+        for j in 1..(2*radius) {
+            const row = self.rows.Get(j);
+            var i = 0;
+            while (i < row.spans.Len()) {
+                row.line(c, cx, top+j, row.spans.Get(i), row.spans.Get(i+1), UI.Muted);
+                i += 2;
+            }
+        }
+    }
+}
+
+pub fn New() -> Globe {
+    return new Globe { radius:0, rows:List.New(), yaw:0.0, meridians:List.New() };
+}
+
+@Test
+fn Angles() {
+    AssertEq(Wrap(540.0), 180.0);
+    AssertEq(Wrap(-540.0), -180.0);
+    AssertEq(Wrap(190.25), -169.75);
+    AssertEq(Wrap(-190.25), 169.75);
+    const p = Project(0.0, 114.0, 114.0, 400, 300, 200);
+    Assert(p.visible);
+    AssertEq(p.x, 400);
+    AssertEq(p.y, 300);
+    Assert(!Project(0.0, -66.0, 114.0, 400, 300, 200).visible);
+    Assert(!Project(0.0, 90.0, 0.0, 400, 300, 200).visible);
+    const east = Project(60.0, -151.0, 179.0, 400, 300, 200);
+    Assert(east.visible);
+    AssertEq(east.x, 450);
+    AssertEq(east.y, 127);
+    const west = Project(-60.0, 151.0, -179.0, 400, 300, 200);
+    Assert(west.visible);
+    AssertEq(west.x, 350);
+    AssertEq(west.y, 473);
+}
+
+@Test
+fn LandAndOcean() {
+    const g = New();
+    const c = UI.New(201, 201);
+    g.Draw(c, 100, 100, 95, 15.0);
+    AssertEq(c.pixels[100*201+100] as int32, UI.Muted); // Congo Basin
+    g.Draw(c, 100, 100, 95, -145.0);
+    AssertEq(c.pixels[100*201+100] as int32, UI.Surface); // equator
+    AssertEq(c.pixels[80*201+100] as int32, 12); // central Pacific
+    AssertEq(c.pixels[100*201+5] as int32, UI.Muted); // rim
+    AssertEq(c.pixels[100*201+4] as int32, UI.Background);
+    AssertEq(c.pixels[194*201+100] as int32, UI.Muted); // Antarctica
+    AssertEq(c.pixels[6*201+100] as int32, 12); // Arctic Ocean
+    g.Draw(c, 100, 100, 60, -145.0);
+    AssertEq(c.pixels[100*201+40] as int32, UI.Muted);
+}
+
+@Test
+fn DateLine() {
+    const g = New();
+    const east = UI.New(201, 201);
+    const west = UI.New(201, 201);
+    g.Draw(east, 100, 100, 95, 180.0);
+    g.Draw(west, 100, 100, 95, -180.0);
+    AssertEq(east.pixels, west.pixels);
+    // The cut through Chukotka is neither open sea nor a coastline.
+    for x in 99..102 {
+        AssertEq(east.pixels[13*201+x] as int32, UI.Muted);
+    }
+}

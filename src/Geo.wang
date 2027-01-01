@@ -1,0 +1,309 @@
+// Offline proxy-name hints, not GeoIP. Build one index per batch of nodes.
+import Utf8;
+
+pub class Place {
+    key: string;
+    label: string;
+    code: string;
+    lat: float64;
+    lon: float64;
+}
+
+fn unknown() -> Place {
+    return new Place { key:"", label:"", code:"", lat:0.0, lon:0.0 };
+}
+
+fn synthetic(text: string) -> bool {
+    return text == "direct" || text == "reject" || text == "global" || text == "pass" ||
+    text == "block" || text == "dns" || text == "proxy" || text == "no-resolve" ||
+    text == "广告拦截" || text == "全球直连" || text == "全球拦截" || text == "漏网之鱼";
+}
+
+fn decoration(c: int32) -> bool {
+    return c == 0xad || c == 0x61c || c == 0xfeff ||
+    (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) ||
+    (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) ||
+    (c >= 0x1f000 && c <= 0x1faff) || (c >= 0xe0000 && c <= 0xe007f);
+}
+
+class Name {
+    text: string;
+    flag: string;
+}
+
+fn normalize(name: string) -> Name {
+    const data = Bytes.FromString(name.ToLower());
+    var pos: int32 = 0;
+    var end: int32 = 0;
+    var first = "";
+    var flag = "";
+    while (pos < data.Len()) {
+        const r = Utf8.read(data, pos);
+        if (r.size == 0) { return new Name { text:"", flag:"" }; }
+        // Regional indicators form pairs. Keep the first flag as a fallback
+        // only; it must not hide a more specific city in the text.
+        if (flag == "" && r.point >= 0x1f1e6 && r.point <= 0x1f1ff) {
+            const letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Substr(r.point - 0x1f1e6, 1);
+            if (first == "") { first = letter; }
+            else { flag = first + letter; }
+        } else { first = ""; }
+        if (!decoration(r.point)) {
+            for i in 0..r.size { data[end+i] = data[pos+i]; }
+            end += r.size;
+        }
+        pos += r.size;
+    }
+    return new Name { text:Bytes.SnapshotUtf8Window(data, 0, end).Trim(), flag:flag };
+}
+
+fn alphanumeric(c: string) -> bool {
+    return "abcdefghijklmnopqrstuvwxyz0123456789".Contains(c);
+}
+
+class Alias {
+    text: string;
+    token: bool;
+    city: bool;
+    place: int32;
+
+    fn matches(text: string, start: int32) -> bool {
+        if (text.Substr(start, self.text.Len()) != self.text) { return false; }
+        if (!self.token) { return true; }
+        const end = start + self.text.Len();
+        return (start == 0 || !alphanumeric(text.Substr(start-1, 1))) &&
+        (end == text.Len() || !alphanumeric(text.Substr(end, 1)));
+    }
+}
+
+class Bucket {
+    entries: List<Alias>;
+}
+
+pub class Index {
+    private prefixes: Map<string, Bucket>;
+    private regions: Map<string, int32>;
+    private places: List<Place>;
+
+    fn aliases(place: int32, names: string, city: bool) {
+        if (names == "") { return; }
+        for text in names.Split("|") {
+            const prefix = text.Substr(0, 2);
+            if (!self.prefixes.Has(prefix)) {
+                self.prefixes.Set(prefix, new Bucket { entries:List.New() });
+            }
+            // Only ASCII abbreviations need a boundary; two Han characters
+            // such as 香港 must also match inside a longer node name.
+            const token = text.AsBytes().Len() <= 3;
+            self.prefixes.Get(prefix).entries.Push(new Alias { text:text, token:token, city:city, place:place });
+        }
+    }
+
+    fn add(key: string, label: string, lat: float64, lon: float64, cities: string, regions: string) {
+        const code = key.Substr(0, 2);
+        const place = self.places.Len() as int32;
+        self.places.Push(new Place { key:key, label:label, code:code, lat:lat, lon:lon });
+        // Prefer an explicit centroid (US, CA), otherwise the first listed
+        // city represents a region when only the flag is known.
+        if (key == code || !self.regions.Has(code)) { self.regions.Set(code, place); }
+        self.aliases(place, cities, true);
+        self.aliases(place, regions, false);
+    }
+
+    pub fn Locate(name: string) -> Place {
+        const input = normalize(name);
+        const text = input.text;
+        if (synthetic(text)) { return unknown(); }
+        var selected: int32 = -1;
+        var city = false;
+        var length: int32 = 0;
+        for i in 0..text.Len() {
+            const prefix = text.Substr(i, 2);
+            if (!self.prefixes.Has(prefix)) { continue; }
+            const candidates = self.prefixes.Get(prefix).entries;
+            for j in 0..candidates.Len() {
+                const alias = candidates.Get(j);
+                // Prefer cities to regions, then longer aliases (印度尼西亚
+                // before 印度). Identical aliases keep the gazetteer order.
+                if (city && !alias.city) { continue; }
+                if (city == alias.city && length >= alias.text.Len()) { continue; }
+                if (alias.matches(text, i)) {
+                    selected = alias.place;
+                    city = alias.city;
+                    length = alias.text.Len() as int32;
+                }
+            }
+        }
+        if (selected < 0 && self.regions.Has(input.flag)) { selected = self.regions.Get(input.flag); }
+        if (selected < 0) { return unknown(); }
+        const best = self.places.Get(selected);
+        return new Place { key:best.key, label:best.label, code:best.code, lat:best.lat, lon:best.lon };
+    }
+}
+
+// Key, ASCII display label, approximate latitude/longitude, city aliases,
+// regional fallbacks. Data retained from VPN233's offline gazetteer.
+pub fn New() -> Index {
+    const index = new Index { prefixes:Map.New(), regions:Map.New(), places:List.New() };
+    index.add("HK", "Hong Kong", 22.32, 114.17, "香港|hong kong|hongkong|hk|hkg", "");
+    index.add("MO", "Macau", 22.19, 113.54, "澳门|macau|macao", "");
+    index.add("TW-TPE", "Taipei", 25.03, 121.56, "台北|臺北|taipei", "taiwan|台湾|臺灣|tw");
+    index.add("CN-BJS", "Beijing", 39.90, 116.40, "北京|beijing", "");
+    index.add("CN-SHA", "Shanghai", 31.23, 121.47, "上海|shanghai", "");
+    index.add("CN-CAN", "Guangzhou", 23.13, 113.26, "广州|guangzhou|canton", "");
+    index.add("CN-SZX", "Shenzhen", 22.54, 114.06, "深圳|shenzhen", "");
+    index.add("CN-CTU", "Chengdu", 30.57, 104.07, "成都|chengdu", "");
+    index.add("CN-HGH", "Hangzhou", 30.27, 120.15, "杭州|hangzhou", "");
+    index.add("JP-TYO", "Tokyo", 35.69, 139.69, "东京|東京|tokyo", "日本|japan|jp|jpn");
+    index.add("JP-OSA", "Osaka", 34.69, 135.50, "大阪|osaka", "");
+    index.add("KR-SEL", "Seoul", 37.57, 126.98, "首尔|首爾|seoul", "韩国|韓國|korea|kr|kor");
+    index.add("SG", "Singapore", 1.35, 103.82, "新加坡|singapore|sg|sgp", "");
+    index.add("TH-BKK", "Bangkok", 13.75, 100.50, "曼谷|bangkok", "泰国|thailand|th");
+    index.add("VN-SGN", "Ho Chi Minh", 10.82, 106.63, "胡志明|ho chi minh|saigon", "越南|vietnam|vn");
+    index.add("MY-KUL", "Kuala Lumpur", 3.14, 101.69, "吉隆坡|kuala lumpur", "malaysia|马来西亚|my");
+    index.add("PH-MNL", "Manila", 14.60, 120.98, "马尼拉|manila", "菲律宾|philippines|ph");
+    index.add("ID-JKT", "Jakarta", -6.21, 106.85, "雅加达|jakarta", "印尼|印度尼西亚|indonesia|id");
+    index.add("IN-BOM", "Mumbai", 19.08, 72.88, "孟买|mumbai", "印度|india|in");
+    index.add("AE-DXB", "Dubai", 25.20, 55.27, "迪拜|dubai", "阿联酋|uae|emirates|ae");
+    index.add("TR-IST", "Istanbul", 41.01, 28.98, "伊斯坦布尔|istanbul", "土耳其|turkey|tr");
+    index.add("IL-TLV", "Tel Aviv", 32.08, 34.78, "特拉维夫|tel aviv", "以色列|israel|il");
+    index.add("SA-RUH", "Riyadh", 24.71, 46.72, "利雅得|riyadh", "沙特|saudi|sa");
+    index.add("QA-DOH", "Doha", 25.29, 51.53, "多哈|doha", "卡塔尔|qatar|qa");
+    index.add("PK-KHI", "Karachi", 24.86, 67.01, "卡拉奇|karachi", "巴基斯坦|pakistan|pk");
+    index.add("BD-DAC", "Dhaka", 23.81, 90.41, "达卡|dhaka", "孟加拉|bangladesh|bd");
+    index.add("LK-CMB", "Colombo", 6.93, 79.86, "科伦坡|colombo", "斯里兰卡|sri lanka|lk");
+    index.add("NP-KTM", "Kathmandu", 27.72, 85.32, "加德满都|kathmandu", "尼泊尔|nepal|np");
+    index.add("MM-RGN", "Yangon", 16.87, 96.20, "仰光|yangon", "缅甸|myanmar|mm");
+    index.add("KH-PNH", "Phnom Penh", 11.56, 104.93, "金边|phnom penh", "柬埔寨|cambodia|kh");
+    index.add("LA-VTE", "Vientiane", 17.97, 102.63, "万象|vientiane", "老挝|laos|la");
+    index.add("MN-ULN", "Ulaanbaatar", 47.89, 106.92, "乌兰巴托|ulaanbaatar", "蒙古|mongolia|mn");
+    index.add("KZ-ALA", "Almaty", 43.24, 76.89, "阿拉木图|almaty", "哈萨克|kazakhstan|kz");
+    index.add("AU-SYD", "Sydney", -33.87, 151.21, "悉尼|sydney", "澳大利亚|澳洲|australia|au");
+    index.add("AU-MEL", "Melbourne", -37.81, 144.96, "墨尔本|melbourne", "");
+    index.add("NZ-AKL", "Auckland", -36.85, 174.76, "奥克兰|auckland", "新西兰|new zealand|nz");
+    index.add("US-LAX", "Los Angeles", 34.05, -118.24, "洛杉矶|los angeles", "la|美国西|美西|us west|us-west");
+    index.add("US-SFO", "San Francisco", 37.77, -122.42, "旧金山|san francisco|sf|硅谷|silicon valley|圣何塞|san jose", "");
+    index.add("US-SEA", "Seattle", 47.61, -122.33, "西雅图|seattle", "");
+    index.add("US-NYC", "New York", 40.71, -74.01, "纽约|new york|nyc", "美国东|美东|us east|us-east");
+    index.add("US-WAS", "Washington", 38.91, -77.04, "华盛顿|washington|dc", "");
+    index.add("US-DAL", "Dallas", 32.78, -96.80, "达拉斯|dallas", "美国中|美中|us central|us-central");
+    index.add("US-CHI", "Chicago", 41.88, -87.63, "芝加哥|chicago", "");
+    index.add("US-MIA", "Miami", 25.76, -80.19, "迈阿密|miami", "");
+    index.add("US-LAS", "Las Vegas", 36.17, -115.14, "拉斯维加斯|las vegas|vegas|维加斯", "");
+    index.add("US", "United States", 39.83, -98.58, "", "美国|united states|usa|us|america");
+    index.add("CA-TOR", "Toronto", 43.65, -79.38, "多伦多|toronto", "");
+    index.add("CA-YVR", "Vancouver", 49.28, -123.12, "温哥华|vancouver", "");
+    index.add("CA", "Canada", 56.13, -106.35, "", "加拿大|canada|ca");
+    index.add("MX-MEX", "Mexico City", 19.43, -99.13, "墨西哥城|mexico city", "墨西哥|mexico|mx");
+    index.add("BR-SAO", "Sao Paulo", -23.55, -46.63, "圣保罗|sao paulo|são paulo", "巴西|brazil|br");
+    index.add("AR-BUE", "Buenos Aires", -34.60, -58.38, "布宜诺斯艾利斯|buenos aires", "阿根廷|argentina|ar");
+    index.add("CL-SCL", "Santiago", -33.45, -70.67, "圣地亚哥|santiago", "智利|chile|cl");
+    index.add("PE-LIM", "Lima", -12.05, -77.04, "利马|lima", "秘鲁|peru|pe");
+    index.add("CO-BOG", "Bogota", 4.71, -74.07, "波哥大|bogota", "哥伦比亚|colombia|co");
+    index.add("GB-LON", "London", 51.51, -0.13, "伦敦|london", "英国|england|uk|gb");
+    index.add("DE-FRA", "Frankfurt", 50.11, 8.68, "法兰克福|frankfurt", "德国|germany|de");
+    index.add("FR-PAR", "Paris", 48.86, 2.35, "巴黎|paris", "法国|france|fr");
+    index.add("NL-AMS", "Amsterdam", 52.37, 4.90, "阿姆斯特丹|amsterdam", "荷兰|netherlands|nl");
+    index.add("CH-ZRH", "Zurich", 47.38, 8.54, "苏黎世|zurich", "瑞士|switzerland|ch");
+    index.add("SE-STO", "Stockholm", 59.33, 18.07, "斯德哥尔摩|stockholm", "瑞典|sweden|se");
+    index.add("NO-OSL", "Oslo", 59.91, 10.75, "奥斯陆|oslo", "挪威|norway|no");
+    index.add("DK-CPH", "Copenhagen", 55.68, 12.57, "哥本哈根|copenhagen", "丹麦|denmark|dk");
+    index.add("FI-HEL", "Helsinki", 60.17, 24.94, "赫尔辛基|helsinki", "芬兰|finland|fi");
+    index.add("IE-DUB", "Dublin", 53.35, -6.26, "都柏林|dublin", "爱尔兰|ireland|ie");
+    index.add("PL-WAW", "Warsaw", 52.23, 21.01, "华沙|warsaw", "波兰|poland|pl");
+    index.add("IT-MIL", "Milan", 45.46, 9.19, "米兰|milan", "意大利|italy|it");
+    index.add("ES-MAD", "Madrid", 40.42, -3.70, "马德里|madrid", "西班牙|spain|es");
+    index.add("PT-LIS", "Lisbon", 38.72, -9.14, "里斯本|lisbon", "葡萄牙|portugal|pt");
+    index.add("AT-VIE", "Vienna", 48.21, 16.37, "维也纳|vienna", "奥地利|austria|at");
+    index.add("BE-BRU", "Brussels", 50.85, 4.35, "布鲁塞尔|brussels", "比利时|belgium|be");
+    index.add("CZ-PRG", "Prague", 50.08, 14.44, "布拉格|prague", "捷克|czech|cz");
+    index.add("UA-KBP", "Kyiv", 50.45, 30.52, "基辅|kyiv|kiev", "乌克兰|ukraine|ua");
+    index.add("RU-MOW", "Moscow", 55.76, 37.62, "莫斯科|moscow", "俄罗斯|russia|ru");
+    index.add("ZA-JNB", "Johannesburg", -26.20, 28.05, "约翰内斯堡|johannesburg", "南非|south africa|za");
+    index.add("EG-CAI", "Cairo", 30.04, 31.24, "开罗|cairo", "埃及|egypt|eg");
+    index.add("NG-LOS", "Lagos", 6.52, 3.38, "拉各斯|lagos", "尼日利亚|nigeria|ng");
+    index.add("KE-NBO", "Nairobi", -1.29, 36.82, "内罗毕|nairobi", "肯尼亚|kenya|ke");
+    index.add("MA-CAS", "Casablanca", 33.57, -7.59, "卡萨布兰卡|casablanca", "摩洛哥|morocco|ma");
+    return index;
+}
+
+@Test
+fn GeoNodeNames() {
+    const geo = New();
+    AssertEq(geo.Locate("🇭🇰 香港 01").key, "HK");
+    AssertEq(geo.Locate("香港HKT-01").key, "HK");
+    AssertEq(geo.Locate("7日本-专线(AnyTLS)").key, "JP-TYO");
+    AssertEq(geo.Locate("24新加坡-专线").key, "SG");
+    AssertEq(geo.Locate("11美国西集群-全网优化").key, "US-LAX");
+    AssertEq(geo.Locate("29美国旧金山-全网优化").key, "US-SFO");
+    AssertEq(geo.Locate("39美国华盛顿-全网优化").key, "US-WAS");
+    AssertEq(geo.Locate("44美国维加斯-全网优化").key, "US-LAS");
+    AssertEq(geo.Locate("17英国-全网优化").key, "GB-LON");
+    AssertEq(geo.Locate("13迪拜-全网优化").key, "AE-DXB");
+    AssertEq(geo.Locate("26加拿大-全网优化").key, "CA");
+    AssertEq(geo.Locate("21智利-全网优化").key, "CL-SCL");
+    AssertEq(geo.Locate("JP-Tokyo-01").key, "JP-TYO");
+    AssertEq(geo.Locate("Singapore-02").key, "SG");
+    AssertEq(geo.Locate("US-West-01").key, "US-LAX");
+}
+
+@Test
+fn GeoFallbacks() {
+    const geo = New();
+    AssertEq(geo.Locate("🇭🇰 01").key, "HK");
+    AssertEq(geo.Locate("🇺🇸").key, "US");
+    AssertEq(geo.Locate("🇨🇦").key, "CA");
+    AssertEq(geo.Locate("🇯🇵 Japan - OSAKA").key, "JP-OSA");
+    AssertEq(geo.Locate("🇺🇸美国西雅图").key, "US-SEA");
+    AssertEq(geo.Locate("🇦🇺 Australia Melbourne").key, "AU-MEL");
+    AssertEq(geo.Locate("Canada - Vancouver").key, "CA-YVR");
+    AssertEq(geo.Locate("印度尼西亚").key, "ID-JKT");
+    AssertEq(geo.Locate("臺灣").key, "TW-TPE");
+    AssertEq(geo.Locate("SÃO PAULO").key, "BR-SAO");
+    AssertEq(geo.Locate("H\u{200b}KG-1").key, "HK");
+    AssertEq(geo.Locate("uscentral / US").key, "US");
+    AssertEq(geo.Locate("JP2_JP").key, "JP-TYO");
+    const found = geo.Locate("US-East");
+    AssertEq(found.code, "US");
+    AssertEq(found.label, "New York");
+    AssertEq(found.lat, 40.71);
+    AssertEq(found.lon, -74.01);
+    found.key = "";
+    AssertEq(geo.Locate("NYC").key, "US-NYC");
+}
+
+@Test
+fn GeoUnknown() {
+    const geo = New();
+    const names = [
+    "", " ", " DIRECT ", "REJECT", "GLOBAL", "PASS", "BLOCK", "DNS", "PROXY", "no-resolve",
+    "广告拦截", "全球直连", "全球拦截", "漏网之鱼", "🇩🇪 Direct", "🇹🇼 全球直连", "🇦", "🇿🇿",
+    "rush", "music", "first", "casino", "hkg99", "xJP", "hk0", "9UK", "猫咪专线", "127.0.0.1"
+    ];
+    for i in 0..names.Len() { AssertEq(geo.Locate(names[i]).key, ""); }
+}
+
+@Test
+fn GeoGazetteer() {
+    const geo = New();
+    AssertEq(geo.places.Len(), 79);
+    const keys: Set<string> = Set.New();
+    for i in 0..geo.places.Len() {
+        const p = geo.places.Get(i);
+        Assert(keys.Add(p.key));
+        Assert(p.label.Len() <= 14);
+        Assert(p.lat >= -90.0 && p.lat <= 90.0 && p.lon >= -180.0 && p.lon <= 180.0);
+        AssertEq(geo.Locate(p.label).key, p.key);
+    }
+    var count: int32 = 0;
+    for bucket in geo.prefixes.Values() {
+        for j in 0..bucket.entries.Len() {
+            const alias = bucket.entries.Get(j);
+            const found = geo.Locate(alias.text);
+            // The original table lists "la" for both Laos and Los Angeles.
+            if (alias.text == "la") { AssertEq(found.key, "LA-VTE"); }
+            else { AssertEq(found.key, geo.places.Get(alias.place).key); }
+            count += 1;
+        }
+    }
+    AssertEq(count, 370);
+}
