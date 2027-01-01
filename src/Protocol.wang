@@ -35,24 +35,24 @@ pub fn ReplyUdp(client: int64, port: int64) -> bool {
     return send(client, response);
 }
 
-pub fn Reply(client: int64, kind: string, code: int64) {
+pub fn Reply(client: int64, kind: string, code: int64) -> bool {
     if (kind == "socks") {
         const response = Bytes.New(10);
         response[0] = 5;
         response[1] = code as int32;
         response[3] = 1;
-        send(client, response);
+        return send(client, response);
     } else if (kind == "http" || kind == "forward") {
-        if (kind == "forward" && code == 0) { return; }
+        if (kind == "forward" && code == 0) { return true; }
         if (code == 0) {
-            send(client, b"HTTP/1.1 200 Connection Established\r\n\r\n");
-            return;
+            return send(client, b"HTTP/1.1 200 Connection Established\r\n\r\n");
         }
         var status = "502 Bad Gateway";
         if (code == 2) { status = "403 Forbidden"; }
         if (code == 400) { status = "400 Bad Request"; }
-        send(client, Bytes.FromString("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        return send(client, Bytes.FromString("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
     }
+    return false;
 }
 
 // A CONNECT target is strictly host:port, not a URL. Use the built-in URI

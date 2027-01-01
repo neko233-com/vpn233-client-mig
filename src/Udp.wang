@@ -161,6 +161,15 @@ pub class Association {
     // wait in the bounded kernel queue, not in an unbounded application list.
     pub fn Pending() -> bool { return self.phase != IDLE; }
 
+    // The owner snapshots routing metadata once, before the first attempt.
+    // It only accounts these bytes after a complete send.
+    pub fn Describe(target: string,chain: string,rule: string,size: int64) {
+        self.target = target;
+        self.chain = chain;
+        self.rule = rule;
+        self.size = size;
+    }
+
     pub fn BeginDirect(n: int64, frame: Wire.Frame, resolver: Dns.Resolver) {
         if (self.Pending() || frame.offset <= 0 || n < frame.offset || n > MAX_PACKET) { return; }
         self.length = n;

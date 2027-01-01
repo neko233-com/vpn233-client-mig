@@ -6,7 +6,7 @@ import "Rotation.wang" as Rotation;
 import "Rules.wang" as Rules;
 import "RuleFields.wang" as Fields;
 import "Protocol.wang" as Protocol;
-import "Upstream.wang" as Upstream;
+import "Opening.wang" as Opening;
 import "Relay.wang" as Relay;
 import "Dns.wang" as Dns;
 import "Udp.wang" as Udp;
@@ -42,6 +42,8 @@ pub class Gateway {
     error: string;
     streams: List<Relay.Tunnel>;
     pending: List<Protocol.Handshake>;
+    private opening: List<Opening.Attempt>;
+    private nextOpening: int32;
     associations: List<Udp.Association>;
     private nextUdp: int32;
     poll: bytes;
@@ -78,6 +80,7 @@ pub class Gateway {
         }
         // Established tunnels keep their original endpoints, monitor IDs,
         // route descriptions and counters. New handshakes use the new plan.
+        self.cancelOpening(true);
         for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = candidate.config;
         self.pools = candidate.pools;
@@ -98,6 +101,7 @@ pub class Gateway {
         if (self.config.name != "") { choice = Policy.Choose(selected, "", self.config.name); }
         const next = prepare(text, choice, self.resolver, true, 0, self.mode);
         if (next.error != "" || next.config.listen != self.config.listen) { return false; }
+        self.cancelOpening(true);
         for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = next.config;
         self.dns = next.dns;
@@ -129,24 +133,10 @@ pub class Gateway {
         return label;
     }
 
-    fn dial(route: string, id: int32, host: string, port: int64) -> Relay.Endpoint {
-        if (route == "DIRECT") {
-            const ip = self.dns.Resolve(host);
-            if (ip == "" || loops(ip, port, self.config.listen)) { return Relay.Socket(-1); }
-            return Relay.Socket(Upstream.Dial("direct", "", 0, ip, port));
-        }
-        if (route != "PROXY" || id < 0 || id >= self.config.nodes.Len()) { return Relay.Socket(-1); }
-        // Only the upstream server, never the proxied destination, needs local DNS.
-        const node = self.config.nodes.Get(id);
-        const server = self.dns.Resolve(node.server);
-        if (server == "" || loops(server, node.port, self.config.listen)) { return Relay.Socket(-1); }
-        return self.connector.Connect(server, node.kind, node.port, node.tlsName, host, port);
-    }
-
     fn acceptClient() {
         const client = Net.TcpAccept(self.listener);
         if (client <= 0) { return; }
-        if (self.streams.Len() + self.associations.Len() + self.pending.Len() >= CAPACITY) { Net.Close(client); return; }
+        if (self.streams.Len() + self.associations.Len() + self.pending.Len() + self.opening.Len() >= CAPACITY) { Net.Close(client); return; }
         const handshake = Protocol.Begin(client);
         if (handshake.Advance()) { self.connect(client, handshake.request); }
         else { self.pending.Push(handshake); }
@@ -173,50 +163,54 @@ pub class Gateway {
     }
 
     fn pump(flow: Udp.Association,until: int64) {
-        const packet = flow.packet;
         const row = self.monitor.Index(flow.record);
         var up: int64 = 0;
         for i in 0..Udp.BURST {
             if (Time.NowUs() >= until) { break; }
-            const n = flow.Read();
-            if (n < 0) { break; }
-            if (n == 0) { continue; }
-            const frame = Wire.Parse(packet,n);
-            if (frame.offset == 0) { continue; }
-            flow.Pin();
-            const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
-            self.monitor.Trace(index,"udp");
-            const route = self.plan.Action(index);
-            var chain = route;
-            if (route == "DIRECT") {
-                if (!flow.Direct(n,frame,self.dns)) { continue; }
-            } else if (route == "PROXY") {
-                var id = self.Exit(index);
-                const pool = Policy.PoolIndex(id);
-                if (pool >= 0) { id = flow.Member(pool,self.pools.Get(pool)); }
-                if (id < 0 || id >= self.config.nodes.Len()) { continue; }
-                const node = self.config.nodes.Get(id);
-                if (node.kind != "socks5" || !node.udp) { continue; }
-                if (!flow.Proxy(n,id,node.server,node.port,self.dns,self.config.listen)) { continue; }
-                chain = self.chain(id,pool);
-            } else { continue; }
-            up += n-frame.offset;
+            if (!flow.Pending()) {
+                const n = flow.Read();
+                if (n < 0) { break; }
+                if (n == 0) { continue; }
+                const frame = Wire.Parse(flow.packet,n);
+                if (frame.offset == 0) { continue; }
+                flow.Pin();
+                const index = self.plan.MatchFlow(frame.host,"UDP",frame.port,flow.SourcePort(),flow.inbound,"SOCKS");
+                self.monitor.Trace(index,"udp");
+                const route = self.plan.Action(index);
+                var chain = route;
+                if (route == "DIRECT") {
+                    flow.BeginDirect(n,frame,self.dns);
+                } else if (route == "PROXY") {
+                    var id = self.Exit(index);
+                    const pool = Policy.PoolIndex(id);
+                    if (pool >= 0) { id = flow.Member(pool,self.pools.Get(pool)); }
+                    if (id < 0 || id >= self.config.nodes.Len()) { continue; }
+                    const node = self.config.nodes.Get(id);
+                    if (node.kind != "socks5" || !node.udp) { continue; }
+                    flow.BeginProxy(n,id,node.server,node.port,self.dns,self.config.listen);
+                    chain = self.chain(id,pool);
+                } else { continue; }
+                if (!flow.Pending()) { continue; }
+                var host = frame.host;
+                if (host.Contains(":")) { host = "["+host+"]"; }
+                flow.Describe(host+":"+ToString(frame.port),chain,self.Rule(index),n-frame.offset);
+            }
+            const status = flow.Advance(self.dns);
+            if (status == 0) { break; }
+            if (status < 0) { continue; }
+            up += flow.size;
             const item = self.monitor.live.Get(row);
-            var host = frame.host;
-            if (host.Contains(":")) { host = "["+host+"]"; }
-            const target = host+":"+ToString(frame.port);
-            // A UDP control can multiplex many targets. Never attribute the
-            // entire session's byte totals to its most recent packet.
             if (item.target == "UDP") {
-                item.target = target;
-                item.route = chain;
-                item.rule = self.Rule(index);
-            } else if (item.target != target || item.route != chain || item.rule != self.Rule(index)) {
+                item.target = flow.target;
+                item.route = flow.chain;
+                item.rule = flow.rule;
+            } else if (item.target != flow.target || item.route != flow.chain || item.rule != flow.rule) {
                 item.target = "多个目标";
-                if (item.route != chain) { item.route = "UDP"; }
-                if (item.rule != self.Rule(index)) { item.rule = "按目标分流"; }
+                if (item.route != flow.chain) { item.route = "UDP"; }
+                if (item.rule != flow.rule) { item.rule = "按目标分流"; }
             }
         }
+        // Always drain established replies even if an outbound packet waits.
         const down = flow.Replies();
         if (up+down > 0) {
             self.monitor.Transfer(row,up,down);
@@ -242,32 +236,76 @@ pub class Gateway {
             Net.Close(client);
             return;
         }
-        var id = self.Exit(index);
-        const pool = Policy.PoolIndex(id);
-        if (pool >= 0) { id = self.pools.Get(pool).TakeTcp(); }
+        var kind = "direct";
+        var server = request.host;
+        var serverPort = request.port;
+        var identity = "";
         var chain = route;
-        if (id >= 0) { chain = self.chain(id,pool); }
-        const endpoint = self.dial(route, id, request.host, request.port);
-        const remote = endpoint.Handle();
-        if (remote <= 0) {
-            self.monitor.Log("Dial failed " + target + " via " + chain);
-            Protocol.Reply(client, request.kind, 5);
+        if (route == "PROXY") {
+            var id = self.Exit(index);
+            const pool = Policy.PoolIndex(id);
+            if (pool >= 0) { id = self.pools.Get(pool).TakeTcp(); }
+            if (id < 0 || id >= self.config.nodes.Len()) {
+                Protocol.Reply(client,request.kind,5);
+                Net.Close(client);
+                return;
+            }
+            const node = self.config.nodes.Get(id);
+            kind = node.kind;
+            server = node.server;
+            serverPort = node.port;
+            identity = node.tlsName;
+            chain = self.chain(id,pool);
+        } else if (route != "DIRECT") {
+            Protocol.Reply(client,request.kind,2);
             Net.Close(client);
             return;
         }
-        Protocol.Reply(client, request.kind, 0);
-        const tunnel = Relay.Start(client, remote);
-        tunnel.server = endpoint;
-        if (request.kind == "forward" && !tunnel.Forward(request.head, request.length)) {
-            Protocol.Reply(client, request.kind, 5);
-            tunnel.server.Release();
-            Net.Close(remote);
-            Net.Close(client);
+        // Only the server name is eligible for local DNS on a proxied route.
+        self.opening.Push(Opening.Begin(client,request,kind,server,serverPort,identity,
+        self.config.listen,self.dns,target,chain,self.Rule(index)));
+    }
+
+    fn established() {
+        const job = self.opening.RemoveAt(self.nextOpening);
+        const request = job.request;
+        const tunnel = Relay.Start(job.client,job.remote);
+        if (request.kind == "forward" && !tunnel.Forward(request.head,request.length)) {
+            job.Cancel(true);
             return;
         }
-        if (id >= 0) { tunnel.buffered = self.config.nodes.Get(id).kind == "https"; }
+        if (!Protocol.Reply(job.client,request.kind,0)) {
+            job.Cancel(false);
+            return;
+        }
+        tunnel.server = job.endpoint;
+        tunnel.buffered = job.kind == "https";
         self.streams.Push(tunnel);
-        tunnel.record = self.monitor.Open(target, request.kind, chain, self.Rule(index), Time.NowMs());
+        tunnel.record = self.monitor.Open(job.target,request.kind,job.chain,job.rule,Time.NowMs());
+    }
+
+    fn cancelOpening(reply: bool) {
+        while (self.opening.Len() > 0) { self.opening.Pop().Cancel(reply); }
+        self.nextOpening = 0;
+    }
+
+    fn advanceOpening() {
+        const count = self.opening.Len();
+        if (count == 0) { return; }
+        const until = Time.NowUs()+5000;
+        for i in 0..count {
+            if (self.nextOpening >= self.opening.Len()) { self.nextOpening = 0; }
+            const job = self.opening.Get(self.nextOpening);
+            const result = job.Advance(self.dns,self.connector);
+            if (result == 0) { self.nextOpening += 1; }
+            else if (result == 1) { self.established(); }
+            else {
+                self.opening.RemoveAt(self.nextOpening);
+                self.monitor.Log("Dial failed "+job.target+" via "+job.chain);
+                job.Cancel(true);
+            }
+            if (Time.NowUs() >= until) { break; }
+        }
     }
 
     fn dropStream(index: int32) {
@@ -282,6 +320,9 @@ pub class Gateway {
         if (self.listener <= 0) { return false; }
         const count = self.streams.Len() as int32;
         var timeout = waitMs;
+        // Pending opens use zero-wait finish/read/write operations. Keep
+        // polling existing tunnels while checking setup progress frequently.
+        if (self.opening.Len() > 0 && (timeout > 2 || timeout < 0)) { timeout = 2; }
         // TCP and UDP have distinct poll providers. Limit blocking while
         // datagram sockets are active, without spinning when idle.
         if (self.associations.Len() > 0 && (timeout > 5 || timeout < 0)) { timeout = 5; }
@@ -346,6 +387,7 @@ pub class Gateway {
             }
         }
         if (self.poll[12] == 1) { self.acceptClient(); }
+        self.advanceOpening();
         return true;
     }
 
@@ -365,6 +407,7 @@ pub class Gateway {
     }
 
     pub fn DisconnectAll() {
+        self.cancelOpening(false);
         while (self.associations.Len() > 0) { self.dropAssociation(self.associations.Len()-1); }
         while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
     }
@@ -435,7 +478,7 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     return new Gateway {
         connector: Relay.PlainConnector(), config: cfg, pools: Rotation.Build(cfg), plan: plan, resolver: resolver, dns:Dns.New(resolver),
         mode: mode, secure:secure, listener: 0, error: error,
-        streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
+        opening:List.New(),nextOpening:0,streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
 }
 

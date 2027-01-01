@@ -28,6 +28,7 @@ cmds = [
     "wang check tests/RuleSmoke.wang",
     "wang check tests/PoolSmoke.wang",
     "wang check tests/DnsSmoke.wang",
+    "wang check tests/StallSmoke.wang",
     "wang run . -- check examples/groups.yaml",
     "wang test src --strict --quiet",
 ]

@@ -16,6 +16,59 @@ fn options(source: string, root: string) -> Input.Options {
     return Input.Load(args,0);
 }
 
+// The HTTPS upstream accepts TCP but deliberately never answers TLS.
+// An unrelated local denial must finish while that handshake is pending.
+fn stalledHandshake(gateway: Gateway.Gateway, port: int64) {
+    const stalled = Net.TcpListen("127.0.0.1:0");
+    Net.TcpSetNonblocking(stalled,true);
+    const serverPort = Net.LocalAddr(stalled).Split(":")[1];
+    const policy = "mixed-port: {port}\nproxies:\n  - name: held\n    type: https\n    server: localhost\n    port: {serverPort}\nrules:\n  - DOMAIN,blocked.test,REJECT\n  - MATCH,PROXY\n";
+    AssertEq(gateway.Reconfigure(policy,"","",0,"rule"),"");
+    const server = Net.LocalAddr(gateway.listener);
+    const client = Net.TryTcpOpen(server,1000);
+    Assert(client > 0);
+    Net.TcpSetNonblocking(client,true);
+    const message = b"CONNECT wait.test:443 HTTP/1.1\r\n\r\n";
+    AssertEq(Net.TryTcpSendWindow(client,message,0,message.Len()),message.Len());
+    const until = Time.NowUs()+3000000;
+    var peer: int64 = -1;
+    while (peer <= 0 && Time.NowUs() < until) {
+        Assert(gateway.Step(5));
+        peer = Net.TcpAccept(stalled);
+    }
+    Assert(peer > 0);
+    Net.TcpSetNonblocking(peer,true);
+    const data = Bytes.New(4096);
+    var n = -1;
+    while (n == -1 && Time.NowUs() < until) {
+        Assert(gateway.Step(5));
+        n = Net.TryTcpRecvInto(peer,data,0,data.Len());
+    }
+    Assert(n > 0);
+    const other = Net.TryTcpOpen(server,1000);
+    Assert(other > 0);
+    Net.TcpSend(other,"CONNECT blocked.test:443 HTTP/1.1\r\n\r\n");
+    Net.TcpSetNonblocking(other,true);
+    var got = 0;
+    while (got < 12 && Time.NowUs() < until) {
+        Assert(gateway.Step(5));
+        const count = Net.TryTcpRecvInto(other,data,got,12-got);
+        if (count == -1) { continue; }
+        Assert(count > 0);
+        got += count;
+    }
+    AssertEq(got,12);
+    AssertEq(data.Slice(0,12).AsString(),"HTTP/1.1 403");
+    AssertEq(Net.TryTcpRecvInto(client,data,0,1),-1);
+    AssertEq(gateway.streams.Len(),0);
+    gateway.Close();
+    Net.Close(peer);
+    Net.Close(client);
+    Net.Close(other);
+    Net.Close(stalled);
+    Io.Println("Secure gateway: independent request completed during pending TLS authentication");
+}
+
 fn main() {
     const args = OperatingSystem.args();
     AssertEq(args.Len(), 1);
@@ -48,6 +101,7 @@ fn main() {
     }
     Assert(!Worker.Once(gateway,options("scheduled","other")));
     AssertEq(gateway.listener, listener);
+    stalledHandshake(gateway,port);
     gateway.Close();
     Net.TlsCloseConfig(trust);
     Io.Println("Native HTTPS refresh: due, commit, metadata and rejection rollback passed");
