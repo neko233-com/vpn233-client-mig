@@ -1,20 +1,11 @@
-# WangNet-TLS
+# Wang 内建 TLS 的流适配
 
-纯 Wang 的单连接传输层，配合 Wang 1.1.0 内建 TLS 记录接口使用。面向 TLS 1.3 和 HTTP/1.1 ALPN 的客户端，不自行实现密码算法，不包含证书、外部程序、信任绕过或明文回退。
-
-## 接入
-
-在应用的 `wang.toml` 配置本地路径：
-
-```toml
-[dependencies]
-Tls = { path = "libraries/WangNet-TLS" }
-```
+这里不是独立发行的 TLS 库。证书校验和 TLS 记录处理使用 Wang 1.1.0 内建 `Net.Tls*`；应用只连接 TCP 与记录接口、管理短读短写和超时。内置 `TlsRaw` 是无 ALPN 的另一种传输，不能直接代替这里要求 HTTP/1.1 ALPN 的配置。
 
 原生程序应在入口处用显式、独立提供的 DER 信任根调用 `Net.TlsClientConfig(ca)`。只有正数句柄可用；这不是系统证书库。不要从远端配置取得信任根、文件路径或验证开关。拨号 IP 和预期主机名是两个不同的输入：解析 DNS 后仍以原始 HTTPS 目标名校验证书。下例的 `fd` 是已连接套接字，`trust` 是上述配置句柄：
 
 ```wang
-import Tls;
+import "transport/Tls.wang" as Tls;
 
 fn exchange(fd: int64, trust: int64, name: string, request: bytes) -> bool {
     const deadline = Tls.NowMs() + 8000;
@@ -37,6 +28,6 @@ fn exchange(fd: int64, trust: int64, name: string, request: bytes) -> bool {
 - `Pump()` 非阻塞、单轮预算有限，保留收发密文尾部，false 时应关闭流。`Interest()` 是底层 TCP 轮询掩码（1 读，2 写）。进入等待前及唤醒后均应尝试泵送和读取，不能只依赖新读事件：已有明文即使无新事件也可读取。消费者背压时不要丢弃未发往下游的明文。调用方自行实施总超时、空闲超时和公平调度。
 - `ReadSome` 在期限内至多返回一段明文；`WriteAll` 成功表示密文已提交 TCP，不代表对端已处理。同步超时会销毁会话，禁止重试回退。
 - `ShutdownWrite()` 请求 close-notify，不关闭读向。持续调用 `Pump()` 到 `Flushed()` 后，反向仍可读。`Close()` 幂等，只尝试非阻塞发出通知并释放 TLS 会话，不保证排空。
-- Wang 的 VM、WBC 和不同原生目标的安全配置能力不同。传输包不引用原生专用的 `Net.TlsClientConfig` 构造器；不能据此推断 VM/WBC 可使用 HTTP/1.1 ALPN 或 Windows GUI 已可与安全运行时合并。
+- Wang 的 VM、WBC 和不同原生目标的安全配置能力不同。该适配模块不引用原生专用的 `Net.TlsClientConfig` 构造器；不能据此推断 VM/WBC 可使用 HTTP/1.1 ALPN 或 Windows GUI 已可与安全运行时合并。
 
-本地执行 `wang check libraries/WangNet-TLS` 和 `wang test libraries/WangNet-TLS --strict`；测试可加 `--wbc` 或 `--native`。包级测试覆盖输入、空流、失败及所有权。实际 TLS 握手、错误证书拒绝和端到端数据必须另以原生程序与隔离测试服务器验证。
+本地执行 `wang check src/transport/Tls.wang` 和 `wang test src/transport/Tls.test.wang --strict`；测试可加 `--wbc` 或 `--native`。模块测试覆盖输入、空流、失败及所有权。实际 TLS 握手、错误证书拒绝和端到端数据必须另以原生程序与隔离测试服务器验证。

@@ -10,7 +10,6 @@ desc = "Check CLI, desktop, formatting and VM tests"
 cmds = [
     "wang format --check src",
     "wang format --check tests",
-    "wang format --check libraries",
     "wang format --check examples/WidgetGallery",
     "wang check examples/WidgetGallery/src/Window.wang",
     "wang run examples/WidgetGallery",
@@ -22,7 +21,7 @@ cmds = [
     "wang check src/Window.wang",
     "wang check tests/WorkspaceSmoke.wang",
     "wang check tests/SwitchSmoke.wang",
-    "wang test . --strict --quiet",
+    "wang test src --strict --quiet",
 ]
 
 [tasks.build]

@@ -29,29 +29,14 @@
       "mode": "write"
     },
     {
-      "id": "L09",
-      "name": "WangNet-HTTP",
-      "owns": [
-        "libraries/WangNet-HTTP/"
-      ],
-      "mode": "write"
-    },
-    {
-      "id": "L10",
-      "name": "WangNet-TLS",
-      "owns": [
-        "libraries/WangNet-TLS/"
-      ],
-      "mode": "write"
-    },
-    {
       "id": "L11",
       "name": "HTTPS",
       "owns": [
         "src/Https.wang",
         "src/Subscription.wang",
         "src/Fetch.wang",
-        "src/SecureMain.wang"
+        "src/SecureMain.wang",
+        "src/transport/"
       ],
       "mode": "write"
     },

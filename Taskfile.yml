@@ -7,7 +7,7 @@ tasks:
   test:
     cmds:
       - wang task restore
-      - wang test . --strict
+      - wang test src --strict
   check:
     cmds:
       - wang task native

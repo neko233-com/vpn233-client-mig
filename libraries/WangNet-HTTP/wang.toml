@@ -1,7 +1,0 @@
-[package]
-name = "WangNet-HTTP"
-version = "0.1.0"
-entry = "src/Http1.wang"
-description = "Bounded HTTP/1.x response framing and CONNECT admission for Wang"
-
-[dependencies]

@@ -1,5 +1,5 @@
 // Exercise the actual native TLS transport independently of window support.
-import Tls;
+import "../src/transport/Tls.wang" as Tls;
 import OperatingSystem;
 import "../src/Https.wang" as Https;
 

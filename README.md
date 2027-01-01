@@ -53,7 +53,7 @@ wang run . -- serve examples/chain.yaml --node local-socks
 
 ## HTTPS 订阅和上游
 
-使用自研 [WangNet-TLS](libraries/WangNet-TLS/README.md) 和 [WangNet-HTTP](libraries/WangNet-HTTP/README.md) 处理有界 TLS 记录传输、HTTP/1.1 分帧和 CONNECT。密码运算及证书验证使用 Wang 内建接口。只接受显式信任的单个 DER 根证书和匹配的服务端身份，要求 TLS 1.3 + HTTP/1.1，不跟随重定向，也不回退明文。请通过可信渠道取得根证书，不要把远端 YAML 中的字段用作本地信任配置。
+TLS 使用 Wang 内建 `Net.Tls*`。HTTP 生态库是 [wang-http](https://github.com/neko233-com/wang-http)。本客户端的 [TLS 流适配](src/transport/Tls.md) 与 [HTTP/1.1 分帧适配](src/transport/Http1.md) 仅为兼容当前原生运行时而保留，不是额外发布的网络包。只接受显式信任的单个 DER 根证书和匹配的服务端身份，要求 TLS 1.3 + HTTP/1.1，不跟随重定向，也不回退明文。请通过可信渠道取得根证书，不要把远端 YAML 中的字段用作本地信任配置。
 
 **独立下载工具**：`wang task fetch` 在 `build/fetch/` 下生成当前平台程序。在私有工作目录中准备一个只含一行 HTTPS 订阅地址的 UTF-8 描述文件，例如 `home.source`。参数依次为描述文件、信任根、服务器 IPv4 和新文件名（均不含 URL）。目标 IP 仅用于拨号，仍按原始主机名验证证书。
 

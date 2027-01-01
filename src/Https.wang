@@ -1,7 +1,7 @@
-import Tls;
+import "transport/Tls.wang" as Tls;
 import "Relay.wang" as Relay;
 import "Upstream.wang" as Upstream;
-import Http1;
+import "transport/Http1.wang" as Http1;
 import Utf8;
 import "Dns.wang" as Dns;
 import "Subscription.wang" as Subscription;

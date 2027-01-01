@@ -1,14 +1,9 @@
-# WangNet-HTTP
+# HTTP/1.1 原生分帧适配
 
-纯 Wang 1.1.0 的 HTTP/1.x 单响应分帧器。仅使用内建 Binary，不打开连接、不认证 TLS、不解压、不跟随重定向。通过本地包接入：
-
-```toml
-[dependencies]
-Http1 = { path = "libraries/WangNet-HTTP" }
-```
+[wang-http](https://github.com/neko233-com/wang-http) 是 Wang 的 HTTP 二方库。这里不是另一套对外发布的包：当前桌面安全运行时需要保留 CONNECT 头后的数据，并且不能依赖 Windows 安全构建未提供的运行时符号。本文件记录应用内部的有界单响应适配。只使用内建 Binary，不建立连接、不认证 TLS、不跟随重定向。
 
 ```wang
-import Http1;
+import "transport/Http1.wang" as Http1;
 
 fn main() {
     const response = Http1.New(262144, false);
@@ -25,4 +20,4 @@ fn main() {
 - 只要 `!done && error == ""` 就继续读取。仅在传输明确报告经过认证的正常 EOF 时调用 `Finish()`；断线、TLS 截断、超时或读错误必须直接丢弃响应。
 - 只在 `done && error == ""` 时读取 `body`、`status`、`usage`。usage 是去除首尾空白的 Subscription-Userinfo 值，仍应按不可信输入校验。错误是固定文本，不携带响应原文。
 
-独立测试：`wang test libraries/WangNet-HTTP --strict`，另加 `--native` 或 `--wbc` 验证其他后端。
+独立测试：`wang test src/transport/Http1.test.wang --strict`，另加 `--native` 或 `--wbc` 验证其他后端。

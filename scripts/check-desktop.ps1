@@ -11,11 +11,10 @@ Push-Location $root
 try {
     if ((wang version) -ne 'wang 1.1.0') { throw 'This preview pins Wang 1.1.0' }
     wang task check
-    foreach ($package in "WangNet-HTTP","WangNet-TLS") {
-        wang check "libraries/$package"
-    }
-    wang test . --strict --wbc --quiet
-    wang test . --strict --native --quiet
+    wang check src/transport/Http1.wang
+    wang check src/transport/Tls.wang
+    wang test src --strict --wbc --quiet
+    wang test src --strict --native --quiet
     foreach ($entry in 'src/Window.wang','editions/Retro','.') {
         $manifest = wang symbols $entry --json | ConvertFrom-Json
         $styles = @($manifest.modules.file | Where-Object { $_ -match '[/\\]WangGUI-(Mono|Retro)[/\\]' })

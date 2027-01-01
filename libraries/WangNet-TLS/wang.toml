@@ -1,5 +1,0 @@
-[package]
-name = "WangNet-TLS"
-version = "0.1.0"
-entry = "src/Tls.wang"
-description = "Bounded TLS 1.3 stream for Wang native HTTP/1.1 sockets"
