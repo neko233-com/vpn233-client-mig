@@ -57,6 +57,7 @@ pub class Tunnel {
     client: int64;
     remote: int64;
     total: int64;
+    uploaded: int64;
     upload: Flow;
     download: Flow;
     deadline: int64;
@@ -80,6 +81,7 @@ pub class Tunnel {
         if (left != 0 || right != 0) {
             const up = self.upload.step(self.client, self.remote, left, right);
             if (up < 0) { return false; }
+            self.uploaded += up;
             self.total += up;
             const down = self.download.step(self.remote, self.client, right, left);
             if (down < 0) { return false; }
@@ -96,7 +98,7 @@ pub fn Start(client: int64, remote: int64) -> Tunnel {
     Net.TcpSetNonblocking(client, true);
     Net.TcpSetNonblocking(remote, true);
     return new Tunnel {
-        client: client, remote: remote, total: 0,
+        client: client, remote: remote, total: 0, uploaded: 0,
         upload: flow(), download: flow(), deadline: Time.NowUs() + IDLE_US
     };
 }

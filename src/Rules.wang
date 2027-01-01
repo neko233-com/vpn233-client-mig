@@ -76,6 +76,7 @@ fn inNetwork(ip: bytes, network: bytes, bits: int32) -> bool {
 }
 
 class Entry {
+    source: string;
     kind: string;
     value: string;
     action: string;
@@ -99,19 +100,28 @@ pub class Plan {
     ok: bool;
     entries: List<Entry>;
 
-    pub fn Route(host: string) -> string {
-        if (!self.ok) { return "REJECT"; }
+    pub fn MatchIndex(host: string) -> int32 {
+        if (!self.ok) { return -1; }
         const name = canonical(host);
-        if (name == "") { return "REJECT"; }
+        if (name == "") { return -1; }
         const ip = address(name);
-        var i: int32 = 0;
-        while (i < self.entries.Len()) {
-            const entry = self.entries.Get(i);
-            if (entry.matches(name, ip)) { return entry.action; }
-            i += 1;
+        for i in 0..self.entries.Len() {
+            if (self.entries.Get(i).matches(name, ip)) { return i; }
         }
-        return "REJECT";
+        return -1;
     }
+
+    pub fn Action(index: int32) -> string {
+        if (!self.ok || index < 0 || index >= self.entries.Len()) { return "REJECT"; }
+        return self.entries.Get(index).action;
+    }
+
+    pub fn Source(index: int32) -> string {
+        if (!self.ok || index < 0 || index >= self.entries.Len()) { return "unmatched"; }
+        return self.entries.Get(index).source;
+    }
+
+    pub fn Route(host: string) -> string { return self.Action(self.MatchIndex(host)); }
 }
 
 fn keyword(text: string) -> bool {
@@ -125,7 +135,7 @@ fn keyword(text: string) -> bool {
 }
 
 fn invalid() -> Entry {
-    return new Entry {kind: "", action: "REJECT", value: "", network: Bytes.New(0), bits: 0};
+    return new Entry {source: "", kind: "", action: "REJECT", value: "", network: Bytes.New(0), bits: 0};
 }
 
 fn parseRule(line: string) -> Entry {
@@ -139,7 +149,7 @@ fn parseRule(line: string) -> Entry {
     }
     const action = fields[target].Trim().ToUpper();
     if (action != "DIRECT" && action != "REJECT" && action != "PROXY") { return invalid(); }
-    const entry = new Entry {kind: kind, action: action, value: "", network: Bytes.New(0), bits: 0};
+    const entry = new Entry {source: line, kind: kind, action: action, value: "", network: Bytes.New(0), bits: 0};
     const raw = fields[1].Trim();
     if (cidr) {
         const parts = raw.Split("/");

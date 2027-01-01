@@ -1,4 +1,5 @@
 import Binary;
+import "Monitor.wang" as Monitor;
 import "Profile.wang" as Profile;
 import "Rules.wang" as Rules;
 import "Protocol.wang" as Protocol;
@@ -23,6 +24,7 @@ pub class Gateway {
     pending: List<Protocol.Handshake>;
     poll: bytes;
     transferred: int64;
+    monitor: Monitor.Tracker;
 
     pub fn Start() -> bool {
         if (self.error != "" || self.listener > 0) { return false; }
@@ -63,24 +65,34 @@ pub class Gateway {
 
     fn connect(client: int64, request: Protocol.Request) {
         if (request.kind == "") { Net.Close(client); return; }
-        const route = self.plan.Route(request.host);
+        const index = self.plan.MatchIndex(request.host);
+        const route = self.plan.Action(index);
+        var address = request.host;
+        if (address.Contains(":")) { address = "[" + address + "]"; }
+        const target = address + ":" + ToString(request.port);
         if (route == "REJECT") {
+            self.monitor.Log("Reject " + target + " : " + self.plan.Source(index));
             Protocol.Reply(client, request.kind, 2);
             Net.Close(client);
             return;
         }
         const remote = self.dial(route, request.host, request.port);
         if (remote <= 0) {
+            self.monitor.Log("Dial failed " + target + " via " + route);
             Protocol.Reply(client, request.kind, 5);
             Net.Close(client);
             return;
         }
         Protocol.Reply(client, request.kind, 0);
         self.streams.Push(Relay.Start(client, remote));
+        var chain = route;
+        if (route == "PROXY") { chain = self.config.kind + " / " + self.config.name; }
+        self.monitor.Open(target, request.kind, chain, self.plan.Source(index), Time.NowMs());
     }
 
     fn dropStream(index: int32) {
         const tunnel = self.streams.RemoveAt(index);
+        self.monitor.Close(index, Time.NowMs());
         Net.Close(tunnel.client);
         Net.Close(tunnel.remote);
     }
@@ -110,8 +122,14 @@ pub class Gateway {
             i -= 1;
             const tunnel = self.streams.Get(i);
             const before = tunnel.total;
+            const uploaded = tunnel.uploaded;
             const live = tunnel.Advance(self.poll, 16 + i * 32);
-            self.transferred += tunnel.total - before;
+            const delta = tunnel.total - before;
+            if (delta > 0) {
+                const up = tunnel.uploaded - uploaded;
+                self.monitor.Transfer(i, up, delta - up);
+                self.transferred += delta;
+            }
             if (!live) { self.dropStream(i); }
         }
         while (j > 0) {
@@ -127,9 +145,25 @@ pub class Gateway {
         return true;
     }
 
+    // A stale UI row must never close its replacement.
+    pub fn Disconnect(id: int64) -> bool {
+        if (id <= 0) { return false; }
+        for i in 0..self.monitor.live.Len() {
+            if (self.monitor.live.Get(i).id == id) {
+                self.dropStream(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn DisconnectAll() {
+        while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
+    }
+
     pub fn Close() {
         while (self.pending.Len() > 0) { Net.Close(self.pending.Pop().client); }
-        while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
+        self.DisconnectAll();
         if (self.listener > 0) { Net.Close(self.listener); self.listener = 0; }
     }
 }
@@ -149,6 +183,6 @@ pub fn Prepare(text: string, selected: string, resolver: string) -> Gateway {
     }
     return new Gateway {
         config: cfg, plan: plan, resolver: resolver, listener: 0, error: error,
-        streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0
+        streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
 }

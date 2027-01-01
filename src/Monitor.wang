@@ -1,0 +1,304 @@
+// In-memory, ordered worker -> UI transport. Use one tracker per side per run.
+// Socket handles, payloads and credentials never cross this boundary.
+const MAX_CLOSED = 300;
+const MAX_LOGS = 800;
+
+pub class Record {
+    id: int64;
+    target: string;
+    kind: string;
+    route: string;
+    rule: string;
+    started: int64;
+    ended: int64;
+    up: int64;
+    down: int64;
+    upRate: int64;
+    downRate: int64;
+}
+
+// Escape just the separators and the escape marker. Escape '%' first and
+// unescape it last, so literal strings like "%09" survive the round trip.
+fn encode(value: string) -> string {
+    return value.Replace("%", "%25").Replace("\t", "%09").Replace("\n", "%0A").Replace("\r", "%0D");
+}
+
+fn decode(value: string) -> string {
+    if (!value.Contains("%")) { return value; }
+    return value.Replace("%0D", "\r").Replace("%0A", "\n").Replace("%09", "\t").Replace("%25", "%");
+}
+
+fn row(item: Record) -> string {
+    return "{item.id}\t{item.started}\t{item.ended}\t{item.up}\t{item.down}\t" +
+    encode(item.target) + "\t" + encode(item.kind) + "\t" + encode(item.route) + "\t" + encode(item.rule);
+}
+
+// Unlike ParseI64, reject a bad field without aborting the window thread.
+fn number(field: string) -> int64 {
+    const text = Bytes.FromString(field);
+    if (text.Len() == 0 || text.Len() > 19) { return -1; }
+    var n: int64 = 0;
+    for i in 0..text.Len() {
+        const digit = (text[i] as int64) - 48;
+        if (digit < 0 || digit > 9 || n > (9223372036854775807 - digit) / 10) { return -1; }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+pub class Tracker {
+    live: List<Record>;
+    closed: List<Record>;
+    logs: List<string>;
+    up: int64;
+    down: int64;
+    now: int64;
+    private nextId: int64;
+    private sequence: int64;
+
+    pub fn Log(message: string) {
+        if (self.logs.Len() >= MAX_LOGS) { self.logs.RemoveAt(0); }
+        self.logs.Push(message);
+    }
+
+    fn makeHistoryRoom() {
+        if (self.closed.Len() >= MAX_CLOSED) { self.closed.RemoveAt(0); }
+    }
+
+    pub fn Open(target: string, kind: string, route: string, rule: string, nowMs: int64) -> int64 {
+        const id = self.nextId;
+        self.nextId += 1;
+        self.live.Push(new Record {
+            id:id, target:target, kind:kind, route:route, rule:rule,
+            started:nowMs, ended:0, up:0, down:0, upRate:0, downRate:0
+        });
+        self.Log("Open #{id} {target} {kind} via {route}");
+        return id;
+    }
+
+    // Use actual writes, not bytes waiting in the two relay buffers.
+    pub fn Transfer(index: int32, upDelta: int64, downDelta: int64) {
+        if (index < 0 || index >= self.live.Len() || upDelta < 0 || downDelta < 0) { return; }
+        const item = self.live.Get(index);
+        item.up += upDelta;
+        item.down += downDelta;
+        self.up += upDelta;
+        self.down += downDelta;
+    }
+
+    // Only the socket owner removes by index. Commands from the UI must
+    // first resolve a stable ID against the current live list.
+    pub fn Close(index: int32, nowMs: int64) {
+        if (index < 0 || index >= self.live.Len()) { return; }
+        const item = self.live.RemoveAt(index);
+        item.ended = nowMs;
+        self.makeHistoryRoom();
+        self.closed.Push(item);
+        self.Log("Close #{item.id} up {item.up} B down {item.down} B");
+    }
+
+    // Call only with room reserved on the single-producer worker channel.
+    // The worker retains live records and absolute totals across packets.
+    pub fn Take(nowMs: int64) -> string {
+        self.now = nowMs;
+        self.sequence += 1;
+        const lines: List<string> = List.New();
+        lines.Push("{self.sequence}\t{self.now}\t{self.up}\t{self.down}\t{self.live.Len()}\t{self.closed.Len()}\t{self.logs.Len()}");
+        for i in 0..self.live.Len() { lines.Push(row(self.live.Get(i))); }
+        for i in 0..self.closed.Len() { lines.Push(row(self.closed.Get(i))); }
+        for i in 0..self.logs.Len() { lines.Push(encode(self.logs.Get(i))); }
+        const result = lines.Join("\n");
+        self.closed.Clear();
+        self.logs.Clear();
+        return result;
+    }
+
+    // Replace the active snapshot; only history and logs are incremental.
+    // Stage records locally so an incomplete packet cannot mutate the view.
+    pub fn Apply(packet: string) {
+        const lines = packet.Split("\n");
+        if (lines.Len() == 0) { return; }
+        const header = lines[0].Split("\t");
+        if (header.Len() != 7) { return; }
+        const serial = number(header[0]);
+        if (serial <= self.sequence) { return; }
+        const stamp = number(header[1]);
+        const sent = number(header[2]);
+        const received = number(header[3]);
+        const active = number(header[4]);
+        const ended = number(header[5]);
+        const messages = number(header[6]);
+        if (stamp < 0 || sent < 0 || received < 0 || active < 0 || active > 127 || active > lines.Len()) { return; }
+        if (ended < 0 || ended > MAX_CLOSED || messages < 0 || messages > MAX_LOGS) { return; }
+        if (lines.Len() != 1 + active + ended + messages) { return; }
+        const current: List<Record> = List.New();
+        const history: List<Record> = List.New();
+        const count = (active + ended) as int32;
+        // Both active lists are ordered by increasing ID even after removal.
+        var previous: int32 = 0;
+        for i in 0..count {
+            const fields = lines[i+1].Split("\t");
+            if (fields.Len() != 9) { return; }
+            const item = new Record {
+                id:number(fields[0]), started:number(fields[1]), ended:number(fields[2]),
+                up:number(fields[3]), down:number(fields[4]), upRate:0, downRate:0, target:decode(fields[5]),
+                kind:decode(fields[6]), route:decode(fields[7]), rule:decode(fields[8])
+            };
+            if (item.id <= 0 || item.started < 0 || item.ended < 0 || item.up < 0 || item.down < 0) { return; }
+            if (i < active) {
+                while (previous < self.live.Len() && self.live.Get(previous).id < item.id) { previous += 1; }
+                if (previous < self.live.Len() && self.live.Get(previous).id == item.id) {
+                    const last = self.live.Get(previous);
+                    const dt = stamp - self.now;
+                    if (dt > 0 && dt <= 30000) {
+                        item.upRate = perSecond(item.up - last.up, dt);
+                        item.downRate = perSecond(item.down - last.down, dt);
+                    }
+                }
+                current.Push(item);
+            }
+            else { history.Push(item); }
+        }
+        self.live = current;
+        self.now = stamp;
+        self.up = sent;
+        self.down = received;
+        self.sequence = serial;
+        for i in 0..history.Len() {
+            self.makeHistoryRoom();
+            self.closed.Push(history.Get(i));
+        }
+        for i in (count + 1)..lines.Len() { self.Log(decode(lines[i])); }
+    }
+}
+
+fn perSecond(delta: int64, elapsed: int64) -> int64 {
+    if (delta < 0 || delta > 9223372036854775) { return 0; }
+    return delta * 1000 / elapsed;
+}
+
+pub fn New() -> Tracker {
+    return new Tracker {
+        live:List.New(), closed:List.New(), logs:List.New(),
+        up:0, down:0, now:0, nextId:1, sequence:0
+    };
+}
+
+@Test
+fn MonitorFinalWritesAndSnapshots() {
+    const source = New();
+    const view = New();
+    const first = source.Open("a.test:80", "http", "DIRECT", "MATCH", 10);
+    const other = source.Open("b.test:80", "socks", "PROXY", "DOMAIN,b.test", 12);
+    Assert(first > 0 && other > first);
+    source.Transfer(0, 4294967296, 251);
+    source.Transfer(1, 5, 7);
+    const initial = source.Take(20);
+    view.Apply(initial);
+    AssertEq(view.live.Len(), 2);
+    AssertEq(view.logs.Len(), 2);
+    AssertEq(view.up, 4294967301);
+    AssertEq(view.down, 258);
+    source.Transfer(0, 37, 2);
+    source.Close(0, 22);
+    source.Transfer(0, 6, 1);
+    const changes = source.Take(23);
+    AssertEq(source.logs.Len(), 0);
+    AssertEq(source.closed.Len(), 0);
+    AssertEq(source.live.Len(), 1);
+    view.Apply(changes);
+    view.Apply(changes);
+    view.Apply(initial);
+    AssertEq(view.now, 23);
+    AssertEq(view.live.Len(), 1);
+    AssertEq(view.live.Get(0).id, other);
+    AssertEq(view.live.Get(0).up, 11);
+    AssertEq(view.live.Get(0).down, 8);
+    AssertEq(view.closed.Len(), 1);
+    const record = view.closed.Get(0);
+    AssertEq(record.id, first);
+    AssertEq(record.up, 4294967333);
+    AssertEq(record.down, 253);
+    AssertEq(record.started, 10);
+    AssertEq(record.ended, 22);
+    AssertEq(view.up, 4294967344);
+    AssertEq(view.down, 261);
+    AssertEq(view.logs.Len(), 3);
+    source.Close(0, 25);
+    source.Close(0, 25);
+    view.Apply(source.Take(26));
+    AssertEq(view.live.Len(), 0);
+    AssertEq(view.closed.Get(1).id, other);
+    view.closed.Clear();
+    view.logs.Clear();
+    view.Apply(source.Take(26));
+    AssertEq(view.closed.Len(), 0);
+    AssertEq(view.logs.Len(), 0);
+    AssertEq(view.up, 4294967344);
+}
+
+@Test
+fn MonitorShortSessionAndEscaping() {
+    const source = New();
+    const view = New();
+    const target = "東京\t%09.example:443";
+    const rule = "DOMAIN-KEYWORD,%0A\n\r\tZ";
+    const message = "log\t连接\nsecond line | %25%09\r";
+    source.Open(target, "http", "节点 A", rule, 1770000000000);
+    source.Transfer(0, 99, 501);
+    source.Close(0, 1770000000002);
+    source.Log(message);
+    view.Apply(source.Take(1770000000500));
+    AssertEq(view.live.Len(), 0);
+    AssertEq(view.closed.Len(), 1);
+    const item = view.closed.Get(0);
+    AssertEq(item.target, target);
+    AssertEq(item.kind, "http");
+    AssertEq(item.route, "节点 A");
+    AssertEq(item.rule, rule);
+    AssertEq(item.ended, 1770000000002);
+    AssertEq(view.logs.Len(), 3);
+    AssertEq(view.logs.Get(2), message);
+    AssertEq(view.up, 99);
+    AssertEq(view.down, 501);
+}
+
+@Test
+fn MonitorRetention() {
+    const source = New();
+    const view = New();
+    for i in 0..401 {
+        source.Open("local", "http", "DIRECT", "", i);
+        source.Close(0, i + 1);
+    }
+    AssertEq(source.closed.Len(), 300);
+    AssertEq(source.closed.Get(0).id, 102);
+    AssertEq(source.logs.Len(), 800);
+    view.Apply(source.Take(500));
+    AssertEq(view.closed.Len(), 300);
+    source.Open("last", "http", "DIRECT", "MATCH", 501);
+    source.Close(0, 502);
+    source.Log("final");
+    view.Apply(source.Take(503));
+    AssertEq(view.closed.Len(), 300);
+    AssertEq(view.closed.Get(0).id, 103);
+    AssertEq(view.closed.Get(299).target, "last");
+    AssertEq(view.logs.Len(), 800);
+    AssertEq(view.logs.Get(799), "final");
+}
+
+@Test
+fn MonitorInvalidFrames() {
+    const source = New();
+    const view = New();
+    source.Open("first", "socks", "DIRECT", "", 1);
+    view.Apply(source.Take(2));
+    view.Apply("");
+    view.Apply("2\t5\t6\t7\t1\t0\t0\ninvalid");
+    view.Apply("2\t5\t6\t7\t1\t0\t0\n0\t1\t2\t3\t4\tx\ty\tz\tw");
+    view.Apply("2\t5\t6\t7\t0\t0\t9223372036854775808");
+    AssertEq(view.now, 2);
+    AssertEq(view.up, 0);
+    AssertEq(view.live.Len(), 1);
+    AssertEq(view.live.Get(0).target, "first");
+}
