@@ -36,6 +36,9 @@ fn main() {
         Input.Fail(service.error);
         return;
     }
+    // Queries inspect the resolved policy only. Release the subscription
+    // trust handle before any diagnostic can terminate with Input.Fail.
+    if (trust > 0 && args.Get(0) != "serve") { Net.TlsCloseConfig(trust); trust = 0; }
     if (trust > 0) { service.connector = Https.Connector(trust); }
     if (args.Get(0) == "check" && opt.descriptor != "") {
         const usage = Subscription.Usage(opt.usage);
@@ -45,7 +48,7 @@ fn main() {
     }
     if (args.Get(0) == "serve" && opt.interval > 0) {
         serve(service, opt);
-    } else { Cli.Run(args, service); }
+    } else { Cli.Run(args, service, opt); }
     if (trust > 0) { Net.TlsCloseConfig(trust); }
 }
 

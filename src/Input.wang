@@ -4,6 +4,7 @@ import "Policy.wang" as Policy;
 import OperatingSystem;
 import "Subscription.wang" as Subscription;
 import "Dns.wang" as Dns;
+import "RuleFields.wang" as RuleFields;
 
 pub fn Fail(reason: string) {
     OperatingSystem.stdio_write("stderr", "vpn233: " + reason + "\n");
@@ -20,16 +21,40 @@ pub class Options {
     ca: bytes;
     interval: int64;
     usage: string;
+    // Empty/zero means the operator did not supply this observation.
+    network: string;
+    port: int64;
+    source: int64;
+    inbound: string;
 
     pub fn Replace(text: string, usage: string) {
         self.text = text;
         self.usage = usage;
     }
+
+    fn observation(key: string, value: string) -> string {
+        if (key == "--network" && self.network == "") {
+            self.network = value.ToUpper();
+            if (self.network != "TCP" && self.network != "UDP") { return "expected --network tcp|udp"; }
+        } else if (key == "--in-type" && self.inbound == "") {
+            self.inbound = value.ToUpper();
+            if (self.inbound != "HTTP" && self.inbound != "SOCKS") { return "expected --in-type http|socks"; }
+        } else if (key == "--port" && self.port == 0) {
+            self.port = RuleFields.Port(value);
+            if (self.port == 0) { return "expected --port 1..65535"; }
+        } else if (key == "--src-port" && self.source == 0) {
+            self.source = RuleFields.Port(value);
+            if (self.source == 0) { return "expected --src-port 1..65535"; }
+        } else { return "unexpected or repeated option"; }
+        if (self.network == "UDP" && self.inbound == "HTTP") { return "HTTP inbound cannot carry UDP"; }
+        return "";
+    }
 }
 
 pub fn Local(text: string) -> Options {
     return new Options {
-        text:text, selected:"", resolver:"", error:"", descriptor:"", ca:b"", interval:0, usage:""
+        text:text, selected:"", resolver:"", error:"", descriptor:"", ca:b"", interval:0, usage:"",
+        network:"", port:0, source:0, inbound:""
     };
 }
 
@@ -40,6 +65,7 @@ pub fn Load(args: List<string>, first: int32) -> Options {
     const groups: Set<string> = Set.New();
     var defaultSet = false;
     if (args.Len() <= first) { result.error = "expected a local file"; return result; }
+    const query = first == 2 && (args.Get(0) == "route" || args.Get(0) == "explain");
     var index = first + 1;
     while (index < args.Len()) {
         const key = args.Get(index);
@@ -64,6 +90,9 @@ pub fn Load(args: List<string>, first: int32) -> Options {
             root = args.Get(index+1);
         } else if (key == "--dns" && result.resolver == "") {
             result.resolver = args.Get(index+1);
+        } else if (query) {
+            result.error = result.observation(key,args.Get(index+1));
+            if (result.error != "") { return result; }
         } else {
             result.error = "unexpected or repeated option";
             return result;
@@ -99,4 +128,44 @@ pub fn Load(args: List<string>, first: int32) -> Options {
         result.text = content;
     }
     return result;
+}
+
+@Test
+fn QueryMetadata() {
+    const opt = Local("");
+    Assert(opt.network == "" && opt.inbound == "" && opt.port == 0 && opt.source == 0);
+    AssertEq(opt.observation("--network","udp"),"");
+    AssertEq(opt.observation("--in-type","Socks"),"");
+    AssertEq(opt.observation("--port","53"),"");
+    AssertEq(opt.observation("--src-port","65535"),"");
+    Assert(opt.network == "UDP" && opt.inbound == "SOCKS" && opt.port == 53 && opt.source == 65535);
+    Assert(opt.observation("--network","tcp") != "");
+    Assert(opt.observation("--in-type","socks") != "");
+    Assert(opt.observation("--port","54") != "");
+    Assert(opt.observation("--src-port","123") != "");
+    Assert(Local("").observation("--network","quic") != "");
+    Assert(Local("").observation("--in-type","https") != "");
+    Assert(Local("").observation("--port","0") != "");
+    Assert(Local("").observation("--src-port","65536") != "");
+    Assert(Local("").observation("--port","003") != "");
+}
+
+@Test
+fn QueryMetadataScope() {
+    const args: List<string> = List.New();
+    args.Push("serve");
+    args.Push("unused.yaml");
+    args.Push("--network");
+    args.Push("tcp");
+    AssertEq(Load(args,1).error,"unexpected or repeated option");
+    const query: List<string> = List.New();
+    query.Push("explain");
+    query.Push("example.test");
+    query.Push("unused.yaml");
+    query.Push("--in-type");
+    AssertEq(Load(query,2).error,"missing option value");
+    query.Push("http");
+    query.Push("--network");
+    query.Push("udp");
+    AssertEq(Load(query,2).error,"HTTP inbound cannot carry UDP");
 }
