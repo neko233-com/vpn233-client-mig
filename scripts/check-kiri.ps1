@@ -19,7 +19,7 @@ if (!(Test-Path -LiteralPath $exe)) {
 if ((Get-FileHash $exe).Hash -ne '63412b8b59ceaf38681620231b38f37ca93f5346ed38fa10aa49f06042dce6fc') {
     throw 'Linux Wang executable hash mismatch'
 }
-$mounts = foreach ($part in 'src','tests','libraries','examples/WidgetGallery','wang.toml','build/toolchain/wang') {
+$mounts = foreach ($part in 'src','tests','libraries','editions','examples/WidgetGallery','wang.toml','build/toolchain/wang') {
     '--mount'
     "type=bind,src=$(Join-Path $root $part),dst=/app/$part,readonly"
 }
@@ -45,13 +45,38 @@ try {
         Wang format --check tests
         Wang format --check libraries
         Wang format --check examples/WidgetGallery
-        foreach ($lib in "Canvas","Controls","Window") {
+        foreach ($lib in "Canvas","Controls","Window","Mono","Retro","Charts") {
             Wang check "libraries/WangGUI-$lib"
         }
+        Wang build-bin examples/WidgetGallery/Retro -o /tmp/gallery-retro
+        kiri exec $id timeout 10 /tmp/gallery-retro/widget-gallery
         Wang build-bin examples/WidgetGallery -o /tmp/gallery
         kiri exec $id timeout 10 /tmp/gallery/widget-gallery
         Wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o /tmp/gallery-win
         Wang check src/Window.wang
+        Wang check editions/Retro
+        foreach ($entry in "src/Window.wang","editions/Retro",".") {
+            $manifest = Wang symbols $entry --json | ConvertFrom-Json
+            $styles = @($manifest.modules.file | Where-Object { $_ -match "/WangGUI-(Mono|Retro)/" })
+            if ($entry -eq ".") {
+                if ($manifest.modules.file -match "WangGUI-") { throw "UI linked into CLI" }
+            } else {
+                $expected = if ($entry -eq "editions/Retro") { "Retro" } else { "Mono" }
+                if ($styles.Count -ne 1 -or $styles[0] -notmatch "/WangGUI-$expected/") {
+                    throw "Unexpected style dependency for $entry"
+                }
+            }
+        }
+        Wang build-bin tests/Preview.wang -o /tmp/preview
+        Wang build-bin editions/RetroPreview -o /tmp/preview-retro
+        $mono = kiri exec $id timeout 12 /tmp/preview/vpn233
+        $retro = kiri exec $id timeout 12 /tmp/preview-retro/vpn233-retro
+        if ($mono -notmatch "^\d+$" -or $retro -notmatch "^\d+$" -or $mono -eq $retro) {
+            throw "Desktop layouts are missing or only differ in palette"
+        }
+        Write-Host "Desktop indexed frame CRCs: Mono=$mono, Retro=$retro"
+        Wang build-bin editions/Retro --target windows -o /tmp/desktop-retro
+        Wang build-bin editions/RetroSmoke --target windows -o /tmp/retro-smoke
         Wang build-bin src/Window.wang --target windows -o /tmp/desktop
         Wang build-bin tests/WindowSmoke.wang --target windows -o /tmp/window-smoke
         Wang build-bin tests/WorkerSmoke.wang -o /tmp/worker

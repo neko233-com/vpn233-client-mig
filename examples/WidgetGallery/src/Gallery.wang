@@ -1,5 +1,6 @@
 import Canvas;
-import Controls as UI;
+import Controls;
+import Style as UI;
 
 pub const Width: int32 = 520;
 pub const Height: int32 = 320;
@@ -9,12 +10,12 @@ fn clear() -> UI.Box { return UI.Bounds(328, 236, 168, 56); }
 fn dialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(60, 64, 400, 192)); }
 
 pub class Model {
-    pointer: UI.Pointer;
+    pointer: Controls.Pointer;
     count: int32;
     asking: bool;
 
     pub fn Draw() -> Canvas.Canvas {
-        const c = Canvas.New(Width, Height);
+        const c = UI.New(Width, Height);
         UI.Bounds(24, 30, 460, 28).Status(c, "WangGUI / Counter", UI.Success);
         UI.Bounds(24, 80, 472, 132).Metric(c, "Completed", ToString(self.count));
         add().Button(c, "Add one", true);
@@ -48,5 +49,5 @@ pub class Model {
 }
 
 pub fn New() -> Model {
-    return new Model {pointer:UI.NewPointer(), count:0, asking:false};
+    return new Model {pointer:Controls.NewPointer(), count:0, asking:false};
 }

@@ -1,0 +1,34 @@
+import "Mono.wang" as UI;
+
+@Test
+fn ExclusiveBoundsAndRows() {
+    const box = UI.Bounds(20, 10, 320, 105);
+    Assert(box.Contains(20, 10));
+    Assert(box.Contains(339, 114));
+    Assert(!box.Contains(340, 114));
+    Assert(!box.Contains(339, 115));
+    AssertEq(box.RowAt(19, 20, 52), -1);
+    AssertEq(box.RowAt(20, 62, 52), 1);
+    AssertEq(box.RowAt(20, 114, 52), -1);
+    AssertEq(box.RowAt(20, 10, 0), -1);
+    Assert(!box.Row(2, 52).Contains(20, 114));
+    Assert(!UI.Bounds(0, 0, -1, 10).Contains(0, 1));
+}
+
+@Test
+fn PaintAndHitAgree() {
+    const c = UI.New(360, 200);
+    const b = UI.Bounds(20, 10, 320, 104);
+    b.Card(c);
+    b.Row(0, 52).Item(c, "1", "Example", "Current", false);
+    b.Row(1, 52).Item(c, "2", "Other", "", true);
+    AssertEq(c.pixels[36 * 360 + 210], UI.Accent);
+    AssertEq(c.pixels[62 * 360 + 60], UI.Border);
+    const d = UI.Confirmation(UI.Bounds(0, 0, 360, 200));
+    d.Draw(c, "Continue?", "Cancel", "OK");
+    Assert(d.cancel.Contains(55, 146));
+    Assert(!d.confirm.Contains(55, 146));
+    Assert(d.confirm.Contains(210, 146));
+    AssertEq(c.pixels[146 * 360 + 210], UI.Text);
+    Assert(!UI.Confirmation(UI.Bounds(0, 0, 20, 30)).confirm.Contains(0, 0));
+}

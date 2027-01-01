@@ -1,24 +1,95 @@
-// Isolated Kiri-only check for the worker used by the Windows event loop.
+// Kiri-only: drive the same command and snapshot channels used by the desktop.
 import "../src/Worker.wang" as Worker;
+import "../src/Monitor.wang" as Monitor;
 
-fn main() {
-    const text = "mixed-port: 17773\nrules:\n  - MATCH,REJECT\n";
-    const stop: Channel<int64> = Channel.Create(1);
-    const stats: Channel<int64> = Channel.Create(3);
-    const task = Worker.Launch(text, "", "", stop, stats);
-    AssertEq(stats.Receive(), 1);
+fn tunnel(target: string) -> int64 {
     const client = Net.TryTcpOpen("127.0.0.1:17773", 500);
     Assert(client > 0);
-    Net.SetTimeout(client, 1000);
-    Net.TcpSend(client, "CONNECT example.test:443 HTTP/1.1\r\n\r\n");
-    Assert(Net.TcpRecv(client, 64).StartsWith("HTTP/1.1 403"));
-    Net.Close(client);
-    AssertEq(stats.Receive(), 0);
-    AssertEq(stats.Receive(), 0);
-    stop.Send(1);
+    Net.SetTimeout(client, 1500);
+    Net.TcpSend(client, "CONNECT " + target + " HTTP/1.1\r\n\r\n");
+    AssertEq(Net.TcpRecv(client, 64), "HTTP/1.1 200 Connection Established\r\n\r\n");
+    return client;
+}
+
+fn observe(view: Monitor.Tracker, updates: Channel<string>, live: int32, closed: int32, bytes: int64) {
+    for i in 0..12 {
+        view.Apply(updates.Receive());
+        if (view.live.Len() == live && view.closed.Len() == closed && view.up + view.down == bytes) { return; }
+    }
+    Assert(false);
+}
+
+fn ended(socket: int64) {
+    const buf = Bytes.New(1);
+    AssertEq(Net.TryTcpRecvInto(socket, buf, 0, 1), 0);
+    Net.Close(socket);
+}
+
+fn main() {
+    const target = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(target);
+    const commands: Channel<int64> = Channel.Create(8);
+    const updates = Worker.Updates();
+    const task = Worker.Launch("mixed-port: 17773\nrules:\n  - DOMAIN,deny.test,REJECT\n  - MATCH,DIRECT\n", "", "", commands, updates);
+    const view = Monitor.New();
+    observe(view, updates, 0, 0, 0);
+    const blocked = Net.TryTcpOpen("127.0.0.1:17773", 500);
+    Net.SetTimeout(blocked, 1500);
+    Net.TcpSend(blocked, "CONNECT deny.test:443 HTTP/1.1\r\n\r\n");
+    Assert(Net.TcpRecv(blocked, 64).StartsWith("HTTP/1.1 403"));
+    Net.Close(blocked);
+
+    const a = tunnel(address);
+    const first = Net.TcpAccept(target);
+    const b = tunnel(address);
+    const second = Net.TcpAccept(target);
+    Net.SetTimeout(first, 1500);
+    Net.SetTimeout(second, 1500);
+    Net.TcpSend(a, "abc");
+    AssertEq(Net.TcpRecv(first, 3), "abc");
+    Net.TcpSend(first, "12345");
+    AssertEq(Net.TcpRecv(a, 5), "12345");
+    observe(view, updates, 2, 0, 8);
+    const id = view.live.Get(0).id;
+    Assert(view.logs.Join("|").Contains("Reject deny.test"));
+    commands.Send(id);
+    observe(view, updates, 1, 1, 8);
+    const row = view.closed.Get(0);
+    AssertEq(row.id, id);
+    AssertEq(row.up, 3);
+    AssertEq(row.down, 5);
+    AssertEq(row.target, address);
+    AssertEq(row.rule, "MATCH,DIRECT");
+    AssertEq(row.route, "DIRECT");
+    Assert(row.ended >= row.started);
+    ended(a);
+    ended(first);
+    commands.Send(id);
+    observe(view, updates, 1, 1, 8);
+    Net.TcpSend(b, "still alive");
+    AssertEq(Net.TcpRecv(second, 12), "still alive");
+    commands.Send(Worker.CloseAll);
+    observe(view, updates, 0, 2, 19);
+    ended(b);
+    ended(second);
+
+    const c = tunnel(address);
+    const last = Net.TcpAccept(target);
+    Net.SetTimeout(last, 1500);
+    // No consumer during shutdown. The worker must still be able to flush.
+    Time.SleepMs(250);
+    commands.Send(Worker.Stop);
     Assert(task.Join());
+    while (updates.Len() > 0) { view.Apply(updates.Receive()); }
+    AssertEq(view.closed.Len(), 3);
+    AssertEq(view.live.Len(), 0);
+    AssertEq(view.up, 14);
+    AssertEq(view.down, 5);
+    ended(c);
+    ended(last);
+    Net.Close(target);
     const rebound = Net.TryTcpListen("127.0.0.1:17773");
     Assert(Result.IsOk(rebound));
     Net.Close(Result.UnwrapOr(rebound, 0 as int64));
-    Io.Println("Desktop network worker passed");
+    Io.Println("Desktop worker: directional counters, history, stale ID, close all, final flush passed");
 }

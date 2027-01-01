@@ -32,3 +32,4 @@ jobs:
           wang test . --strict --native --quiet
           wang task build
           wang task desktop
+          wang task retro

@@ -1,0 +1,182 @@
+import Canvas;
+import Controls;
+
+// Semantic indices: changing the canvas palette restyles all components.
+pub const Background: int32 = 0;
+pub const Surface: int32 = 1;
+pub const Text: int32 = 2;
+pub const Muted: int32 = 3;
+pub const Border: int32 = 4;
+pub const Highlight: int32 = 5;
+pub const Accent: int32 = 6;
+pub const Success: int32 = 7;
+pub const Danger: int32 = 8;
+
+pub fn New(width: int32, height: int32) -> Canvas.Canvas {
+    const c = Canvas.New(width, height);
+    c.colors = [0xf7f8fa,0xffffff,0x111827,0x5b6472,0xe3e6ea,0xf1f3f6,0x2563eb,0x15803d,0xb91c1c,
+    0x7c3aed,0x2563eb,0xede9fe,0xdbeafe];
+    return c;
+}
+
+pub class Box {
+    x: int32;
+    y: int32;
+    w: int32;
+    h: int32;
+
+    pub fn Contains(px: int32, py: int32) -> bool {
+        return Controls.Contains(self.x, self.y, self.w, self.h, px, py);
+    }
+
+    pub fn Card(c: Canvas.Canvas) {
+        c.Rect(self.x, self.y, self.w, self.h, Border, 12);
+        if (self.w > 2 && self.h > 2) { c.Rect(self.x+1, self.y+1, self.w-2, self.h-2, Surface, 11); }
+    }
+
+    fn centered(c: Canvas.Canvas, title: string, size: int32, ink: int32) {
+        if (self.w < 6 * size || self.h < 7 * size) { return; }
+        const text = Canvas.Printable(title, self.w / (6 * size));
+        const width = (text.Len() as int32) * 6 * size;
+        c.Label(self.x + (self.w - width) / 2, self.y + (self.h - 7 * size) / 2, text, ink, size);
+    }
+
+    pub fn Button(c: Canvas.Canvas, title: string, primary: bool) {
+        if (primary) {
+            c.Rect(self.x, self.y, self.w, self.h, Text, 8);
+            self.centered(c, title, 2, Surface);
+        } else {
+            self.Card(c);
+            self.centered(c, title, 2, Text);
+        }
+    }
+
+    pub fn Badge(c: Canvas.Canvas, title: string) {
+        c.Rect(self.x, self.y, self.w, self.h, Accent, 8);
+        self.centered(c, title, 2, Surface);
+    }
+
+    pub fn Field(c: Canvas.Canvas, text: string, placeholder: string, focused: bool) {
+        if (self.w < 36 || self.h < 22) { return; }
+        var stroke = Border;
+        if (focused) { stroke = Accent; }
+        c.Rect(self.x, self.y, self.w, self.h, stroke, 9);
+        c.Rect(self.x+2, self.y+2, self.w-4, self.h-4, Surface, 7);
+        var value = text;
+        var ink = Text;
+        if (value == "") { value = placeholder; ink = Muted; }
+        c.Label(self.x + 12, self.y + (self.h - 14) / 2, Canvas.Printable(value, (self.w - 24) / 12), ink, 2);
+        if (focused) { c.Rect(self.x + self.w - 9, self.y + 8, 2, self.h - 16, Accent, 0); }
+    }
+
+    pub fn Nav(c: Canvas.Canvas, shortcut: string, title: string, selected: bool) {
+        if (self.w < 64 || self.h < 24) { return; }
+        if (selected) {
+            c.Rect(self.x, self.y, self.w, self.h, Highlight, 8);
+            c.Rect(self.x, self.y + 8, 4, self.h - 16, Accent, 0);
+        }
+        const top = self.y + (self.h - 14) / 2;
+        c.Label(self.x + 16, top, Canvas.Printable(shortcut, 2), Muted, 2);
+        c.Label(self.x + 46, top, Canvas.Printable(title, (self.w - 50) / 12), Text, 2);
+    }
+
+    pub fn Metric(c: Canvas.Canvas, name: string, value: string) {
+        self.Card(c);
+        if (self.w < 64 || self.h < 96) { return; }
+        c.Label(self.x + 24, self.y + 24, Canvas.Printable(name, (self.w - 48) / 12), Muted, 2);
+        c.Label(self.x + 24, self.y + 69, Canvas.Printable(value, (self.w - 48) / 18), Text, 3);
+    }
+
+    pub fn Link(c: Canvas.Canvas, name: string, value: string) {
+        self.Card(c);
+        if (self.w < 88 || self.h < 90) { return; }
+        const limit = (self.w - 84) / 12;
+        c.Label(self.x + 24, self.y + 24, Canvas.Printable(name, limit), Muted, 2);
+        c.Label(self.x + 24, self.y + 68, Canvas.Printable(value, limit), Text, 2);
+        c.Label(self.x + self.w - 52, self.y + (self.h - 14) / 2, ">", Text, 2);
+    }
+
+    pub fn Status(c: Canvas.Canvas, title: string, tone: int32) {
+        if (self.w < 40 || self.h < 14) { return; }
+        const top = self.y + (self.h - 14) / 2;
+        c.Rect(self.x, top + 1, 12, 12, tone, 6);
+        c.Label(self.x + 26, top, Canvas.Printable(title, (self.w - 26) / 12), Text, 2);
+    }
+
+    // Whole rows only. Ignore the unused bottom strip in hit tests too.
+    pub fn Row(index: int32, height: int32) -> Box {
+        if (height <= 0 || index < 0 || index >= self.h / height) { return Bounds(0, 0, 0, 0); }
+        return Bounds(self.x, self.y + index * height, self.w, height);
+    }
+
+    pub fn RowAt(px: int32, py: int32, height: int32) -> int32 {
+        return Controls.RowAt(self.x, self.y, self.w, self.h, px, py, height);
+    }
+
+    pub fn Item(c: Canvas.Canvas, number: string, title: string, marker: string, divider: bool) {
+        if (self.w < 120 || self.h < 18) { return; }
+        if (divider) { c.Rect(self.x + 16, self.y, self.w - 32, 1, Border, 0); }
+        const top = self.y + (self.h - 14) / 2;
+        c.Label(self.x + 20, top, Canvas.Printable(number, 5), Muted, 2);
+        var right = 24;
+        if (marker != "" && self.w >= 264 && self.h >= 36) {
+            Bounds(self.x + self.w - 148, self.y + (self.h - 34) / 2, 132, 34).Badge(c, marker);
+            right = 164;
+        }
+        c.Label(self.x + 92, top, Canvas.Printable(title, (self.w - 92 - right) / 12), Text, 2);
+    }
+}
+
+pub fn Bounds(x: int32, y: int32, w: int32, h: int32) -> Box {
+    if (x < -32768 || x > 32767 || y < -32768 || y > 32767 || w < 1 || h < 1 || w > 32768 || h > 32768) {
+        return new Box { x: 0, y: 0, w: 0, h: 0 };
+    }
+    return new Box { x: x, y: y, w: w, h: h };
+}
+
+// The host owns modal state and decides what confirmation means.
+pub class Dialog {
+    panel: Box;
+    cancel: Box;
+    confirm: Box;
+
+    pub fn Draw(c: Canvas.Canvas, question: string, negative: string, positive: string) {
+        const b = self.panel;
+        if (b.w == 0) { return; }
+        c.Rect(b.x, b.y, b.w, b.h, Text, 12);
+        c.Rect(b.x + 2, b.y + 2, b.w - 4, b.h - 4, Surface, 10);
+        Bounds(b.x + 16, b.y + 16, b.w - 32, self.cancel.y - b.y - 40).centered(c, question, 3, Text);
+        self.cancel.Button(c, negative, false);
+        self.confirm.Button(c, positive, true);
+    }
+}
+
+pub fn Confirmation(panel: Box) -> Dialog {
+    const none = Bounds(0, 0, 0, 0);
+    if (panel.w < 200 || panel.h < 144) {
+        return new Dialog { panel: none, cancel: none, confirm: none };
+    }
+    const margin = panel.w / 8;
+    const buttonWidth = (panel.w - 16) / 2 - margin;
+    const top = panel.y + panel.h * 56 / 100;
+    return new Dialog {
+        panel: Bounds(panel.x, panel.y, panel.w, panel.h),
+        cancel: Bounds(panel.x + margin, top, buttonWidth, 44),
+        confirm: Bounds(panel.x + panel.w - margin - buttonWidth, top, buttonWidth, 44)
+    };
+}
+
+pub fn Sidebar(c: Canvas.Canvas, width: int32, title: string, mark: string) {
+    if (width < 112 || width > c.width || c.height < 76) { return; }
+    c.Rect(0, 0, width, c.height, Surface, 0);
+    c.Rect(width-1, 0, 1, c.height, Border, 0);
+    c.Rect(22, 26, 44, 44, Text, 10);
+    c.Label(34, 34, Canvas.Printable(mark, 1), Surface, 4);
+    c.Label(82, 41, Canvas.Printable(title, (width-92)/12), Text, 2);
+}
+
+pub fn Heading(c: Canvas.Canvas, x: int32, y: int32, w: int32, title: string) {
+    if (w < 48) { return; }
+    c.Rect(x, y+7, 5, 30, Accent, 0);
+    c.Label(x+22, y+12, Canvas.Printable(title, (w-22)/18), Text, 3);
+}

@@ -7,3 +7,5 @@ entry = "src/Main.wang"
 Canvas = { path = "libraries/WangGUI-Canvas" }
 Controls = { path = "libraries/WangGUI-Controls" }
 NativeWindow = { path = "libraries/WangGUI-Window" }
+Style = { path = "libraries/WangGUI-Mono" }
+Charts = { path = "libraries/WangGUI-Charts" }

@@ -1,0 +1,28 @@
+// Offline render of the real desktop. Never opens a window or reads a profile.
+import "../src/Desktop.wang" as Desktop;
+import OperatingSystem;
+import FileSystem;
+import Png;
+import Checksum;
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() <= 1);
+    const ui = Desktop.Model("", "", "IP-CIDR,127.0.0.0/8,DIRECT\nMATCH,REJECT", 17780);
+    const c = ui.Draw();
+    // Compare palette-independent pixel indices to catch palette-only skins.
+    Io.Println(Checksum.crc32(c.pixels));
+    if (args.Len() == 0) { return; }
+    const rgba = Bytes.New(c.width * c.height * 4);
+    for i in 0..c.pixels.Len() {
+        const rgb = c.colors[c.pixels[i] as int32];
+        rgba[i*4] = rgb/65536;
+        rgba[i*4 + 1] = (rgb/256)%256;
+        rgba[i*4 + 2] = rgb%256;
+        rgba[i*4 + 3] = 255;
+    }
+    const encoded = Png.encode_rgba8(rgba, 0, c.width, c.height, c.width*4, 4000000);
+    Assert(encoded.ok);
+    const result = FileSystem.write_byte_buf_new_atomic_result(args.Get(0), encoded.data);
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+}

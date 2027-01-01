@@ -1,28 +1,43 @@
-import OperatingSystem;
 import "Gateway.wang" as Gateway;
 
-// Networking stays off the window thread, including DNS, handshakes and teardown.
-// Only immutable configuration and bounded channels cross the worker boundary.
-pub fn Run(text: string, choice: string, stop: Channel<int64>, stats: Channel<int64>) {
+pub const Stop: int64 = -1;
+pub const CloseAll: int64 = -2;
+
+// Two-slot, one producer channel. A periodic snapshot may only occupy the
+// first slot. Even if the window stops polling, the final flush cannot block.
+pub fn Updates() -> Channel<string> {
+    return Channel.Create(2);
+}
+
+fn Run(text: string, choice: string, commands: Channel<int64>, updates: Channel<string>) {
     const fields = choice.Split("\n");
     const proxy = Gateway.Prepare(text, fields[0], fields[1]);
     if (!proxy.Start()) {
-        OperatingSystem.stdio_write("stderr", proxy.error + "\n");
-        stats.Send(-1);
+        updates.Send("error:" + proxy.error);
         return;
     }
-    stats.Send(1);
-    while (stop.ReceiveOr(0) == 0 && proxy.Step(100)) {
-        if (stats.Len() == 0) {
-            stats.Send(proxy.streams.Len() as int64);
-            stats.Send(proxy.transferred);
+    proxy.monitor.Log("Listening on 127.0.0.1:" + ToString(proxy.config.listen));
+    updates.Send(proxy.monitor.Take(Time.NowMs()));
+    var next = Time.NowMs() + 120;
+    while (true) {
+        const op = commands.ReceiveOr(0);
+        if (op == Stop) { break; }
+        if (op == CloseAll) { proxy.DisconnectAll(); }
+        if (op > 0) { proxy.Disconnect(op); }
+        const now = Time.NowMs();
+        if ((op != 0 || now >= next || next - now > 120) && updates.Len() == 0) {
+            updates.Send(proxy.monitor.Take(now));
+            next = now + 120;
         }
+        if (!proxy.Step(40)) { break; }
     }
     proxy.Close();
+    if (proxy.error != "") { proxy.monitor.Log(proxy.error); }
+    proxy.monitor.Log("Listener stopped");
+    updates.Send(proxy.monitor.Take(Time.NowMs()));
 }
 
-// Task.Launch accepts four arguments. Profile rejects line breaks in names,
-// so the validated node and resolver can safely share one immutable argument.
-pub fn Launch(text: string, node: string, dns: string, stop: Channel<int64>, stats: Channel<int64>) -> Task {
-    return Task.Launch(Run, text, node + "\n" + dns, stop, stats);
+// Only validated, single-line names and resolver addresses can enter choice.
+pub fn Launch(text: string, node: string, dns: string, commands: Channel<int64>, updates: Channel<string>) -> Task {
+    return Task.Launch(Run, text, node + "\n" + dns, commands, updates);
 }

@@ -1,0 +1,9 @@
+[package]
+name = "WangGUI-Retro"
+version = "0.1.0"
+entry = "src/Retro.wang"
+description = "Square beveled desk controls and inset panels for a Wang indexed canvas"
+
+[dependencies]
+Canvas = { path = "../WangGUI-Canvas" }
+Controls = { path = "../WangGUI-Controls" }

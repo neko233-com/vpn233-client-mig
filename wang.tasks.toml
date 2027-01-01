@@ -9,6 +9,8 @@ cmds = [
     "wang format --check examples/WidgetGallery",
     "wang check examples/WidgetGallery/src/Window.wang",
     "wang run examples/WidgetGallery",
+    "wang run examples/WidgetGallery/Retro",
+    "wang check editions/Retro",
     "wang check .",
     "wang check src/Window.wang",
     "wang test . --strict --quiet",
@@ -29,3 +31,16 @@ cmds = ["pwsh -NoProfile -File scripts/check-kiri.ps1"]
 [tasks.gallery]
 desc = "Build the independent Windows control gallery"
 cmds = ["wang build-bin examples/WidgetGallery/src/Window.wang --target windows -o build/gallery"]
+
+[tasks.retro]
+desc = "Build the same desktop against WangGUI-Retro only"
+cmds = ["wang build-bin editions/Retro --target windows -o build/retro"]
+
+[tasks.windows-smoke]
+desc = "Commit six real window frames in each edition (Windows x64 only)"
+cmds = [
+    "wang build-bin tests/WindowSmoke.wang -o build/window-smoke",
+    "pwsh -NoProfile -Command ./build/window-smoke/vpn233.exe",
+    "wang build-bin editions/RetroSmoke -o build/retro-smoke",
+    "pwsh -NoProfile -Command ./build/retro-smoke/vpn233-retro.exe",
+]

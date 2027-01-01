@@ -14,7 +14,8 @@
       "id": "L01",
       "name": "desktop",
       "owns": [
-        "src/Desktop.wang"
+        "src/Desktop.wang",
+        "src/SessionViews.wang"
       ],
       "mode": "write"
     },
@@ -43,10 +44,34 @@
       "mode": "write"
     },
     {
+      "id": "L05",
+      "name": "WangGUI-Mono",
+      "owns": [
+        "libraries/WangGUI-Mono/"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L06",
+      "name": "WangGUI-Retro",
+      "owns": [
+        "libraries/WangGUI-Retro/"
+      ],
+      "mode": "write"
+    },
+    {
       "id": "L07",
       "name": "rules",
       "owns": [
         "src/Rules.wang"
+      ],
+      "mode": "write"
+    },
+    {
+      "id": "L08",
+      "name": "WangGUI-Charts",
+      "owns": [
+        "libraries/WangGUI-Charts/"
       ],
       "mode": "write"
     },
@@ -63,7 +88,8 @@
       "name": "gateway",
       "owns": [
         "src/Gateway.wang",
-        "src/Worker.wang"
+        "src/Worker.wang",
+        "src/Monitor.wang"
       ],
       "mode": "write"
     },
@@ -122,7 +148,8 @@
         "Taskfile.yml",
         "wang.toml",
         "wang.tasks.toml",
-        "scripts/"
+        "scripts/",
+        "editions/"
       ],
       "mode": "write"
     },

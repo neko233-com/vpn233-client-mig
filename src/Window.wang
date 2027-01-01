@@ -5,29 +5,36 @@ import "Input.wang" as Input;
 import "Worker.wang" as Worker;
 
 fn active(ui: Desktop.Session, opt: Input.Options) -> string {
-    const stop: Channel<int64> = Channel.Create(1);
-    const stats: Channel<int64> = Channel.Create(3);
-    const worker = Worker.Launch(opt.text, ui.Selected(), opt.resolver, stop, stats);
+    const commands: Channel<int64> = Channel.Create(16);
+    const updates = Worker.Updates();
+    const worker = Worker.Launch(opt.text, ui.Selected(), opt.resolver, commands, updates);
     var command = "";
     var started = false;
-    var connections: int64 = 0;
-    var total: int64 = 0;
     while (command == "") {
-        if (!started && stats.Len() > 0) {
-            if (stats.Receive() < 0) { command = "failed"; break; }
-            started = true;
+        while (updates.Len() > 0) {
+            const packet = updates.Receive();
+            if (packet.StartsWith("error:")) {
+                ui.monitor.data.Log(packet);
+                command = "failed";
+                break;
+            }
+            if (!started) { ui.Begin(); started = true; }
+            ui.Update(packet);
         }
-        if (stats.Len() >= 2) {
-            connections = stats.Receive();
-            total = stats.Receive();
-        }
-        if (worker.IsDone()) { command = "failed"; break; }
-        command = ui.Tick(started, connections, total);
+        if (command != "" || worker.IsDone()) { command = "failed"; break; }
+        command = ui.Tick(started);
         if (command == "start") { command = ""; }
+        if (ui.monitor.request != 0 && commands.Len() < 15) {
+            commands.Send(ui.monitor.TakeRequest());
+        }
         Time.SleepMs(16);
     }
-    stop.Send(1);
+    // The last slot is reserved for Stop. The worker has room to publish
+    // final byte counts even if the window no longer consumes snapshots.
+    if (!worker.IsDone()) { commands.Send(Worker.Stop); }
     if (!worker.Join()) { return "error"; }
+    while (updates.Len() > 0) { ui.Update(updates.Receive()); }
+    ui.monitor.TakeRequest();
     return command;
 }
 
@@ -57,7 +64,7 @@ fn window(opt: Input.Options) {
     const ui = Desktop.Open(cfg.names, cfg.name, cfg.rules, cfg.listen, true);
     if (!ui.Available()) { Input.Fail("native window unavailable"); return; }
     while (true) {
-        var command = ui.Tick(false, 0, 0);
+        var command = ui.Tick(false);
         if (command == "start") { command = active(ui, opt); }
         if (command == "failed") { ui.Failed(); }
         if (command == "close" || command == "error") { break; }

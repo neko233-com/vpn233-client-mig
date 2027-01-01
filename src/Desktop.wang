@@ -1,6 +1,8 @@
 import Canvas;
-import Controls as UI;
+import Controls;
+import Style as UI;
 import NativeWindow;
+import "SessionViews.wang" as Views;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
@@ -22,14 +24,32 @@ fn action(running: bool) -> string {
     return "start";
 }
 
-fn amount(n: int64) -> string {
-    if (n < 1024) { return ToString(n)+" B"; }
-    if (n < 1048576) { return ToString(n/1024)+" KiB"; }
-    if (n < 1073741824) { return ToString(n/1048576)+" MiB"; }
-    return ToString(n/1073741824)+" GiB";
-}
-
 pub class Session {
+    monitor: Views.Panel;
+
+    pub fn Begin() {
+        self.monitor = Views.New();
+        self.dirty = true;
+    }
+
+    pub fn Update(packet: string) {
+        const logs = self.monitor.data.logs.Len();
+        const before = self.monitor.data.live.Len();
+        const count = self.monitor.series.Count();
+        self.monitor.Apply(packet);
+        if (self.monitor.Modal()) {
+            if (self.page == 3 && before > 0 && (self.monitor.data.now >= self.refresh || before != self.monitor.data.live.Len())) {
+                self.dirty = true;
+            }
+            return;
+        }
+        if (self.page == 3 && (before > 0 || self.monitor.data.live.Len() > 0 || self.monitor.data.logs.Len() != logs || logs == 800)) {
+            self.dirty = true;
+        }
+        if (self.page == 4 && (count != self.monitor.series.Count() || self.monitor.data.now >= self.refresh)) { self.dirty = true; }
+        if (self.page == 5 && (logs != self.monitor.data.logs.Len() || logs == 800)) { self.dirty = true; }
+    }
+
     handle: int64;
     cursor: int64;
     names: [string];
@@ -40,7 +60,7 @@ pub class Session {
     offset: int32;
     dirty: bool;
     closing: bool;
-    pointer: UI.Pointer;
+    pointer: Controls.Pointer;
     active: int64;
     sent: int64;
     running: bool;
@@ -76,13 +96,18 @@ pub class Session {
             if (dialog.confirm.Contains(x, y)) { return 9; }
             return 0;
         }
-        for i in 0..3 {
-            if (nav(i).Contains(x, y)) { return i + 1; }
+        if ((self.page == 3 || self.page == 5) && self.monitor.Modal()) { return self.monitor.Hit(x, y); }
+        for i in 0..6 {
+            if (nav(i).Contains(x, y)) { return i + 21; }
         }
+        if (self.page == 3 || self.page == 5) { return self.monitor.Hit(x, y); }
+        if (self.page == 4) { return 0; }
         if (self.page == 0) {
             if (toggle().Contains(x, y)) { return 4; }
-            if (nodes().Contains(x, y)) { return 2; }
-            if (policy().Contains(x, y)) { return 3; }
+            if (nodes().Contains(x, y)) { return 22; }
+            if (policy().Contains(x, y)) { return 23; }
+            if (UI.Bounds(240,236,360,130).Contains(x,y)) { return 24; }
+            if (UI.Bounds(616,236,360,130).Contains(x,y)) { return 25; }
         } else {
             if (previous().Contains(x, y)) { return 5; }
             if (nextPage().Contains(x, y)) { return 6; }
@@ -103,8 +128,10 @@ pub class Session {
             if (id == 8) { self.closing = false; }
             return "";
         }
-        if (id <= 3) {
-            self.page = id-1;
+        if (id >= 100) { self.monitor.Choose(id); return ""; }
+        if (id >= 21 && id <= 26) {
+            self.page = id-21;
+            self.monitor.Select(self.page == 5);
             self.offset = 0;
         } else if (id == 4) {
             self.failed = false;
@@ -120,12 +147,16 @@ pub class Session {
     }
 
     fn key(vk: int32) -> string {
+        if (!self.closing && (self.page == 3 || self.page == 5) && self.monitor.Key(vk)) {
+            self.dirty = true;
+            return "";
+        }
         if (vk == 27) { return self.choose(8); }
         if (self.closing) {
             if (vk == 13) { return "close"; }
             return "";
         }
-        if (vk >= 49 && vk <= 51) { return self.choose(vk-48); }
+        if (vk >= 49 && vk <= 54) { return self.choose(21 + vk-49); }
         if (vk == 13 && self.page == 0) { return self.choose(4); }
         if (self.page != 0 && vk == 33) { return self.choose(5); }
         if (self.page != 0 && vk == 34) { return self.choose(6); }
@@ -146,12 +177,24 @@ pub class Session {
                 self.dirty = true;
             } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
                 command = self.key(event.key);
+            } else if (event.kind == NativeWindow.TextInput && !self.closing && (self.page == 3 || self.page == 5)) {
+                if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
             } else if (event.kind == NativeWindow.Scroll && self.page != 0 && !self.closing) {
+                if (self.page == 3 || self.page == 5) {
+                    if (event.scrollY != 0) {
+                        var direction = 1;
+                        if (event.scrollY < 0) { direction = -1; }
+                        self.monitor.Page(direction);
+                        self.dirty = true;
+                    }
+                    continue;
+                }
                 if (event.scrollY > 0) { self.choose(6); }
                 if (event.scrollY < 0) { self.choose(5); }
             } else if ((event.kind == NativeWindow.Down || event.kind == NativeWindow.Up) && event.primary) {
                 const id = self.hit(event.x, event.y);
                 if (event.kind == NativeWindow.Down) {
+                    self.monitor.Capture(id);
                     self.pointer.Down(id);
                 } else {
                     if (self.pointer.Released(id) && command == "") { command = self.choose(id); }
@@ -176,7 +219,7 @@ pub class Session {
         c.Label(264, 168, "127.0.0.1:" + ToString(self.listen), UI.Muted, 2);
         toggle().Button(c, title, true);
         UI.Bounds(240, 236, 360, 130).Metric(c, "Active connections", ToString(self.active));
-        UI.Bounds(616, 236, 360, 130).Metric(c, "Transferred", amount(self.sent));
+        UI.Bounds(616, 236, 360, 130).Metric(c, "Transferred", Views.Amount(self.sent));
         var name = self.selected;
         if (name == "") { name = "None configured"; }
         nodes().Link(c, "Upstream", name);
@@ -209,27 +252,27 @@ pub class Session {
         nextPage().Button(c, "Next", false);
     }
 
-    fn draw() -> Canvas.Canvas {
-        const c = Canvas.New(WIDTH, HEIGHT);
-        c.Rect(0, 0, 216, HEIGHT, UI.Surface, 0);
-        c.Rect(215, 0, 1, HEIGHT, UI.Border, 0);
-        c.Rect(22, 26, 44, 44, UI.Text, 10);
-        c.Label(34, 34, "V", UI.Surface, 4);
-        c.Label(82, 41, "VPN233", UI.Text, 2);
-        const labels = ["Overview", "Nodes", "Rules"];
-        c.Rect(240, 31, 5, 30, UI.Accent, 0);
-        c.Label(262, 36, labels[self.page], UI.Text, 3);
+    pub fn Draw() -> Canvas.Canvas {
+        const c = UI.New(WIDTH, HEIGHT);
+        UI.Sidebar(c, 216, "VPN233", "V");
+        const labels = ["Overview", "Nodes", "Rules", "Connections", "Traffic", "Logs"];
+        UI.Heading(c, 240, 24, 736, labels[self.page]);
         for i in 0..labels.Len() {
             nav(i).Nav(c, ToString(i + 1), labels[i], i == self.page);
         }
         c.Label(24, 566, "LOCAL ONLY", UI.Muted, 2);
         c.Label(24, 604, "HTTP / SOCKS5", UI.Muted, 2);
-        if (self.page == 0) { self.home(c); } else { self.table(c); }
+        if (self.page == 0) { self.home(c); }
+        else if (self.page == 4) { self.monitor.Traffic(c); }
+        else if (self.page == 3 || self.page == 5) { self.monitor.Draw(c); }
+        else { self.table(c); }
         if (self.closing) { exitDialog().Draw(c, "Exit VPN233?", "Cancel", "Exit"); }
         return c;
     }
 
-    pub fn Tick(running: bool, active: int64, transferred: int64) -> string {
+    pub fn Tick(running: bool) -> string {
+        const active = self.monitor.data.live.Len() as int64;
+        const transferred = self.monitor.data.up + self.monitor.data.down;
         const frame = NativeWindow.Poll(self.handle, self.cursor);
         if (!frame.ok) { return "error"; }
         self.cursor = frame.cursor;
@@ -245,30 +288,30 @@ pub class Session {
             self.active = active;
             self.sent = transferred;
             self.refresh = now + 500;
-            if (!frame.Present(self.draw())) { return "error"; }
+            if (!frame.Present(self.Draw())) { return "error"; }
             self.dirty = false;
         }
         return command;
     }
 }
 
-fn model(names: string, selected: string, rules: string, listen: int64) -> Session {
+pub fn Model(names: string, selected: string, rules: string, listen: int64) -> Session {
     return new Session {
-        handle:0, cursor:0, names:names.Split("\n"), selected:selected, rules:rules.Split("\n"),
-        listen:listen, page:0, offset:0, dirty:true, closing:false, pointer:UI.NewPointer(),
+        monitor: Views.New(), handle:0, cursor:0, names:names.Split("\n"), selected:selected, rules:rules.Split("\n"),
+        listen:listen, page:0, offset:0, dirty:true, closing:false, pointer:Controls.NewPointer(),
         active:0, sent:0, running:false, failed:false, refresh:0
     };
 }
 
 pub fn Open(names: string, selected: string, rules: string, listen: int64, interactive: bool) -> Session {
-    const session = model(names, selected, rules, listen);
+    const session = Model(names, selected, rules, listen);
     session.handle = NativeWindow.Open(WIDTH, HEIGHT, "VPN233", interactive);
     return session;
 }
 
 @Test
 fn Navigation() {
-    const s = model("Paris\n东京","Paris","MATCH,PROXY",7770);
+    const s = Model("Paris\n东京","Paris","MATCH,PROXY",7770);
     Assert(!s.Available());
     s.Failed();
     Assert(s.failed);
@@ -294,7 +337,7 @@ fn Navigation() {
 
 @Test
 fn PagingAndModalBounds() {
-    const s = model("a\nb\nc\nd\ne\nf\ng\nh\ni", "a", "MATCH,PROXY", 7770);
+    const s = Model("a\nb\nc\nd\ne\nf\ng\nh\ni", "a", "MATCH,PROXY", 7770);
     AssertEq(s.hit(948, 150), 0);
     s.key(50);
     s.choose(s.hit(861, 581));

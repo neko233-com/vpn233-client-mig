@@ -1,4 +1,5 @@
 import Binary;
+import Utf8;
 import Canvas;
 
 // All operations on a window must run on its owner thread. A zero handle
@@ -42,6 +43,7 @@ pub const Down: int32 = 2;
 pub const Up: int32 = 3;
 pub const Scroll: int32 = 4;
 pub const KeyDown: int32 = 5;
+pub const TextInput: int32 = 7;
 pub const CloseRequest: int32 = 12;
 
 pub class Event {
@@ -52,6 +54,7 @@ pub class Event {
     primary: bool;
     key: int32;
     scrollY: int32;
+    text: string;
 }
 
 // Exclude pointer coordinates outside the physical client rectangle before
@@ -80,7 +83,7 @@ pub class Frame {
     }
 
     pub fn EventAt(index: int32, logicalWidth: int32, logicalHeight: int32) -> Event {
-        const event = new Event {kind:0, flags:0, x:-1, y:-1, primary:false, key:0, scrollY:0};
+        const event = new Event {kind:0, flags:0, x:-1, y:-1, primary:false, key:0, scrollY:0, text:""};
         if (index < 0 || index >= self.Count()) { return event; }
         const at = 48 + index * 64;
         event.kind = self.packet[at] as int32;
@@ -91,6 +94,11 @@ pub class Frame {
             event.y = coordinate(Binary.read_signed_le(self.packet, at+28, 4), self.height, logicalHeight);
         } else if (event.kind == KeyDown) {
             event.key = Binary.read_le(self.packet, at+36, 4) as int32;
+        } else if (event.kind == TextInput) {
+            const start = 48 + self.Count()*64 + (Binary.read_le(self.packet, at+48, 4) as int32);
+            const n = Binary.read_le(self.packet, at+52, 4) as int32;
+            const raw = self.packet.Slice(start, start+n);
+            if (Utf8.valid(raw)) { event.text = raw.AsString(); }
         } else if (event.kind == Scroll) {
             event.scrollY = Binary.read_signed_le(self.packet, at+36, 4) as int32;
         }
@@ -280,6 +288,9 @@ fn WindowEventBounds() {
     packet[48] = KeyDown;
     packet[84] = 13;
     AssertEq(snapshot(7, 0, packet, view).EventAt(0, 400, 200).key, 13);
+    packet[48] = TextInput;
+    packet[112] = 55;
+    AssertEq(snapshot(7, 0, packet, view).EventAt(0, 400, 200).text, "7");
     packet[100] = 2;
     Assert(!validPacket(packet, 7, 0));
     packet[100] = 1;

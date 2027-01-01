@@ -18,7 +18,7 @@ wang task desktop
 .\build\desktop\vpn233.exe examples/chain.yaml
 ```
 
-桌面入口为 Windows x64 原生窗口。按 1/2/3 查看概览、节点、规则，停用后可选节点，首页按 Enter 启停，退出需确认。显示活动连接数与累计转发字节数。无参数启动时只允许到回环 IPv4 的连接，仍需手动启动。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
+桌面入口为 Windows x64 原生窗口。按 1–6 查看概览、节点、规则、连接、流量和日志，停用后可选节点，首页按 Enter 启停，退出需确认。点击概览统计卡可进入连接和流量页。无参数启动时只允许到回环 IPv4 的连接，仍需手动启动。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
 
 命令行程序在 `build/cli/`。例如，开两个终端运行以下命令，第二个代理经第一个代理转发，两者都只监听本机：
 
@@ -37,20 +37,28 @@ wang run . -- serve examples/chain.yaml --node local-socks
 - 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
 - 暂不支持远程订阅、加密节点协议、普通 HTTP 正向代理、UDP 转发、TUN、系统代理切换、托盘、签名更新及旧版完整页面。尚未验证 macOS 或 Linux 桌面。不要用开发版替换正式安装。
 
-## WangGUI 组件库
+## 会话监控
 
-桌面端使用三个自研的本地源码包。命令行不引入 UI。按需复制整个包目录，在消费项目的 `wang.toml` 中声明相对路径即可，不需要联网取包或启动代理。
+- 连接页按目标、协议、规则和路由筛选。点击行看上下行字节、采样速率和时间；确认后按稳定 ID 关闭单条，也可确认关闭所有已建立隧道（包括过滤后未显示的连接）。不会关掉监听器。暂不提供操作系统进程归属。
+- 最近 300 条关闭记录和 800 条诊断日志只保存在内存，停止代理后仍可查看，下一次成功启动时重置。日志提供搜索、详情和清空；不记录转发内容。点击过滤框输入，Enter 失焦，Esc 清空；PgUp / PgDn 翻页。
+- 流量页按实际写入量分别统计上传和下载，用相邻累计值与经过时间计算速率，保留最近两分钟内最多 120 个样本。没有样本不会填演示曲线。
 
-| 包 | 功能 | 本地依赖 |
+## WangGUI：一种风格一个框架
+
+参考 [Awesome MyGo UI 目录](https://awesomemygo.dev/ui) 的组件库组织方式。这里的框架使用独立 Wang 源码，不加载 MyGo、Go 或第三方界面库。两个版本共用业务入口，按清单中的 `Style` 依赖选择一个框架，另一个框架不会被链接。命令行版不引入任何 UI 包。
+
+| 风格框架 | 独立绘制 | Windows x64 构建 |
 | --- | --- | --- |
-| [WangGUI-Canvas](libraries/WangGUI-Canvas/README.md) | 索引色画布、裁切、圆角、文字与主题 | 无 |
-| [WangGUI-Controls](libraries/WangGUI-Controls/README.md) | 按钮、导航、指标卡、状态、列表、弹窗和点击判定 | Canvas |
-| [WangGUI-Window](libraries/WangGUI-Window/README.md) | 原生窗口、输入事件、逻辑坐标和缩放提交 | Canvas |
+| [WangGUI-Mono](libraries/WangGUI-Mono/README.md) | 圆角卡片、蓝色选中边、主次按钮 | `wang task desktop` → `build/desktop/vpn233.exe` |
+| [WangGUI-Retro](libraries/WangGUI-Retro/README.md) | 双层浮雕边、内凹仪表、方形状态灯、条纹页头 | `wang task retro` → `build/retro/vpn233-retro.exe` |
 
-[独立计数器](examples/WidgetGallery/)不依赖客户端代码。可在仓库根目录运行：
+共用底层包：[Canvas](libraries/WangGUI-Canvas/README.md) 画布和字形、[Controls](libraries/WangGUI-Controls/README.md) 命中与输入、[Window](libraries/WangGUI-Window/README.md) 原生事件和提交、[Charts](libraries/WangGUI-Charts/README.md) 速率采样与曲线。复制所需包目录并保留相对层级即可离线复用。原 Controls 0.1 的绘图 API 已迁移至 Mono。
+
+[独立计数器](examples/WidgetGallery/)与 VPN233 使用相同风格接口，不引用网络或客户端模块。可在仓库根目录运行：
 
 ```powershell
-wang run examples/WidgetGallery       # 无头演练：点击、绘图、模态确认
+wang run examples/WidgetGallery       # Mono 无头交互测试
+wang run examples/WidgetGallery/Retro # Retro 运行同一段代码
 wang task gallery                     # 构建 Windows x64 示例
 .\build\gallery\widget-gallery.exe
 ```
@@ -62,13 +70,12 @@ wang task kiri
 openspec validate --all --strict --concurrency 32
 ```
 
-Kiri 使用 PowerShell 7.3+ 和预先可用的 Alpine 3.20 镜像；首次准备时获取并核验固定的 Linux Wang 工具链。执行时容器禁用外网、只读挂载源码和测试目录，不挂载真实用户配置。校验格式、类型、所有权、VM/WBC/原生测试和 Linux 原生进程间的真实回环通信，包含本地 DNS 响应、两种上游、拒绝不回落、半关闭和并发转发；交叉构建 Windows 入口和窗口测试。可用 `pwsh -File scripts/check-kiri.ps1 -SmokeOnly` 单独验证网络链路。
+Kiri 使用 PowerShell 7.3+ 和预先可用的 Alpine 3.20 镜像；首次准备时获取并核验固定的 Linux Wang 工具链。执行时容器禁用外网、只读挂载源码和测试目录，不挂载真实用户配置。校验格式、类型、所有权、VM/WBC/原生测试和 Linux 原生进程间的真实回环通信，包含本地 DNS 响应、两种上游、拒绝不回落、半关闭和并发转发；交叉构建两套 Windows 程序，检查实际加载的风格模块，并在调色前比较首页像素索引，防止退化成单纯换色。可用 `pwsh -File scripts/check-kiri.ps1 -SmokeOnly` 单独验证网络链路。
 
 Windows 窗口必须另在 Windows x64 验证：
 
 ```powershell
-wang build-bin tests/WindowSmoke.wang -o build/window-smoke
-.\build\window-smoke\vpn233.exe
+wang task windows-smoke    # 两套框架分别提交六页原生窗口帧
 ```
 
 工作流仅验证开发版，不生成安装器、发布标签或替换正式版。迁移待办见 [OpenSpec](openspec/changes/rewrite-wang-native/tasks.md)。

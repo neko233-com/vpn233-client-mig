@@ -1,6 +1,6 @@
 # VPN233 DESIGN.md
 
-> Wang 开发版：业务视图在 `src/Desktop.wang`，调色板和绘图在 `libraries/WangGUI-Canvas`，通用控件和命中区域在 `libraries/WangGUI-Controls`，原生窗口适配在 `libraries/WangGUI-Window`，窗口事件循环在 `src/Window.wang`。概览、节点和规则三页共享 1000×660 逻辑画布、调色板与键盘交互，真实连接和累计字节通过有界通道更新。其余页面为迁移目标。
+> Wang 开发版：`src/Desktop.wang` 和 `src/SessionViews.wang` 定义业务视图，同一套逻辑在编译时只选择一个风格框架。WangGUI-Mono 为默认简洁风，WangGUI-Retro 为独立方角浮雕风。控件绘制、色板和桌面外壳属于风格包，画布、输入、图表和窗口作为共享机制。概览、节点、规则、连接、流量和日志六页共用 1000×660 逻辑画布。
 >
 > 以下是 v0.9.35 历史设计基线，不是开发版已实现的功能列表。
 > 唯一实现源：`internal/ui/theme.go`、`internal/ui/widgets.go`、`internal/ui/ui.go`、`internal/ui/layout.go`。

@@ -1,0 +1,400 @@
+import Canvas;
+import Charts;
+import Controls;
+import Style as UI;
+import "Monitor.wang" as Monitor;
+
+const SIZE = 8;
+const ACTIVE = 0;
+const HISTORY = 1;
+const LOGS = 2;
+const FIRST = 110;
+
+fn tab(index: int32) -> UI.Box { return UI.Bounds(240 + index*156, 92, 148, 42); }
+fn query(logs: bool) -> UI.Box {
+    if (logs) { return UI.Bounds(240, 92, 560, 42); }
+    return UI.Bounds(556, 92, 244, 42);
+}
+fn bulk() -> UI.Box { return UI.Bounds(812, 92, 164, 42); }
+fn table() -> UI.Box { return UI.Bounds(240, 150, 736, SIZE*50); }
+fn previous() -> UI.Box { return UI.Bounds(680, 570, 132, 48); }
+fn next() -> UI.Box { return UI.Bounds(828, 570, 148, 48); }
+fn confirm() -> UI.Dialog { return UI.Confirmation(UI.Bounds(328, 225, 560, 202)); }
+fn dismiss() -> UI.Box { return UI.Bounds(264, 568, 160, 44); }
+fn disconnect() -> UI.Box { return UI.Bounds(744, 568, 208, 44); }
+
+pub fn Amount(n: int64) -> string {
+    if (n < 1024) { return ToString(n)+" B"; }
+    if (n < 1048576) { return ToString(n/1024)+" KiB"; }
+    if (n < 1073741824) { return ToString(n/1048576)+" MiB"; }
+    return ToString(n/1073741824)+" GiB";
+}
+
+fn pad(n: int64) -> string {
+    if (n < 10) { return "0" + ToString(n); }
+    return ToString(n);
+}
+
+fn utc(ms: int64) -> string {
+    const s = ms / 1000;
+    return pad(s/3600%24) + ":" + pad(s/60%60) + ":" + pad(s%60) + " UTC";
+}
+
+fn detail(item: Monitor.Record, now: int64) -> string {
+    var end = item.ended;
+    var status = "Active";
+    if (end == 0) {
+        end = now;
+        status = "Up " + Amount(item.upRate) + "/s  Down " + Amount(item.downRate) + "/s";
+    }
+    else { status = "Closed " + utc(end); }
+    return "#{item.id}  {item.kind}  {status}\n" + item.target +
+    "\nRoute: " + item.route + "\nRule: " + item.rule + "\nStart: " + utc(item.started) +
+    "    Duration: " + ToString((end-item.started)/1000) + " s" +
+    "\nUpload: {item.up} B    Download: {item.down} B";
+}
+
+pub class Panel {
+    data: Monitor.Tracker;
+    series: Charts.Series;
+    filter: Controls.Filter;
+    mode: int32;
+    offset: int32;
+    // IDs and text owned by the painted rows, not by a newer network snapshot.
+    private keys: List<int64>;
+    private details: List<string>;
+    private pressed: string;
+    private selected: int64;
+    private description: string;
+    private line: int32;
+    private asking: string;
+    request: int64;
+
+    pub fn TakeRequest() -> int64 {
+        const value = self.request;
+        self.request = 0;
+        return value;
+    }
+
+    pub fn Select(logs: bool) {
+        self.mode = ACTIVE;
+        if (logs) { self.mode = LOGS; }
+        self.filter.Focus(false);
+        self.filter.Clear();
+        self.offset = 0;
+        self.line = 0;
+        self.description = "";
+        self.asking = "";
+        self.pressed = "";
+        self.selected = 0;
+        self.keys.Clear();
+        self.details.Clear();
+    }
+
+    pub fn Apply(packet: string) {
+        self.data.Apply(packet);
+        self.series.Sample(self.data.now, self.data.up, self.data.down);
+        if (self.selected <= 0) { return; }
+        for i in 0..self.data.live.Len() {
+            const item = self.data.live.Get(i);
+            if (item.id == self.selected) {
+                self.description = detail(item, self.data.now);
+                return;
+            }
+        }
+        // A selected row may naturally end while a confirmation is open.
+        // Dismiss the question; it must never turn into a bulk operation.
+        self.asking = "";
+        self.description = "This connection has ended.";
+        for i in 0..self.data.closed.Len() {
+            const item = self.data.closed.Get(i);
+            if (item.id == self.selected) { self.description = detail(item, self.data.now); }
+        }
+        self.selected = 0;
+    }
+
+    pub fn Modal() -> bool { return self.description != "" || self.asking != ""; }
+
+    pub fn Hit(x: int32, y: int32) -> int32 {
+        if (self.asking != "") {
+            const dialog = confirm();
+            if (dialog.cancel.Contains(x,y)) { return 106; }
+            if (dialog.confirm.Contains(x,y)) { return 107; }
+            return 0;
+        }
+        if (self.description != "") {
+            if (dismiss().Contains(x,y)) { return 106; }
+            if (self.selected > 0 && disconnect().Contains(x,y)) { return 108; }
+            return 0;
+        }
+        if (self.mode != LOGS) {
+            if (tab(0).Contains(x,y)) { return 100; }
+            if (tab(1).Contains(x,y)) { return 101; }
+        }
+        if (query(self.mode == LOGS).Contains(x,y)) { return 102; }
+        if (bulk().Contains(x,y)) { return 103; }
+        if (previous().Contains(x,y)) { return 104; }
+        if (next().Contains(x,y)) { return 105; }
+        const i = table().RowAt(x,y,50);
+        if (i >= 0 && i < self.keys.Len()) { return FIRST + i; }
+        return 0;
+    }
+
+    pub fn Capture(id: int32) {
+        self.pressed = "";
+        if (id >= FIRST && id-FIRST < self.details.Len()) {
+            self.pressed = self.details.Get(id-FIRST).Split("\n")[0];
+        }
+    }
+
+    pub fn Page(direction: int32) {
+        if (self.asking != "") { return; }
+        if (self.description != "") {
+            self.line += 8*direction;
+            if (self.line < 0) { self.line = 0; }
+            return;
+        }
+        if (direction < 0 && self.offset >= SIZE) { self.offset -= SIZE; }
+        if (direction > 0 && self.keys.Len() == SIZE) { self.offset += SIZE; }
+    }
+
+    pub fn Choose(id: int32) {
+        self.filter.Focus(id == 102);
+        if (self.asking != "") {
+            if (id == 107) {
+                if (self.selected > 0) { self.request = self.selected; }
+                else if (self.mode == ACTIVE) { self.request = -2; }
+                else if (self.mode == HISTORY) { self.data.closed.Clear(); }
+                else { self.data.logs.Clear(); }
+                self.description = "";
+                self.selected = 0;
+            }
+            self.asking = "";
+            return;
+        }
+        if (id == 106) { self.description = ""; self.selected = 0; return; }
+        if (id == 108 && self.selected > 0) { self.asking = "Close this connection?"; return; }
+        if (self.Modal()) { return; }
+        if (id == 100 || id == 101) { self.mode = id - 100; self.offset = 0; }
+        if (id == 103) {
+            if (self.mode == ACTIVE && self.data.live.Len() > 0) { self.asking = "Close all connections?"; }
+            if (self.mode == HISTORY && self.data.closed.Len() > 0) { self.asking = "Clear closed history?"; }
+            if (self.mode == LOGS && self.data.logs.Len() > 0) { self.asking = "Clear all logs?"; }
+        }
+        if (id == 104) { self.Page(-1); }
+        if (id == 105) { self.Page(1); }
+        if (id >= FIRST && id-FIRST < self.details.Len()) {
+            const text = self.details.Get(id-FIRST);
+            if (text.Split("\n")[0] != self.pressed) { return; }
+            self.description = text;
+            self.selected = self.keys.Get(id-FIRST);
+            self.line = 0;
+        }
+    }
+
+    pub fn Key(vk: int32) -> bool {
+        if (self.Modal()) {
+            if (vk == 27) { self.Choose(106); }
+            if (vk == 13 && self.asking != "") { self.Choose(107); }
+            if (vk == 33) { self.Page(-1); }
+            if (vk == 34) { self.Page(1); }
+            return true;
+        }
+        if (self.filter.focused) { self.filter.Key(vk); self.offset = 0; return true; }
+        if (vk == 33) { self.Page(-1); return true; }
+        if (vk == 34) { self.Page(1); return true; }
+        return false;
+    }
+
+    fn matches() -> List<int32> {
+        const found: List<int32> = List.New();
+        if (self.mode == LOGS) {
+            for i in 0..self.data.logs.Len() {
+                const index = self.data.logs.Len()-1-i;
+                if (self.filter.Matches(self.data.logs.Get(index))) { found.Push(index); }
+            }
+        } else {
+            var records = self.data.live;
+            if (self.mode == HISTORY) { records = self.data.closed; }
+            for i in 0..records.Len() {
+                const index = records.Len()-1-i;
+                const item = records.Get(index);
+                if (self.filter.text == "" || self.filter.Matches(item.target+" "+item.kind+" "+item.rule+" "+item.route)) {
+                    found.Push(index);
+                }
+            }
+        }
+        return found;
+    }
+
+    fn showDetail(c: Canvas.Canvas) {
+        UI.Bounds(240, 92, 736, 540).Card(c);
+        const lines: List<string> = List.New();
+        for part in self.description.Split("\n") {
+            const ascii = Canvas.Printable(part, 4096);
+            var at: int32 = 0;
+            while (at < ascii.Len()) {
+                var count = ascii.Len() - at;
+                if (count > 55) { count = 55; }
+                lines.Push(ascii.Substr(at, count));
+                at += count;
+            }
+        }
+        while (self.line > 0 && self.line >= lines.Len()) { self.line -= 8; }
+        for i in 0..14 {
+            if (i+self.line >= lines.Len()) { break; }
+            c.Label(264, 120+i*30, lines.Get(self.line+i), UI.Text, 2);
+        }
+        if (lines.Len() > 14) { c.Label(264, 539, "PgUp / PgDn  -  scroll details", UI.Muted, 2); }
+        dismiss().Button(c, "Back", false);
+        if (self.selected > 0) { disconnect().Button(c, "Disconnect", true); }
+    }
+
+    fn showTable(c: Canvas.Canvas) {
+        var action = "Close all";
+        var empty = "No live tunnels. Route a TCP request here.";
+        if (self.mode == HISTORY) { action = "Clear"; empty = "Ended tunnels will appear here."; }
+        if (self.mode == LOGS) { action = "Clear"; empty = "No events yet. Start the proxy to collect logs."; }
+        else {
+            tab(0).Button(c, "Live " + ToString(self.data.live.Len()), self.mode == ACTIVE);
+            tab(1).Button(c, "Closed " + ToString(self.data.closed.Len()), self.mode == HISTORY);
+        }
+        query(self.mode == LOGS).Field(c, self.filter.text, "Filter", self.filter.focused);
+        bulk().Button(c, action, false);
+        const list = table();
+        list.Card(c);
+        const found = self.matches();
+        while (self.offset > 0 && self.offset >= found.Len()) { self.offset -= SIZE; }
+        self.keys.Clear();
+        self.details.Clear();
+        if (found.Len() == 0) {
+            if (self.filter.text != "") { empty = "No matches. Press Esc in the filter to clear it."; }
+            c.Label(264, 187, empty, UI.Muted, 2);
+        }
+        for i in 0..SIZE {
+            if (self.offset+i >= found.Len()) { break; }
+            const index = found.Get(self.offset+i);
+            const row = list.Row(i, 50);
+            if (self.mode == LOGS) {
+                const message = self.data.logs.Get(index);
+                row.Item(c, ToString(index+1), message, "", i > 0);
+                self.keys.Push(0);
+                self.details.Push(message);
+            } else {
+                var records = self.data.live;
+                if (self.mode == HISTORY) { records = self.data.closed; }
+                const item = records.Get(index);
+                var key: int64 = 0;
+                if (self.mode == ACTIVE) { key = item.id; }
+                self.keys.Push(key);
+                self.details.Push(detail(item, self.data.now));
+                const label = Canvas.Printable(item.target, 28) + "  " + item.route;
+                row.Item(c, ToString(item.id), label, Amount(item.up + item.down), i > 0);
+            }
+        }
+        c.Label(240, 587, ToString(found.Len())+" items   Page "+ToString(1 + self.offset / SIZE), UI.Muted, 2);
+        previous().Button(c, "Previous", false);
+        next().Button(c, "Next", false);
+    }
+
+    pub fn Draw(c: Canvas.Canvas) {
+        if (self.description != "") { self.showDetail(c); }
+        else { self.showTable(c); }
+        if (self.asking != "") { confirm().Draw(c, self.asking, "Cancel", "Confirm"); }
+    }
+
+    pub fn Traffic(c: Canvas.Canvas) {
+        UI.Bounds(240, 96, 360, 116).Metric(c, "Uploaded", Amount(self.data.up));
+        UI.Bounds(616, 96, 360, 116).Metric(c, "Downloaded", Amount(self.data.down));
+        UI.Bounds(240, 230, 736, 390).Card(c);
+        UI.Bounds(264, 253, 320, 24).Status(c, "Up " + Amount(self.series.upRate) + "/s", 9);
+        UI.Bounds(616, 253, 320, 24).Status(c, "Down " + Amount(self.series.downRate) + "/s", 10);
+        self.series.Draw(c, 264, 304, 686, 242);
+        if (self.series.Count() == 0) {
+            c.Label(300, 397, "Waiting for two measurements", UI.Muted, 2);
+        }
+        c.Label(264, 573, ToString(self.series.SpanMs()/1000)+" s  /  Peak " + Amount(self.series.peak) + "/s", UI.Muted, 2);
+        c.Label(820, 573, "Latest", UI.Muted, 2);
+    }
+}
+
+pub fn New() -> Panel {
+    return new Panel {
+        data:Monitor.New(), series:Charts.New(), filter:Controls.NewFilter(), mode:ACTIVE,
+        offset:0, keys:List.New(), details:List.New(), selected:0, description:"", line:0,
+        asking:"", pressed:"", request:0
+    };
+}
+
+@Test
+fn StableCloseAndFilter() {
+    const p = New();
+    const c = UI.New(1000, 660);
+    const id = p.data.Open("one.test:443", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.data.now = 2000;
+    p.Draw(c);
+    const first = p.Hit(300, 178);
+    p.Capture(first);
+    p.data.Open("two.test:443", "http", "DIRECT", "MATCH,DIRECT", 2000);
+    p.Draw(c);
+    p.Choose(first);
+    Assert(!p.Modal());
+    p.Choose(p.Hit(580, 115));
+    Assert(p.filter.Input("ONE.TEST"));
+    Assert(p.Key(49));
+    p.Draw(c);
+    AssertEq(p.Hit(300, 225), 0);
+    p.Capture(first);
+    p.Choose(first);
+    Assert(p.Modal());
+    p.Choose(p.Hit(800, 580));
+    AssertEq(p.TakeRequest(), 0);
+    Assert(p.Key(13));
+    AssertEq(p.TakeRequest(), id);
+    AssertEq(p.TakeRequest(), 0);
+    p.Select(false);
+    p.Choose(p.Hit(884, 115));
+    p.Key(27);
+    AssertEq(p.TakeRequest(), 0);
+    p.Choose(p.Hit(884, 115));
+    p.Key(13);
+    AssertEq(p.TakeRequest(), -2);
+}
+
+@Test
+fn HistoryAndLogClearing() {
+    const p = New();
+    p.data.Open("example.test:80", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.data.Close(0, 2000);
+    p.Choose(p.Hit(440, 112));
+    p.Choose(p.Hit(900, 112));
+    p.Key(13);
+    AssertEq(p.data.closed.Len(), 0);
+    AssertEq(p.data.logs.Len(), 2);
+    p.Select(true);
+    p.Choose(p.Hit(900, 112));
+    p.Key(13);
+    AssertEq(p.data.logs.Len(), 0);
+    AssertEq(utc(3661000), "01:01:01 UTC");
+}
+
+@Test
+fn EndWhileConfirming() {
+    const sender = Monitor.New();
+    const p = New();
+    p.selected = sender.Open("localhost:80", "http", "DIRECT", "MATCH,DIRECT", 1000);
+    p.Apply(sender.Take(1000));
+    sender.Transfer(0, 300, 1200);
+    p.Apply(sender.Take(1500));
+    AssertEq(p.data.live.Get(0).upRate, 600);
+    AssertEq(p.data.live.Get(0).downRate, 2400);
+    p.Choose(108);
+    sender.Close(0, 1700);
+    sender.Open("localhost:99", "socks", "DIRECT", "MATCH,DIRECT", 1800);
+    p.Apply(sender.Take(2000));
+    Assert(p.description.Contains("Closed"));
+    AssertEq(p.asking, "");
+    p.Key(13);
+    AssertEq(p.TakeRequest(), 0);
+    AssertEq(p.data.live.Len(), 1);
+}

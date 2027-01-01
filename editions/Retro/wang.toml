@@ -1,0 +1,11 @@
+[package]
+name = "vpn233-retro"
+version = "0.10.0-dev"
+entry = "../../src/Window.wang"
+
+[dependencies]
+Canvas = { path = "../../libraries/WangGUI-Canvas" }
+Controls = { path = "../../libraries/WangGUI-Controls" }
+NativeWindow = { path = "../../libraries/WangGUI-Window" }
+Style = { path = "../../libraries/WangGUI-Retro" }
+Charts = { path = "../../libraries/WangGUI-Charts" }

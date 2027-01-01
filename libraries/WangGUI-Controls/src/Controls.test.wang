@@ -1,37 +1,64 @@
-import Canvas;
 import "Controls.wang" as UI;
 
 @Test
-fn ExclusiveBoundsAndRows() {
-    const box = UI.Bounds(20, 10, 320, 105);
-    Assert(box.Contains(20, 10));
-    Assert(box.Contains(339, 114));
-    Assert(!box.Contains(340, 114));
-    Assert(!box.Contains(339, 115));
-    AssertEq(box.RowAt(19, 20, 52), -1);
-    AssertEq(box.RowAt(20, 62, 52), 1);
-    AssertEq(box.RowAt(20, 114, 52), -1);
-    AssertEq(box.RowAt(20, 10, 0), -1);
-    Assert(!box.Row(2, 52).Contains(20, 114));
-    Assert(!UI.Bounds(0, 0, -1, 10).Contains(0, 1));
+fn FilterFocusAndMatching() {
+    const field = UI.NewFilter();
+    Assert(field.Matches(""));
+    Assert(!field.Input("ignored"));
+    Assert(!field.Key(13));
+    field.Focus(true);
+    Assert(!field.Key(49));
+    Assert(field.Input("1aBc"));
+    AssertEq(field.text, "1aBc");
+    Assert(field.Matches("x1AbC.test"));
+    Assert(!field.Matches("1baC"));
+    Assert(field.Key(13));
+    Assert(!field.focused);
+    AssertEq(field.text, "1aBc");
+    Assert(!field.Key(8));
+    Assert(!field.Key(27));
+    field.Focus(true);
+    Assert(field.Key(27));
+    Assert(!field.focused);
+    AssertEq(field.text, "");
+    Assert(field.Matches("all"));
+    field.Focus(true);
+    Assert(field.Input("CAFÉ"));
+    Assert(field.Matches("café"));
 }
 
 @Test
-fn PaintAndHitAgree() {
-    const c = Canvas.New(360, 200);
-    const b = UI.Bounds(20, 10, 320, 104);
-    b.Card(c);
-    b.Row(0, 52).Item(c, "1", "Example", "Current", false);
-    b.Row(1, 52).Item(c, "2", "Other", "", true);
-    AssertEq(c.pixels[36 * 360 + 210], UI.Accent);
-    AssertEq(c.pixels[62 * 360 + 60], UI.Border);
-    const d = UI.Confirmation(UI.Bounds(0, 0, 360, 200));
-    d.Draw(c, "Continue?", "Cancel", "OK");
-    Assert(d.cancel.Contains(55, 146));
-    Assert(!d.confirm.Contains(55, 146));
-    Assert(d.confirm.Contains(210, 146));
-    AssertEq(c.pixels[146 * 360 + 210], UI.Text);
-    Assert(!UI.Confirmation(UI.Bounds(0, 0, 20, 30)).confirm.Contains(0, 0));
+fn FilterSingleLineAndBackspace() {
+    const field = UI.NewFilter();
+    field.Focus(true);
+    Assert(!field.Input("\0\r\n\t\u{7f}\u{85}\u{2028}\u{2029}"));
+    Assert(field.Input("台\tA\r\n🌏"));
+    AssertEq(field.text, "台A🌏");
+    Assert(field.Matches("x台a🌏_"));
+    Assert(field.Key(8));
+    AssertEq(field.text, "台A");
+    Assert(field.Key(8));
+    AssertEq(field.text, "台");
+    Assert(field.Key(8));
+    AssertEq(field.text, "");
+    Assert(field.Key(8));
+    Assert(field.focused);
+}
+
+@Test
+fn FilterBoundedPaste() {
+    const field = UI.NewFilter();
+    field.Focus(true);
+    var prefix = "";
+    for i in 0..63 { prefix += "字"; }
+    Assert(field.Input(prefix + "\n🌏z"));
+    AssertEq(field.text, prefix + "🌏");
+    Assert(!field.Input("ignored"));
+    Assert(field.Key(8));
+    Assert(field.Input("5"));
+    AssertEq(field.text, prefix + "5");
+    field.Clear();
+    Assert(field.focused && field.text == "");
 }
 
 @Test
