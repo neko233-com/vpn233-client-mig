@@ -1,0 +1,224 @@
+// In-memory traffic deltas. The producer supplies normalized host and
+// concrete egress labels, never payloads. An empty key denotes overflow.
+pub const Limit = 512;
+
+fn accepts(used: int64, up: int64, down: int64) -> bool {
+    if (up < 0 || down < 0 || (up == 0 && down == 0)) { return false; }
+    const left = 9223372036854775807 - used;
+    return up <= left && down <= left-up;
+}
+
+pub class Entry {
+    key: string;
+    up: int64;
+    down: int64;
+
+    pub fn Total() -> int64 { return self.up + self.down; }
+}
+
+fn value(item: Entry, mode: int32) -> int64 {
+    if (mode == 1) { return item.down; }
+    if (mode == 2) { return item.up; }
+    return item.Total();
+}
+
+pub class Table {
+    rows: List<Entry>;
+    private named: Map<string,int32>;
+    private other: int32;
+    private used: int64;
+
+    pub fn Add(key: string, up: int64, down: int64) {
+        if (!accepts(self.used,up,down)) { return; }
+        var index = self.other;
+        if (key != "" && self.named.Has(key)) {
+            index = self.named.Get(key);
+        } else if (key != "" && self.named.Len() < Limit) {
+            index = self.rows.Len() as int32;
+            self.named.Set(key,index);
+            self.rows.Push(new Entry {key:key,up:0,down:0});
+        } else if (index < 0) {
+            index = self.rows.Len() as int32;
+            self.other = index;
+            self.rows.Push(new Entry {key:"",up:0,down:0});
+        }
+        const item = self.rows.Get(index);
+        item.up += up;
+        item.down += down;
+        self.used += up + down;
+    }
+
+    // Sort a detached snapshot, not the index backing subsequent updates.
+    // Taking the left item on equal weights preserves first-seen order.
+    pub fn Sorted(mode: int32) -> List<Entry> {
+        var order: List<Entry> = List.New();
+        const n = self.rows.Len() as int32;
+        for i in 0..n {
+            const item = self.rows.Get(i);
+            order.Push(new Entry {key:item.key,up:item.up,down:item.down});
+        }
+        var width = 1;
+        while (width < n) {
+            const next: List<Entry> = List.New();
+            var start = 0;
+            while (start < n) {
+                var left = start;
+                var right = start+width;
+                var end = right+width;
+                if (end > n) { end = n; }
+                const mid = right;
+                for i in start..end {
+                    if (right < end && (left >= mid || value(order.Get(right),mode) > value(order.Get(left),mode))) {
+                        next.Push(order.Get(right));
+                        right += 1;
+                    } else {
+                        next.Push(order.Get(left));
+                        left += 1;
+                    }
+                }
+                start += width*2;
+            }
+            order = next;
+            width *= 2;
+        }
+        return order;
+    }
+
+    pub fn Clear() {
+        self.rows.Clear();
+        self.named.Clear();
+        self.other = -1;
+        self.used = 0;
+    }
+}
+
+fn table() -> Table {
+    return new Table {rows:List.New(),named:Map.New(),other:-1,used:0};
+}
+
+pub class Book {
+    hosts: Table;
+    routes: Table;
+    up: int64;
+    down: int64;
+
+    pub fn Add(host: string, route: string, up: int64, down: int64) {
+        if (!accepts(self.up+self.down,up,down)) { return; }
+        self.hosts.Add(host,up,down);
+        self.routes.Add(route,up,down);
+        self.up += up;
+        self.down += down;
+    }
+
+    pub fn Clear() {
+        self.hosts.Clear();
+        self.routes.Clear();
+        self.up = 0;
+        self.down = 0;
+    }
+}
+
+pub fn New() -> Book {
+    return new Book {hosts:table(),routes:table(),up:0,down:0};
+}
+
+@Test
+fn DirectionalRankingAndDetachedTies() {
+    const book = New();
+    AssertEq(book.hosts.Sorted(1).Len(),0);
+    book.Add("first","A",3,4);
+    book.Add("second","B",6,2);
+    book.Add("third","A",6,2);
+    book.Add("first","B",1,0);
+    book.Add("fourth","B",2,11);
+    book.Add("fifth","A",1,1);
+    const total = book.hosts.Sorted(0);
+    AssertEq(total.Get(0).key,"fourth");
+    AssertEq(total.Get(0).Total(),13);
+    AssertEq(total.Get(1).key,"first");
+    AssertEq(total.Get(2).key,"second");
+    AssertEq(total.Get(3).key,"third");
+    AssertEq(total.Get(4).key,"fifth");
+    const sent = book.hosts.Sorted(2);
+    AssertEq(sent.Get(0).key,"second");
+    AssertEq(sent.Get(1).key,"third");
+    AssertEq(sent.Get(2).key,"first");
+    const received = book.hosts.Sorted(1);
+    AssertEq(received.Get(0).key,"fourth");
+    AssertEq(received.Get(1).key,"first");
+    AssertEq(received.Get(2).key,"second");
+    AssertEq(received.Get(3).key,"third");
+    AssertEq(book.hosts.rows.Get(0).key,"first");
+    AssertEq(book.routes.rows.Get(0).up,10);
+    AssertEq(book.routes.rows.Get(0).down,7);
+    AssertEq(book.routes.Sorted(0).Get(0).key,"B");
+    AssertEq(book.up,19);
+    AssertEq(book.down,20);
+    book.Add("second","A",0,20);
+    AssertEq(book.hosts.Sorted(0).Get(0).key,"second");
+    AssertEq(total.Get(2).Total(),8);
+    book.Clear();
+    AssertEq(total.Get(0).Total(),13);
+    AssertEq(book.hosts.rows.Len(),0);
+    AssertEq(book.routes.rows.Len(),0);
+    AssertEq(book.up+book.down,0);
+}
+
+@Test
+fn OverflowRetainsNamesAndAccountsBothDirections() {
+    const book = New();
+    book.Add("","DIRECT",0,9);
+    for i in 0..Limit {
+        book.Add("host"+ToString(i),"DIRECT",1,2);
+    }
+    book.Add("too many","DIRECT",7,3);
+    book.Add("more","DIRECT",4,2);
+    book.Add("host0","second",3,8);
+    AssertEq(book.hosts.rows.Len(),Limit+1);
+    AssertEq(book.hosts.rows.Get(0).key,"");
+    AssertEq(book.hosts.rows.Get(0).up,11);
+    AssertEq(book.hosts.rows.Get(0).down,14);
+    AssertEq(book.hosts.rows.Get(1).up,4);
+    AssertEq(book.hosts.rows.Get(1).down,10);
+    AssertEq(book.routes.rows.Len(),2);
+    AssertEq(book.routes.rows.Get(0).Total(),Limit*3+25);
+    const sorted = book.hosts.Sorted(0);
+    AssertEq(sorted.Len(),Limit+1);
+    AssertEq(sorted.Get(Limit).key,"host"+ToString(Limit-1));
+    var sum: int64 = 0;
+    for i in 0..sorted.Len() { sum += sorted.Get(i).Total(); }
+    AssertEq(sum,book.up+book.down);
+    book.Clear();
+    book.Add("more","",3,1);
+    AssertEq(book.hosts.rows.Get(0).key,"more");
+    AssertEq(book.routes.rows.Get(0).key,"");
+    AssertEq(book.routes.rows.Get(0).Total(),4);
+}
+
+@Test
+fn InvalidDeltasAndOverflowAreAtomic() {
+    const book = New();
+    book.Add("zero","none",0,0);
+    book.Add("negative","none",-1,2);
+    book.Add("negative","none",9,-4);
+    book.Add("invalid","none",9223372036854775807,1);
+    AssertEq(book.hosts.rows.Len(),0);
+    AssertEq(book.routes.rows.Len(),0);
+    book.Add("full","route",9223372036854775806,0);
+    book.Add("too big","skip",1,1);
+    book.Add("full","route",0,1);
+    book.Add("next","skip",0,1);
+    AssertEq(book.hosts.rows.Len(),1);
+    AssertEq(book.routes.rows.Len(),1);
+    AssertEq(book.hosts.rows.Get(0).Total(),9223372036854775807);
+    AssertEq(book.routes.rows.Get(0).down,1);
+    AssertEq(book.up,9223372036854775806);
+    AssertEq(book.down,1);
+    const standalone = table();
+    standalone.Add("one",1,0);
+    standalone.Add("two",9223372036854775807,0);
+    AssertEq(standalone.rows.Len(),1);
+    standalone.Clear();
+    standalone.Add("three",0,9223372036854775807);
+    AssertEq(standalone.rows.Get(0).down,9223372036854775807);
+}
