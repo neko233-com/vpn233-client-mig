@@ -12,6 +12,8 @@ cmds = [
     "wang run examples/WidgetGallery/Retro",
     "wang check editions/Retro",
     "wang check .",
+    "wang check src/SecureMain.wang",
+    "wang check src/Fetch.wang",
     "wang check src/Window.wang",
     "wang test . --strict --quiet",
 ]
@@ -24,9 +26,17 @@ cmds = ["wang build-bin . -o build/cli"]
 desc = "Build the Windows x64 desktop client"
 cmds = ["wang build-bin src/Window.wang --target windows -o build/desktop"]
 
-[tasks.kiri]
-desc = "Isolated Linux validation and Windows cross-build"
-cmds = ["pwsh -NoProfile -File scripts/check-kiri.ps1"]
+[tasks.native]
+desc = "Native Windows x64 or macOS arm64 gate"
+cmds = ["pwsh -NoProfile -File scripts/check-desktop.ps1"]
+
+[tasks.fetch]
+desc = "Build the native HTTPS import tool"
+cmds = ["wang build-bin src/Fetch.wang -o build/fetch"]
+
+[tasks.macos]
+desc = "Build both Apple Silicon app bundles and secure CLI"
+cmds = ["pwsh -NoProfile -File scripts/build-macos.ps1"]
 
 [tasks.gallery]
 desc = "Build the independent Windows control gallery"

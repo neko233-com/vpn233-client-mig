@@ -1,11 +1,12 @@
-// Kiri network namespace only. Answer exactly one A question for local.test.
+// Bind a private ephemeral UDP port and answer exactly one A question for local.test.
 fn main() {
-    const fd = Net.UdpBind("127.0.0.1:53");
+    const fd = Net.UdpBind("127.0.0.1:0");
+    Io.Println(Net.LocalAddr(fd));
     Net.UdpSetNonblocking(fd, true);
     const peer = Bytes.New(8);
     const packet = Bytes.New(512);
     var n = Net.TryUdpRecvFrom(fd, packet, 0, 512, peer);
-    const until = Time.NowMs() + 15000;
+    const until = Time.NowMs() + 45000;
     while (n == -1 && Time.NowMs() < until) {
         Time.SleepMs(5);
         n = Net.TryUdpRecvFrom(fd, packet, 0, 512, peer);

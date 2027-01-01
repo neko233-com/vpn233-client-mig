@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-使用 Wang 1.1.0（Windows x64 或 Linux x86_64 musl 平台正式包）。在仓库根目录执行：
+只面向 **Windows x64** 和 **macOS arm64（Apple Silicon）**。安装相应平台的 Wang 1.1.0 正式包和 PowerShell 7.3+。在仓库根目录执行：
 
 ```powershell
 wang task check
@@ -14,13 +14,16 @@ wang run . -- check examples/local.yaml
 wang run . -- nodes examples/chain.yaml
 wang run . -- route example.org examples/chain.yaml --node local-http
 wang task build
-wang task desktop
-.\build\desktop\vpn233.exe examples/chain.yaml
+wang task desktop          # Windows x64
+wang task retro            # Windows x64 复古版
+wang task macos            # macOS arm64 两个 .app、ZIP 和 CLI
 ```
 
-桌面入口为 Windows x64 原生窗口。按 1–6 查看概览、节点、规则、连接、流量和日志，停用后可选节点，首页按 Enter 启停，退出需确认。点击概览统计卡可进入连接和流量页。无参数启动时只允许到回环 IPv4 的连接，仍需手动启动。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
+Windows 示例：`.\build\desktop\vpn233.exe examples/chain.yaml`。macOS 构建在 `build/macos-arm64/` 下，包含 `VPN233.app` 和 `VPN233-Retro.app`，只生成 arm64。Windows 已完成本机回环和原生窗口测试；macOS 目前只确认交叉打包与结构，未在 Apple Silicon 真机验收。两端均不是可替换已安装正式版的发布包。
 
-命令行程序在 `build/cli/`。例如，开两个终端运行以下命令，第二个代理经第一个代理转发，两者都只监听本机：
+按 1–6 查看概览、节点、规则、连接、流量和日志，停用后可选节点，首页按 Enter 启停，退出需确认。点击概览统计卡可进入连接和流量页。无参数启动时只允许到回环 IPv4 的连接，仍需手动启动。当前使用自绘英文字形，非 ASCII 名称以 Unicode 码位显示，选中时保留原名。
+
+普通命令行程序在 `build/cli/`。例如，开两个终端运行以下命令，第二个代理经第一个代理转发，两者都只监听本机：
 
 ```powershell
 wang run . -- serve examples/local.yaml
@@ -34,8 +37,24 @@ wang run . -- serve examples/chain.yaml --node local-socks
 - 使用当前目录下的 UTF-8 YAML 文件（不超过 256 KiB）。只读，不导入或覆盖旧客户端的数据。只接受 `mixed-port`（省略为 7770）、`proxies` 和非空 `rules`，使用缩进列表，见 [示例](examples/chain.yaml)。不支持的字段会报错。
 - 节点为无认证的 `http`（CONNECT）或 `socks5`（TCP CONNECT），需要 name/type/server/port。未指定 `--node` 时使用第一项。**这两种代理协议本身不加密流量。**
 - 规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定当前选中的节点名。无匹配拒绝。
-- 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
-- 暂不支持远程订阅、加密节点协议、普通 HTTP 正向代理、UDP 转发、TUN、系统代理切换、托盘、签名更新及旧版完整页面。尚未验证 macOS 或 Linux 桌面。不要用开发版替换正式安装。
+- 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。本机回环 DNS 还可写为 `127.0.0.1:端口`。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
+- 暂不支持全设备 TUN、系统代理接管、普通 HTTP 正向代理、UDP 转发、托盘、自动更新及旧版全部页面。不要用开发版替换正式安装。
+
+## HTTPS 订阅和上游
+
+使用自研 [WangNet-TLS](libraries/WangNet-TLS/README.md) 和 [WangNet-HTTP](libraries/WangNet-HTTP/README.md) 处理有界 TLS 记录传输、HTTP/1.1 分帧和 CONNECT。密码运算及证书验证使用 Wang 内建接口。只接受显式信任的单个 DER 根证书和匹配的服务端身份，要求 TLS 1.3 + HTTP/1.1，不跟随重定向，也不回退明文。请通过可信渠道取得根证书，不要把远端 YAML 中的字段用作本地信任配置。
+
+**独立下载工具**：`wang task fetch` 在 `build/fetch/` 下生成当前平台程序。在私有工作目录中准备一个只含一行 HTTPS 订阅地址的 UTF-8 描述文件，例如 `home.source`。参数依次为描述文件、信任根、服务器 IPv4 和新文件名（均不含 URL）。目标 IP 仅用于拨号，仍按原始主机名验证证书。
+
+```powershell
+# 将示例 IP 替换为订阅服务器的实际地址。不要把 URL 或访问凭证放到命令行。
+.\build\fetch\vpn233.exe home.source root.der 192.0.2.10 downloaded.yaml
+.\build\cli\vpn233.exe check downloaded.yaml
+```
+
+下载工具只做传输和 HTTP/UTF-8 校验，原子新建文件、拒绝覆盖，不自动加载或执行。须另做配置校验。订阅可能含敏感信息，只应写入受限目录，不要提交或分享。**桌面版和普通 CLI 只加载本地 YAML，不支持 HTTPS 节点。** 当前 Wang 1.1.0 无法把 CPU 窗口和 TLS 合并到同一 Windows 程序，遇到该配置会报错而非转直连。
+
+**macOS arm64 加密版 CLI**：`wang task macos` 另生成 `build/macos-arm64/cli/vpn233`，可用 `check home.source --subscription --ca root.der --dns <IPv4>` 在内存中验证订阅并查看响应提供的配额；`serve` 使用同样参数。支持 `type: https` 或 `type: http` 加 `tls: true` 以及可选 `sni`。不接受跳过证书验证。自动刷新未接入，服务拒绝带刷新计划的描述文件。该版本只完成交叉编译，须在 Mac 端运行原生门禁确认。
 
 ## 会话监控
 
@@ -66,16 +85,10 @@ wang task gallery                     # 构建 Windows x64 示例
 ## 验证
 
 ```powershell
-wang task kiri
+wang task native
 openspec validate --all --strict --concurrency 32
 ```
 
-Kiri 使用 PowerShell 7.3+ 和预先可用的 Alpine 3.20 镜像；首次准备时获取并核验固定的 Linux Wang 工具链。执行时容器禁用外网、只读挂载源码和测试目录，不挂载真实用户配置。校验格式、类型、所有权、VM/WBC/原生测试和 Linux 原生进程间的真实回环通信，包含本地 DNS 响应、两种上游、拒绝不回落、半关闭和并发转发；交叉构建两套 Windows 程序，检查实际加载的风格模块，并在调色前比较首页像素索引，防止退化成单纯换色。可用 `pwsh -File scripts/check-kiri.ps1 -SmokeOnly` 单独验证网络链路。
+在 Windows x64 或 macOS arm64 主机上直接运行原生门禁，不依赖容器。包括格式、类型、所有权、VM/WBC/原生测试、两套窗口六页实际帧提交和风格依赖隔离检查。代理测试在独立临时目录使用随机回环端口；HTTPS 测试只用一次性本地证书，覆盖错误根、名称不符、302、截断和二进制回显，不安装根证书，不改系统网络设置。
 
-Windows 窗口必须另在 Windows x64 验证：
-
-```powershell
-wang task windows-smoke    # 两套框架分别提交六页原生窗口帧
-```
-
-工作流仅验证开发版，不生成安装器、发布标签或替换正式版。迁移待办见 [OpenSpec](openspec/changes/rewrite-wang-native/tasks.md)。
+CI 只配置 Windows x64 和 macOS arm64 两个原生任务，不发布。跨编译生成的 ZIP 会检查 Mach-O 架构、AppKit、应用元数据、资源和可执行权限；macOS 本机打包另做临时签名校验。无开发者签名和公证。迁移待办见 [OpenSpec](openspec/changes/rewrite-wang-native/tasks.md)。

@@ -1,4 +1,4 @@
-name: Wang preview
+name: Wang desktop preview
 
 on:
   push:
@@ -10,26 +10,50 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    runs-on: ubuntu-24.04
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: windows-x64
+            tag: v1.1.0-windows-x64
+            asset: wang-1.1.0-x86_64-pc-windows-msvc.msi
+            sha256: 809101941812b88826fdb382d5d55879a2b15947f4a4ee897d9574e412574bf0
+          - runner: macos-15
+            target: macos-arm64
+            tag: v1.1.0-macos-arm64
+            asset: wang-1.1.0-aarch64-apple-darwin.tar.gz
+            sha256: dcaa2b132033a474f923e611d51934e6d48604c8fae2b6150afeb1809fe5251f
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Verify pinned Linux Wang and test preview (no publishing)
+      - name: Verify Wang and exercise native desktop
         shell: pwsh
+        env:
+          ASSET: ${{ matrix.asset }}
+          TAG: ${{ matrix.tag }}
+          EXPECTED: ${{ matrix.sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $archive = 'wang-1.1.0-x86_64-unknown-linux-musl.tar.gz'
-          $file = Join-Path $env:RUNNER_TEMP $archive
-          Invoke-WebRequest "https://github.com/neko233-com/wang-lang/releases/download/v1.1.0/$archive" -OutFile $file
-          if ((Get-FileHash $file).Hash -ne '9d6465bb8af37459560ba5262f45f182c521a9d719ee0f45b4269beb6cc83888') {
-              throw 'Unexpected compiler hash'
+          $file = Join-Path $env:RUNNER_TEMP $env:ASSET
+          $tools = Join-Path $env:RUNNER_TEMP 'wang-toolchain'
+          New-Item -Type Directory -Path $tools | Out-Null
+          Invoke-WebRequest "https://github.com/neko233-com/wang-lang/releases/download/$env:TAG/$env:ASSET" -OutFile $file
+          if ((Get-FileHash $file).Hash -ne $env:EXPECTED) { throw 'Unexpected compiler hash' }
+          if ($IsWindows) {
+              $argsMsi = '/a "{0}" /qn TARGETDIR="{1}"' -f $file, $tools
+              $process = Start-Process msiexec.exe -WindowStyle Hidden -ArgumentList $argsMsi -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw 'Wang MSI extraction failed' }
+              $exe = Get-ChildItem $tools -Recurse -File -Filter wang.exe | Select-Object -First 1
+          } else {
+              tar -xzf $file -C $tools wang
+              $exe = Get-Item "$tools/wang"
           }
-          tar -xzf $file -C $env:RUNNER_TEMP wang
-          $env:PATH = $env:RUNNER_TEMP + ':' + $env:PATH
-          wang task check
-          wang test . --strict --wbc --quiet
-          wang test . --strict --native --quiet
-          wang task build
-          wang task desktop
-          wang task retro
+          if (!$exe) { throw 'Wang compiler missing' }
+          $env:WANG_EXE = $exe.FullName
+          $env:PATH = $exe.DirectoryName + [IO.Path]::PathSeparator + $env:PATH
+          wang task native

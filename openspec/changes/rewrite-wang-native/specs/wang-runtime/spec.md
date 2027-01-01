@@ -15,8 +15,8 @@ The local proxy SHALL bind only to loopback, respect reject rules and never sile
 - **THEN** the request fails before dialing its destination
 
 ### Requirement: Reproducible validation
-The project SHALL run checks and automated tests in Kiri without requiring live subscriptions.
+The project SHALL run isolated checks on native Windows x64 and macOS arm64 hosts without requiring live subscriptions.
 
 #### Scenario: Offline verification
 - **WHEN** the checked toolchain and test fixtures are present
-- **THEN** validation can run with external networking disabled
+- **THEN** loopback validation requires no public endpoints or user profiles

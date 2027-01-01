@@ -1,6 +1,14 @@
-// Standalone Kiri fixture. The gate starts three loopback-only proxy instances:
+// The native gate launches three loopback-only proxies on OS-assigned ports:
 // direct routing, SOCKS5 via the first instance, and HTTP via the first instance.
 // Do not use a live subscription or the installed desktop client's ports here.
+import OperatingSystem;
+
+fn endpoint(port: string) -> string {
+    const n = port.ToInt();
+    Assert(n > 0 && n <= 65535 && ToString(n) == port);
+    return "127.0.0.1:" + port;
+}
+
 fn Open(address: string) -> int64 {
     const deadline = Time.NowMs() + 5000;
     var socket = Net.TryTcpOpen(address, 500);
@@ -168,12 +176,17 @@ fn Exercise(address: string, listener: int64, first: bool) {
 }
 
 fn main() {
+    const args = OperatingSystem.args();
+    AssertEq(args.Len(), 3);
+    const direct = endpoint(args.Get(0));
+    const socks = endpoint(args.Get(1));
+    const http = endpoint(args.Get(2));
     const listener = Net.TcpListen("127.0.0.1:0");
     Net.TcpSetNonblocking(listener, true);
-    Exercise("127.0.0.1:17770", listener, true);
-    Exercise("127.0.0.1:17771", listener, false);
-    Exercise("127.0.0.1:17772", listener, false);
-    const domain = Open("127.0.0.1:17771");
+    Exercise(direct, listener, true);
+    Exercise(socks, listener, false);
+    Exercise(http, listener, false);
+    const domain = Open(socks);
     Http(domain, "local.test:" + Net.LocalAddr(listener).Split(":")[1], "200");
     Finish(domain, Accept(listener));
     Io.Println("DNS via upstream passed");

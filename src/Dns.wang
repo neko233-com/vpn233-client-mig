@@ -1,6 +1,6 @@
 // Explicit, single-shot DNS A lookup. No search paths, implicit resolver,
 // TCP retry or cache. The caller decides whether a route may disclose a name.
-pub fn ValidServer(resolver: string) -> bool {
+fn ipv4(resolver: string) -> bool {
     if (resolver.Len() < 7 || resolver.Len() > 15) { return false; }
     const ip = Bytes.FromString(resolver);
     var fields: int32 = 0;
@@ -23,11 +23,30 @@ pub fn ValidServer(resolver: string) -> bool {
     return fields == 3 && digits > 0;
 }
 
+// Local DNS forwarders may listen on a nonstandard UDP port. External
+// resolvers retain the original canonical IPv4-only contract on port 53.
+pub fn ValidServer(resolver: string) -> bool {
+    if (ipv4(resolver)) { return true; }
+    if (!resolver.StartsWith("127.0.0.1:") || resolver.Len() > 15) { return false; }
+    const port = Bytes.FromString(resolver.Substr(10, resolver.Len() - 10));
+    if (port.Len() == 0 || port[0] == 48) { return false; }
+    var n: int32 = 0;
+    for i in 0..port.Len() {
+        if (port[i] < 48 || port[i] > 57) { return false; }
+        n = n * 10 + (port[i] as int32) - 48;
+    }
+    return n <= 65535;
+}
+
 fn dnsPeer(resolver: string) -> bytes {
     const peer = Bytes.New(8);
-    const octets = resolver.Split(".");
+    const parts = resolver.Split(":");
+    const octets = parts[0].Split(".");
     for i in 0..4 { peer[i] = octets[i].ToInt(); }
-    peer[5] = 53;
+    var port = 53;
+    if (parts.Len() == 2) { port = parts[1].ToInt(); }
+    peer[4] = port / 256;
+    peer[5] = port % 256;
     return peer;
 }
 
@@ -204,7 +223,7 @@ fn exchange(socket: int64, peer: bytes, request: bytes) -> string {
 }
 
 pub fn Resolve(host: string, resolver: string) -> string {
-    if (ValidServer(host)) { return host; }
+    if (ipv4(host)) { return host; }
     if (host.Len() > 254 || host == "") { return ""; }
     const name = host.ToLower();
     if (name == "localhost" || name == "localhost.") { return "127.0.0.1"; }
@@ -213,7 +232,9 @@ pub fn Resolve(host: string, resolver: string) -> string {
     if (random.Len() != 2) { return ""; }
     const request = query(name, random);
     if (request.Len() == 0) { return ""; }
-    const socket = Result.UnwrapOr(Net.TryUdpBind("0.0.0.0:0"), 0 as int64);
+    var bind = "0.0.0.0:0";
+    if (resolver.StartsWith("127.")) { bind = "127.0.0.1:0"; }
+    const socket = Result.UnwrapOr(Net.TryUdpBind(bind), 0 as int64);
     if (socket <= 0) { return ""; }
     const ip = exchange(socket, dnsPeer(resolver), request);
     Net.Close(socket);
@@ -227,6 +248,14 @@ fn LocalResolutionAndStrictServer() {
     AssertEq(Resolve("203.0.113.255", ""), "203.0.113.255");
     AssertEq(Resolve("a.test", ""), "");
     AssertEq(Resolve("a.test", "dns.test"), "");
+    Assert(ValidServer("127.0.0.1:65535"));
+    Assert(!ValidServer("127.0.0.1:"));
+    Assert(!ValidServer("127.0.0.1:0"));
+    Assert(!ValidServer("127.0.0.1:01"));
+    Assert(!ValidServer("127.0.0.1:65536"));
+    Assert(!ValidServer("127.0.0.1:1:2"));
+    AssertEq(Resolve("127.0.0.1:65535", ""), "");
+    AssertEq(Crypto.HexEncode(dnsPeer("127.0.0.1:32769")), "7f00000180010000");
     Assert(ValidServer("0.0.0.0"));
     Assert(ValidServer("255.255.255.255"));
     const invalid: [string] = ["", "host", "01.0.0.1", "256.0.0.1", "1.1.1.", "1.2.3.4.5", "1.1.1.1:53", "1.2..4", " 1.1.1.1", "::1"];

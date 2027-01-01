@@ -1,4 +1,4 @@
-// Native Windows only. Non-activating test surface, no listener or user data.
+// Run on a native desktop host. Non-activating test surface, no listener or user data.
 import "../src/Desktop.wang" as Desktop;
 import Binary;
 
@@ -16,5 +16,5 @@ fn main() {
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Win64 window: six frames committed");
+    Io.Println("Native window: six frames committed");
 }

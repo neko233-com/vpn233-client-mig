@@ -9,9 +9,9 @@ tasks:
       - wang test . --strict
   check:
     cmds:
-      - wang task check
+      - wang task native
       - openspec validate --all --strict --concurrency 32
-      - wang task kiri
+
   build:
     cmds:
       - wang task build

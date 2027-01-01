@@ -53,8 +53,8 @@ try {
         & wang task check
         if ($LASTEXITCODE -ne 0) { throw "Wang checks failed" }
         if ($Lane -eq "L00") {
-            & pwsh -NoProfile -File scripts/check-kiri.ps1
-            if ($LASTEXITCODE -ne 0) { throw "Kiri checks failed" }
+            & pwsh -NoProfile -File scripts/check-desktop.ps1
+            if ($LASTEXITCODE -ne 0) { throw "Desktop checks failed" }
         }
 
         $env:OPENSPEC_CONCURRENCY = "32"

@@ -23,3 +23,8 @@
 /core/
 /resources/geo/
 /vpn233-engine/
+# Operator-provided trust and private subscription descriptors
+*.source
+*.subscription
+*.der
+*.key

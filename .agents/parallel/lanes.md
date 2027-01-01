@@ -13,6 +13,9 @@
 | L06 | WangGUI-Retro | libraries/WangGUI-Retro/ |
 | L07 | rules | src/Rules.wang |
 | L08 | WangGUI-Charts | libraries/WangGUI-Charts/ |
+| L09 | WangNet-HTTP | libraries/WangNet-HTTP/ |
+| L10 | WangNet-TLS | libraries/WangNet-TLS/ |
+| L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang |
 | L12 | window | src/Window.wang |
 | L14 | gateway | src/Gateway.wang、src/Worker.wang、src/Monitor.wang |
 | L15 | protocol | src/Protocol.wang |
@@ -30,4 +33,4 @@
 | L27 | relay | src/Relay.wang |
 | L28 | test | src/Client.test.wang、tests/、examples/ |
 
-先合入协议、规则和配置，再合入网关、入口、视图与测试。L00 只负责集成、冲突解决和最终 Kiri 门禁。
+先合入协议、规则和配置，再合入网关、入口、视图与测试。L00 只负责集成、冲突解决和桌面原生门禁。
