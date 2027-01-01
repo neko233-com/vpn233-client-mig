@@ -35,6 +35,7 @@ pub class Gateway {
     pools: List<Rotation.Pool>;
     plan: Rules.Plan;
     resolver: string;
+    private dns: Dns.Resolver;
     mode: string;
     private secure: bool;
     listener: int64;
@@ -82,6 +83,7 @@ pub class Gateway {
         self.pools = candidate.pools;
         self.plan = candidate.plan;
         self.resolver = candidate.resolver;
+        self.dns = candidate.dns;
         self.mode = candidate.mode;
         self.error = "";
         self.monitor.Log("Applied " + mode + " mode on 127.0.0.1:" + ToString(self.config.listen));
@@ -98,6 +100,7 @@ pub class Gateway {
         if (next.error != "" || next.config.listen != self.config.listen) { return false; }
         for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = next.config;
+        self.dns = next.dns;
         self.pools = next.pools;
         self.plan = next.plan;
         self.monitor.Log("Subscription updated");
@@ -128,14 +131,14 @@ pub class Gateway {
 
     fn dial(route: string, id: int32, host: string, port: int64) -> Relay.Endpoint {
         if (route == "DIRECT") {
-            const ip = Dns.Resolve(host, self.resolver);
+            const ip = self.dns.Resolve(host);
             if (ip == "" || loops(ip, port, self.config.listen)) { return Relay.Socket(-1); }
             return Relay.Socket(Upstream.Dial("direct", "", 0, ip, port));
         }
         if (route != "PROXY" || id < 0 || id >= self.config.nodes.Len()) { return Relay.Socket(-1); }
         // Only the upstream server, never the proxied destination, needs local DNS.
         const node = self.config.nodes.Get(id);
-        const server = Dns.Resolve(node.server, self.resolver);
+        const server = self.dns.Resolve(node.server);
         if (server == "" || loops(server, node.port, self.config.listen)) { return Relay.Socket(-1); }
         return self.connector.Connect(server, node.kind, node.port, node.tlsName, host, port);
     }
@@ -186,7 +189,7 @@ pub class Gateway {
             const route = self.plan.Action(index);
             var chain = route;
             if (route == "DIRECT") {
-                if (!flow.Direct(n,frame,self.resolver)) { continue; }
+                if (!flow.Direct(n,frame,self.dns)) { continue; }
             } else if (route == "PROXY") {
                 var id = self.Exit(index);
                 const pool = Policy.PoolIndex(id);
@@ -194,7 +197,7 @@ pub class Gateway {
                 if (id < 0 || id >= self.config.nodes.Len()) { continue; }
                 const node = self.config.nodes.Get(id);
                 if (node.kind != "socks5" || !node.udp) { continue; }
-                if (!flow.Proxy(n,id,node.server,node.port,self.resolver,self.config.listen)) { continue; }
+                if (!flow.Proxy(n,id,node.server,node.port,self.dns,self.config.listen)) { continue; }
                 chain = self.chain(id,pool);
             } else { continue; }
             up += n-frame.offset;
@@ -367,6 +370,7 @@ pub class Gateway {
     }
 
     pub fn Close() {
+        self.dns.Clear();
         while (self.pending.Len() > 0) { Net.Close(self.pending.Pop().client); }
         self.DisconnectAll();
         if (self.listener > 0) { Net.Close(self.listener); self.listener = 0; }
@@ -394,7 +398,7 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     else if (port > 0) { cfg.listen = port; }
     if (mode != "rule" && mode != "global" && mode != "direct") { error = "invalid routing mode"; }
     if (error == "" && mode == "global" && cfg.kind == "") { error = "global mode requires a proxy"; }
-    if (error == "" && resolver != "" && !Dns.ValidServer(resolver)) { error = "expected an IPv4 DNS server"; }
+    if (error == "" && resolver != "" && !Dns.ValidResolvers(resolver)) { error = "expected an IPv4 DNS resolver list"; }
     if (error == "") {
         // Validate each enabled path just once. Inactive members may need a
         // different DNS/transport configuration when explicitly selected.
@@ -429,7 +433,8 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     if (error == "" && mode == "direct") { plan = Rules.Compile("MATCH,DIRECT"); }
     if (error == "" && mode == "global") { plan = Rules.Compile("MATCH,PROXY"); }
     return new Gateway {
-        connector: Relay.PlainConnector(), config: cfg, pools: Rotation.Build(cfg), plan: plan, resolver: resolver, mode: mode, secure:secure, listener: 0, error: error,
+        connector: Relay.PlainConnector(), config: cfg, pools: Rotation.Build(cfg), plan: plan, resolver: resolver, dns:Dns.New(resolver),
+        mode: mode, secure:secure, listener: 0, error: error,
         streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
 }

@@ -130,8 +130,8 @@ pub class Association {
         self.targets.Push(new Target {peer:peer.Slice(0,8), expires:now+IDLE_US});
     }
 
-    pub fn Direct(n: int64, frame: Wire.Frame, resolver: string) -> bool {
-        const ip = Dns.Resolve(frame.host,resolver);
+    pub fn Direct(n: int64, frame: Wire.Frame, resolver: Dns.Resolver) -> bool {
+        const ip = resolver.Resolve(frame.host);
         if (ip == "127.0.0.1" && frame.port == self.localPort) { return false; }
         const dest = Wire.Peer(ip,frame.port);
         if (dest.Len() != 8 || dest[0] == 0 || dest[0] >= 224) { return false; }
@@ -145,13 +145,13 @@ pub class Association {
 
     // Resolve only the configured server. The SOCKS destination bytes,
     // including any domain name, pass through unmodified.
-    pub fn Proxy(n: int64,id: int32,host: string,port: int64,resolver: string,listen: int64) -> bool {
+    pub fn Proxy(n: int64,id: int32,host: string,port: int64,resolver: Dns.Resolver,listen: int64) -> bool {
         for i in 0..self.relays.Len() {
             const relay = self.relays.Get(i);
             if (relay.node == id) { return self.forward(relay,n); }
         }
         if (self.relays.Len() >= MAX_RELAYS || Time.NowUs() < self.retry) { return false; }
-        const ip = Dns.Resolve(host,resolver);
+        const ip = resolver.Resolve(host);
         if (ip == "" || (ip == "127.0.0.1" && port == listen)) { return false; }
         const peer = Bytes.New(8);
         const control = Upstream.Associate(ip,port,peer);

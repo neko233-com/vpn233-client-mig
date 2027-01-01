@@ -100,8 +100,8 @@ pub fn Load(args: List<string>, first: int32) -> Options {
         index += 2;
     }
     if (!Policy.Valid(result.selected)) { result.error = "invalid policy selection"; return result; }
-    if (result.resolver != "" && !Dns.ValidServer(result.resolver)) {
-        result.error = "expected an IPv4 DNS resolver";
+    if (result.resolver != "" && !Dns.ValidResolvers(result.resolver)) {
+        result.error = "expected an IPv4 DNS resolver list";
         return result;
     }
     if (root != "") {

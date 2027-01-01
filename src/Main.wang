@@ -62,9 +62,10 @@ pub fn Command(args: List<string>) -> int32 {
     if (args.Len() == 1 && args.Get(0) == "--version") { Io.Println(Version.Label()); return 0; }
     if (args.Len() == 0 || args.Get(0) == "--help") {
         Io.Println(Version.Label()+" | Wang loopback TCP and SOCKS5 UDP proxy");
-        Io.Println("vpn233 check|nodes|groups|serve PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]");
-        Io.Println("vpn233 route|explain HOST PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]");
+        Io.Println("vpn233 check|nodes|groups|serve PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]");
+        Io.Println("vpn233 route|explain HOST PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]");
         Io.Println("    [--network tcp|udp] [--port PORT] [--src-port PORT] [--in-type http|socks]");
+        Io.Println("SERVERS: up to three comma-separated IPv4 addresses or 127.0.0.1:PORT, in priority order");
         return 0;
     }
     const cmd = args.Get(0);

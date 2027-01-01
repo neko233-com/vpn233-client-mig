@@ -83,7 +83,8 @@ fn main() {
             return;
         }
         if (command != "--help") { Input.Fail("unknown option; use --help"); return; }
-        Io.Println("vpn233 [--version | --check-window | PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]]");
+        Io.Println("vpn233 [--version | --check-window | PROFILE [--node NAME] [--select GROUP MEMBER] [--dns SERVERS]]");
+        Io.Println("SERVERS: up to three comma-separated IPv4 addresses or 127.0.0.1:PORT, in priority order");
         return;
     }
     const ui = Desktop.Model();

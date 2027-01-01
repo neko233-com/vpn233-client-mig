@@ -71,7 +71,7 @@ fn udp(socket: int64, peer: bytes, request: bytes, until: int64) -> Wire.Reply {
     if (wait == 0 || Net.UdpPoll(watch,0,1,wait) != 1 || watch[12] != 1) { return Wire.Failure("retry"); }
     const n = Net.TryUdpRecvFrom(socket,response,0,response.Len(),source);
     if (n == -3) { return Wire.Failure("invalid"); }
-    if (n < 0 || Time.NowUs() >= until) { return Wire.Failure("retry"); }
+    if (n < 0) { return Wire.Failure("retry"); }
     if (!samePeer(peer,source)) { return Wire.Failure("invalid"); }
     return Wire.Parse(request,response.Slice(0,n));
 }
@@ -132,6 +132,9 @@ pub fn Exchange(server: string, request: bytes, until: int64) -> Wire.Reply {
     if (socket <= 0) { return Wire.Failure("retry"); }
     const result = udp(socket,peer,request,until);
     Net.Close(socket);
+    // Do not disclose a rejected or malformed question to another server
+    // just because validation consumed the remainder of this time slice.
+    if (result.status == "negative" || result.status == "invalid") { return result; }
     if (Time.NowUs() >= until) { return Wire.Failure("retry"); }
     if (result.status != "truncated") { return result; }
 
@@ -144,6 +147,7 @@ pub fn Exchange(server: string, request: bytes, until: int64) -> Wire.Reply {
     if (stream <= 0) { return Wire.Failure("retry"); }
     const reply = tcp(stream,request,until);
     Net.Close(stream);
+    if (reply.status == "negative" || reply.status == "invalid") { return reply; }
     if (Time.NowUs() >= until) { return Wire.Failure("retry"); }
     return reply;
 }

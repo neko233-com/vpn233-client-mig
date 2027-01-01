@@ -8,7 +8,7 @@ const PARALLEL = 4;
 
 pub fn Pack(generation: int64, text: string, resolver: string, listen: int64) -> string {
     if (generation < 0 || listen < 0 || listen > 65535 || text == "" || text.Len() > 262144 ||
-    (resolver != "" && !Dns.ValidServer(resolver))) { return ""; }
+    (resolver != "" && !Dns.ValidResolvers(resolver))) { return ""; }
     return "{generation}\t{listen}\t{resolver}\n" + text;
 }
 
@@ -55,13 +55,13 @@ fn probe(job: Arc<Job>, requests: Channel<string>, completed: Channel<string>) {
 
 fn batch(packet: string, requests: Channel<string>, results: Channel<string>) {
     const end = packet.IndexOf("\n");
-    if (end < 0 || end > 48 || packet.Len() - end - 1 > 262144) { return; }
+    if (end < 0 || end > 26+Dns.MaxList || packet.Len() - end - 1 > 262144) { return; }
     const fields = packet.Substr(0, end).Split("\t");
     if (fields.Len() != 3 || !decimal(fields[0], 19) || !decimal(fields[1], 5)) { return; }
     const prefix = fields[0] + "\t";
     const resolver = fields[2];
     var listen = ParseI64(fields[1]);
-    if (listen > 65535 || (resolver != "" && !Dns.ValidServer(resolver))) { return; }
+    if (listen > 65535 || (resolver != "" && !Dns.ValidResolvers(resolver))) { return; }
     const cfg = Profile.Parse(packet.Substr(end+1, packet.Len()-end-1), "");
     if (listen == 0) { listen = cfg.listen; }
 
@@ -121,6 +121,9 @@ fn LatencyFrames() {
     AssertEq(results.Len(), 0);
     batch(Pack(2, text, "", 0), requests, results);
     AssertEq(results.Receive(), "2\tdone");
+    const full = "127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347";
+    batch(Pack(9223372036854775807,text,full,65535),requests,results);
+    AssertEq(results.ReceiveOr(""),"9223372036854775807\tdone");
 }
 
 @Test

@@ -1,6 +1,7 @@
 import "Gateway.wang" as Gateway;
 import "Policy.wang" as Policy;
 import "Monitor.wang" as Monitor;
+import "Dns.wang" as Dns;
 
 pub const Stop: int64 = -1;
 pub const CloseAll: int64 = -2;
@@ -27,7 +28,7 @@ pub fn Updates() -> Channel<string> {
 // The first four fields are single-line; the untouched YAML occupies the
 // tail. Never interpolate this private frame into diagnostics or snapshots.
 pub fn Pack(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
-    if (!Policy.Valid(selected) || resolver.Len() > 32 || mode.Len() > 6 ||
+    if (!Policy.Valid(selected) || (resolver != "" && !Dns.ValidResolvers(resolver)) || mode.Len() > 6 ||
     selected.Contains("\n") || selected.Contains("\r") || resolver.Contains("\n") ||
     resolver.Contains("\r") || mode.Contains("\n") || mode.Contains("\r") ||
     port < 0 || port > 65535 || text.Len() > 262144) { return ""; }
@@ -51,7 +52,7 @@ fn unpack(packet: string) -> Change {
     // The bounded selection frame includes optional group choices. Do not split the
     // profile into lines; it may include arbitrary indentation and CRLF.
     for i in 0..data.Len() {
-        if (i > 32816 || data[i] == 13) { return result; }
+        if (i > 32768+Dns.MaxList+15 || data[i] == 13) { return result; }
         if (data[i] != 10) { continue; }
         fields.Push(data.Slice(start,i).AsString());
         start = i + 1;
@@ -66,6 +67,7 @@ fn unpack(packet: string) -> Change {
         port = port * 10 + (digits[i] as int64) - 48;
     }
     if (port > 65535) { return result; }
+    if (fields.Get(1) != "" && !Dns.ValidResolvers(fields.Get(1))) { return result; }
     result.selected = fields.Get(0);
     result.resolver = fields.Get(1);
     result.mode = fields.Get(3);
@@ -178,6 +180,10 @@ fn WorkerFrameBoundaries() {
     AssertEq(frame.port, 65535);
     AssertEq(frame.mode, "direct");
     AssertEq(frame.resolver, "127.0.0.1:5354");
+    const list = "127.0.0.1:12345,127.0.0.1:12346,127.0.0.1:12347";
+    AssertEq(unpack(Pack(text,"",list,65535,"direct")).resolver,list);
+    AssertEq(Pack(text,"","127.0.0.1,127.0.0.1:53",0,"rule"),"");
+    AssertEq(unpack("\n127.0.0.1,127.0.0.1\n0\nrule\n"+text).port,-1);
     AssertEq(unpack(Pack(text, "", "", 0, "rule")).port, 0);
     AssertEq(Pack(text, "name\nmalformed", "", 0, "rule"), "");
     AssertEq(Pack(text, "", "bad\rhost", 0, "rule"), "");

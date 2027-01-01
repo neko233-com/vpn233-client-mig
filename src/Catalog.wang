@@ -101,7 +101,7 @@ pub class Catalog {
     fn valid() -> bool {
         if (self.error != "" || self.paths.Len() != self.nodes.Len() || self.paths.Len() > MAX_ENTRIES) { return false; }
         if (self.active < -1 || self.active >= self.paths.Len() || self.page < 0 || self.page > 9) { return false; }
-        if (self.port < 0 || self.port > 65535 || (self.resolver != "" && !Dns.ValidServer(self.resolver))) { return false; }
+        if (self.port < 0 || self.port > 65535 || (self.resolver != "" && !Dns.ValidResolvers(self.resolver))) { return false; }
         if (self.mode != "rule" && self.mode != "global" && self.mode != "direct") { return false; }
         const seen: Set<string> = Set.New();
         for i in 0..self.paths.Len() {
