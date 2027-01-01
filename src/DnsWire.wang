@@ -1,0 +1,331 @@
+// DNS A-message codec. It owns no sockets and never chooses a resolver.
+// The caller must check the sender and TCP framing before decoding.
+pub class Reply {
+    status: string;
+    ip: string;
+    ttl: int64;
+}
+
+pub fn Failure(status: string) -> Reply {
+    return new Reply {status:status, ip:"", ttl:0};
+}
+
+fn labelOk(data: bytes, begin: int32, end: int32) -> bool {
+    if (end <= begin || end - begin > 63 || data[begin] == 45 || data[end - 1] == 45) { return false; }
+    for i in begin..end {
+        const c = data[i] as int32;
+        if (c != 45 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn Query(host: string, id: bytes) -> bytes {
+    if (id.Len() != 2 || host.Len() > 254) { return b""; }
+    const raw = Bytes.FromString(host);
+    var end = raw.Len();
+    if (end > 0 && raw[end - 1] == 46) { end -= 1; }
+    if (end == 0 || end > 253) { return Bytes.New(0); }
+    const packet = Bytes.New(end + 18);
+    packet[0] = id[0] as int32;
+    packet[1] = id[1] as int32;
+    packet[2] = 1;
+    packet[5] = 1;
+    var begin: int32 = 0;
+    var numeric = true;
+    for i in 0..(end + 1) {
+        if (i == end || raw[i] == 46) {
+            if (!labelOk(raw, begin, i)) { return Bytes.New(0); }
+            packet[12 + begin] = i - begin;
+            begin = i + 1;
+        } else {
+            if (raw[i] < 48 || raw[i] > 57) { numeric = false; }
+            packet[13 + i] = raw[i] as int32;
+        }
+    }
+    if (numeric) { return Bytes.New(0); }
+    packet[end + 15] = 1;
+    packet[end + 17] = 1;
+    return packet;
+}
+
+fn word(packet: bytes, at: int32) -> int32 {
+    return (packet[at] as int32) * 256 + (packet[at + 1] as int32);
+}
+
+class Name {
+    text: string;
+    next: int32;
+}
+
+// A compression jump must land before this name and lowers the decoding
+// limit. For answer data it must also land at a known label boundary;
+// authority/additional RDATA is opaque and is never used to form a result.
+class Decoder {
+    labels: Set<int32>;
+
+    fn readName(packet: bytes, start: int32, strict: bool) -> Name {
+        const invalid = new Name {text:"", next:-1};
+        var cursor = start;
+        var limit = packet.Len();
+        var next: int32 = -1;
+        var hops: int32 = 0;
+        var name = "";
+        while (cursor < limit) {
+            const size = packet[cursor] as int32;
+            if (strict && hops == 0) { self.labels.Add(cursor); }
+            if (size == 0) {
+                if (name == "" && strict) { return invalid; }
+                if (next == -1) { next = cursor + 1; }
+                return new Name {text:name.ToLower(), next:next};
+            }
+            if (size >= 192) {
+                if (cursor+1 >= limit || hops >= 16) { return invalid; }
+                const pointer = word(packet,cursor)-49152;
+                if (pointer < 12 || pointer >= cursor || pointer >= start) { return invalid; }
+                if (strict && !self.labels.Has(pointer)) { return invalid; }
+                if (next == -1) { next = cursor + 2; }
+                limit = cursor;
+                cursor = pointer;
+                hops += 1;
+            } else {
+                const end = cursor + 1 + size;
+                if (end >= limit || !labelOk(packet,cursor+1,end)) { return invalid; }
+                if (name != "") { name += "."; }
+                name += packet.Slice(cursor+1,end).AsString();
+                if (name.Len() > 253) { return invalid; }
+                cursor = end;
+            }
+        }
+        return invalid;
+    }
+}
+
+class Answer {
+    owner: string;
+    alias: string;
+    ip: string;
+    ttl: int64;
+}
+
+// RFC 2181 section 8: a set high bit means a usable but uncacheable record.
+fn seconds(packet: bytes, at: int32) -> int64 {
+    if (packet[at] >= 128) { return 0; }
+    return (word(packet,at) as int64)*65536 + (word(packet,at+2) as int64);
+}
+
+fn follow(records: List<Answer>, name: string) -> Reply {
+    var current = name;
+    var ttl: int64 = 2147483647;
+    for depth in 0..9 {
+        var ip = "";
+        var target = "";
+        for i in 0..records.Len() {
+            const record = records.Get(i);
+            if (record.owner != current) { continue; }
+            // Keep the first address, but include every TTL in its RRset.
+            if (record.ttl < ttl) { ttl = record.ttl; }
+            if (record.alias != "") {
+                if (target != "" && target != record.alias) { return Failure("invalid"); }
+                target = record.alias;
+            } else if (ip == "") { ip = record.ip; }
+        }
+        if (ip != "") {
+            if (target != "") { return Failure("invalid"); }
+            return new Reply {status:"ok",ip:ip,ttl:ttl};
+        }
+        if (target == "") {
+            if (depth == 0 && records.Len() > 0) { return Failure("invalid"); }
+            return Failure("negative");
+        }
+        current = target;
+    }
+    return Failure("invalid");
+}
+
+// Requests are uncompressed, single-question, recursive IN A lookups.
+// Never accept TC or a retry hint until the transaction and question match.
+pub fn Parse(request: bytes, reply: bytes) -> Reply {
+    const invalid = Failure("invalid");
+    if (request.Len() < 19 || request.Len() > 271 || reply.Len() < request.Len() || reply.Len() > 65535) { return invalid; }
+    const length = request.Len() as int32;
+    if (word(request,2) != 256 || word(request,4) != 1 || word(request,6) != 0 ||
+    word(request,8) != 0 || word(request,10) != 0 || word(request,length-4) != 1 ||
+    word(request,length-2) != 1 || word(request,0) != word(reply,0) || word(reply,4) != 1) { return invalid; }
+    const decoder = new Decoder {labels:Set.New()};
+    const question = decoder.readName(request,12,true);
+    if (question.next != length-4) { return invalid; }
+    for i in 12..length {
+        if (request[i] != reply[i]) { return invalid; }
+    }
+    // QR=1, opcode=0, RD=1, allow AA and TC, reserved Z=0.
+    const flags = reply[2] as int32;
+    if (flags < 129 || flags > 135 || flags%2 == 0 || (reply[3]/64)%2 != 0) { return invalid; }
+    const code = (reply[3] as int32)%16;
+    if ((flags/2)%2 == 1) {
+        if (code != 0) { return invalid; }
+        return Failure("truncated");
+    }
+    if (code != 0 && code != 2 && code != 3 && code != 5) { return invalid; }
+    const count = word(reply,6);
+    const total = count + word(reply,8) + word(reply,10);
+    if (count > 32 || total > 256) { return invalid; }
+    const records: List<Answer> = List.New();
+    var cursor = length;
+    for i in 0..total {
+        const owner = decoder.readName(reply,cursor,i<count);
+        if (owner.next < 0 || owner.next+10 > reply.Len()) { return invalid; }
+        const kind = word(reply,owner.next);
+        const size = word(reply,owner.next+8);
+        const data = owner.next+10;
+        cursor = data+size;
+        if (cursor > reply.Len()) { return invalid; }
+        if (i >= count) { continue; }
+        if (word(reply,owner.next+2) != 1) { return invalid; }
+        const ttl = seconds(reply,owner.next+4);
+        if (kind == 1) {
+            if (size != 4 || code != 0) { return invalid; }
+            const ip = "{reply[data]}.{reply[data + 1]}.{reply[data + 2]}.{reply[data + 3]}";
+            records.Push(new Answer {owner:owner.text,alias:"",ip:ip,ttl:ttl});
+        } else if (kind == 5) {
+            const alias = decoder.readName(reply,data,true);
+            if (alias.next != cursor) { return invalid; }
+            records.Push(new Answer {owner:owner.text,alias:alias.text,ip:"",ttl:ttl});
+        }
+    }
+    if (cursor != reply.Len()) { return invalid; }
+    if (code == 2) { return Failure("retry"); }
+    if (code == 3 || code == 5) { return Failure("negative"); }
+    return follow(records,question.text);
+}
+
+@Test
+fn WireAnswerStrictMatching() {
+    const request = Query("a.test", Crypto.HexDecodeBytes("1234"));
+    const prefix = "123481800001000100000000016104746573740000010001";
+    const response = Crypto.HexDecodeBytes(prefix + "c00c000100010000003c0004c00002ff");
+    AssertEq(Parse(request, response).ip, "192.0.2.255");
+    for size in 0..response.Len() {
+        AssertEq(Parse(request, response.Slice(0, size)).ip, "");
+    }
+    // Mismatched ID, flags, question, answer type, class and RDLENGTH.
+    const positions: [int32] = [0, 1, 2, 3, 5, 7, 13, 21, 23, 27, 29, 35];
+    for i in 0..positions.Len() {
+        const index = positions.Get(i);
+        const original = response[index] as int32;
+        response[index] = original + 1;
+        AssertEq(Parse(request, response).ip, "");
+        response[index] = original;
+    }
+    response[2] = 131;
+    AssertEq(Parse(request, response).ip, "");
+    // b.test cannot supply an answer for a.test. Compression cycles fail.
+    const suffix = "000100010000003c0004c00002ff";
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + "0162c00e" + suffix)).ip, "");
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + "c018" + suffix)).ip, "");
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + "0161c018" + suffix)).ip, "");
+}
+
+@Test
+fn WireCnameChain() {
+    const request = Query("a.test", Crypto.HexDecodeBytes("1234"));
+    const prefix = "123481800001000200000000016104746573740000010001";
+    const alias = "c00c000500010000003c00040162c00e";
+    const address = "000100010000003c0004c0000201";
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + alias + "c024" + address)).ip, "192.0.2.1");
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + alias + "c00c" + address)).ip, "");
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + alias + "c024000500010000003c0002c00c")).ip, "");
+    AssertEq(Parse(request, Crypto.HexDecodeBytes(prefix + "0162c00e" + address + alias)).ip, "192.0.2.1");
+}
+
+@Test
+fn WireTtlUsesOnlyMatchingChain() {
+    const request = Query("a.test",Crypto.HexDecodeBytes("1234"));
+    const prefix = "123481800001000400000000016104746573740000010001";
+    const alias = "c00c000500010000001e00040162c00e";
+    const first = "c02400010001000000780004c0000201";
+    const second = "c024000100010000003c0004c0000202";
+    const unrelated = "0163c00e00010001000000010004c0000203";
+    const body = prefix+alias+first+second+unrelated;
+    const result = Parse(request,Crypto.HexDecodeBytes(body));
+    AssertEq(result.status,"ok");
+    AssertEq(result.ip,"192.0.2.1");
+    AssertEq(result.ttl,30);
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(body.Replace("003c","000a"))).ttl,10);
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(body.Replace("001e","012c"))).ttl,60);
+    // TTL zero or a reserved high bit does not discard this lookup's data.
+    for zero in ["00000000","80000000","ffffffff"] {
+        const address = Parse(request,Crypto.HexDecodeBytes(body.Replace("0000003c",zero)));
+        AssertEq(address.status,"ok");
+        AssertEq(address.ip,"192.0.2.1");
+        AssertEq(address.ttl,0);
+    }
+    const largest = "123481800001000100000000016104746573740000010001c00c000100017fffffff0004c0000201";
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(largest)).ttl,2147483647);
+}
+
+@Test
+fn WireStatusesRequireAnEchoedQuestion() {
+    const request = Query("a.test",Crypto.HexDecodeBytes("1234"));
+    const question = "0001000000000000016104746573740000010001";
+    const flags = ["8180","8183","8185","8182","8380","8780","8580","8181","8382","81c0"];
+    const statuses = ["negative","negative","negative","retry","truncated","truncated","negative","invalid","invalid","invalid"];
+    for i in 0..flags.Len() {
+        const candidate = Crypto.HexDecodeBytes("1234"+flags[i]+question);
+        const decoded = Parse(request,candidate);
+        AssertEq(decoded.status,statuses[i]);
+        AssertEq(decoded.ip,"");
+        AssertEq(decoded.ttl,0);
+        for pos in [0,1,4,5,13,21,23] {
+            const byte = candidate[pos] as int32;
+            candidate[pos] = byte+1;
+            AssertEq(Parse(request,candidate).status,"invalid");
+            candidate[pos] = byte;
+        }
+    }
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123483800001000000000000")).status,"invalid");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123483800001000100000000016104746573740000010001c0")).status,"truncated");
+    AssertEq(Parse(b"",b"").status,"invalid");
+    AssertEq(Query("a.test",b"x").Len(),0);
+    AssertEq(Query("a.test",b"abc").Len(),0);
+    for n in 0..request.Len() {
+        AssertEq(Parse(request.Slice(0,n),request).status,"invalid");
+    }
+}
+
+@Test
+fn WireRejectsInvalidStructure() {
+    const request = Query("a.test",Crypto.HexDecodeBytes("1234"));
+    const question = "016104746573740000010001";
+    const a = "c00c00010001000000780004c0000201";
+    const positive = "123481800001000100000000"+question+a;
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(positive+"00")).status,"invalid");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123481800001000100000001"+question+a)).status,"invalid");
+    // An OPT record may use the root owner but is never an A answer.
+    const opt = "0000291000000000000000";
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123481800001000100000001"+question+a+opt)).status,"ok");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123481800001000000000001"+question+a)).status,"negative");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes("123481800001002100000000"+question+a)).status,"invalid");
+    AssertEq(Parse(request,Bytes.New(65536)).status,"invalid");
+    const prefix = "123481800001000200000000"+question;
+    const alias = "c00c000500010000003c00040162c00e";
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(prefix+alias+alias.Replace("0162","0163"))).status,"invalid");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(prefix+alias+a)).status,"invalid");
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(prefix+alias+"c024000500010000003c0002c00c")).status,"invalid");
+    // A pointer into an unrelated RDATA field must not masquerade as the question owner.
+    const unknown = "c00c00100001000000200008"+question.Substr(0,16);
+    AssertEq(Parse(request,Crypto.HexDecodeBytes(prefix+unknown+a.Replace("c00c","c024"))).status,"invalid");
+}
+
+@Test
+fn WireLargerThanUdp() {
+    const request = Query("a.test",Crypto.HexDecodeBytes("1234"));
+    var message = "123481800001002000000000016104746573740000010001";
+    for i in 0..31 { message += "c00c000100010000001f0004c0000201"; }
+    const packet = Crypto.HexDecodeBytes(message+"c00c00010001000000030004c0000202");
+    Assert(packet.Len() > 512);
+    AssertEq(Parse(request,packet).ip,"192.0.2.1");
+    AssertEq(Parse(request,packet).ttl,3);
+    AssertEq(Parse(request,packet.Slice(0,512)).status,"invalid");
+}
