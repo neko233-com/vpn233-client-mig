@@ -14,7 +14,7 @@
 | L12 | window | src/Window.wang |
 | L14 | gateway | src/Gateway.wang、src/Rotation.wang、src/Udp.wang、src/Worker.wang、src/Monitor.wang |
 | L15 | protocol | src/Protocol.wang、src/Datagram.wang、src/RequestBody.wang |
-| L16 | dns | src/Dns.wang |
+| L16 | dns | src/Dns.wang、src/DnsWire.wang、src/DnsTransport.wang |
 | L17 | profile | src/Profile.wang、src/FlowYaml.wang、src/Policy.wang |
 | L18 | input | src/Input.wang、src/Workspace.wang、src/Catalog.wang、src/ViewPreferences.wang |
 | L19 | upstream | src/Upstream.wang |

@@ -110,7 +110,9 @@
       "id": "L16",
       "name": "dns",
       "owns": [
-        "src/Dns.wang"
+        "src/Dns.wang",
+        "src/DnsWire.wang",
+        "src/DnsTransport.wang"
       ],
       "mode": "write"
     },

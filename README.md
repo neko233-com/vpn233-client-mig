@@ -73,6 +73,19 @@ wang run . -- serve examples/chain.yaml --node local-socks
 - 节点与地图共享策略组选择。地图只显示当前组直接包含的具体节点；嵌套组、DIRECT、REJECT 不是地理节点。切换仍由运行中的代理确认，已打开的连接不受影响。
 - **「测试全部」会主动联网**，最多 4 个并发，经配置中的 HTTP / SOCKS5 节点请求建立到固定 `www.gstatic.com:443` 的隧道。显示的毫秒数包含解析上游、连接和代理协商，不含目标 TLS 握手、HTTP 请求，不代表网站可用或下载速度。只有手动点击才开始。取消会停止派发并丢弃迟到结果；已拨出的任务在超时内结束。结果仅驻留内存，配置来源、解析器或监听端口变化时清空。
 
+## DNS 主备和缓存
+
+在 DNS 页按优先级输入 1 至 3 个不同的 IPv4 地址，使用英文逗号分隔，不加空格。点击「保存并应用」后，页面列出实际生效的顺序。留空关闭本地查询；已填写的 IP 和 localhost 无需网络解析。命令行示例（仅校验，不启动代理）：
+
+```powershell
+wang run . -- check examples/local.yaml --dns "127.0.0.1:1053,127.0.0.1:2053"
+```
+
+- 只查询用户指定的解析器。默认端口为 53，仅 `127.0.0.1` 可指定其他端口；拒绝重复、首段为零及多播或保留高段地址。外部 DNS 属于明文传输，备用服务器可能看到同一查询。不要填写不信任的地址。
+- 直连域名和节点服务器使用 A 记录。先请求 UDP，只有来源、事务 ID、问题都匹配的截断应答才会向同一端点重试 TCP。只在超时、网络失败或 SERVFAIL 后顺序切换。不存在的域名、没有 A 记录、拒绝及畸形应答不会触发下一台解析器。全部尝试共享 1 秒预算，不回退到系统 DNS。
+- 每个代理实例最多在内存缓存 128 条成功结果。有效期取命中的 CNAME 链和 A 记录集最短 TTL，最长 300 秒。TTL 为零或最高位为 1 时不缓存。配置成功切换、订阅刷新或停止代理后清空；未通过校验的配置不影响已有缓存。节点手动测试和单次下载不共享代理缓存。
+- 经过代理的目标主机名仍交给上游；拒绝的请求不发起目标解析。域名查询和连接建立有时间限制，但仍可能短暂阻塞同一网络线程。
+
 ## 轮询负载均衡
 
 [pool.yaml](examples/pool.yaml) 展示了手动组 Browsing 如何选择 Pool。Pool 的 `type: load-balance` 和 `strategy: round-robin` 都要显式填写。该功能参考 [Mihomo 负载均衡](https://wiki.metacubex.one/config/proxy-groups/load-balance/) 的轮询策略，只处理静态节点列表，不接受其他策略、外部提供者、健康检查 URL 或自动测速参数。
@@ -122,7 +135,7 @@ wang run . -- route example.org examples/transport.yaml --network udp --in-type 
 - 使用当前目录下的 UTF-8 YAML 文件（不超过 256 KiB）。只读，不导入或覆盖旧客户端的数据。支持 `mixed-port`（省略为 7770）、`proxies`、`proxy-groups` 和非空 `rules`，可用缩进列表或单行内联映射和列表，见 [示例](examples/groups.yaml)。不支持的字段会报错。
 - 节点为无认证的 `http`（CONNECT）或 `socks5`（TCP CONNECT、可选 UDP ASSOCIATE），需要 name/type/server/port。未指定 `--node` 时使用第一项。**这两种代理协议本身不加密流量。**
 - 除上述条件外，规则还支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定任意已声明节点或选择组。无匹配拒绝。
-- 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。本机回环 DNS 还可写为 `127.0.0.1:端口`。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
+- 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；解析其他节点服务器或直连域名需显式设置 DNS，详见上文。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
 - `proxy-groups` 最多支持 64 个组（手动与轮询合计）。`type: select` 手动组可嵌套、前向引用，默认选择第一项。循环、空组、未知成员、重复名称或不支持的策略会拒绝整个候选配置。可重复指定 `--select 组名 成员`；`--node` 设置默认节点。组名为 `PROXY` 时该组接管规则中的同名目标。Global 模式使用默认节点。工作区文件格式升级至版本 2，仍读取旧版选择。
 - 同一回环端口支持 HTTP CONNECT、SOCKS5 TCP、UDP ASSOCIATE 以及普通 `http://` 绝对地址请求。普通请求只转发一笔交易，支持 Content-Length 和 chunked 流式请求体；要求 Host 一致，不转发逐跳字段、代理认证或后续流水线请求。不支持协议升级、非空分块尾字段和持久连接。普通 HTTP 不提供端到端加密。
 - 暂不支持全设备 TUN、系统代理接管、托盘、自动更新及旧版全部页面。不要用开发版替换正式安装。
@@ -141,7 +154,7 @@ TLS 使用 Wang 内建 `Net.Tls*`。HTTP 生态库是 [wang-http](https://github
 
 下载工具只做传输和 HTTP/UTF-8 校验，原子新建文件、拒绝覆盖，不自动加载或执行。须另做配置校验。订阅可能含敏感信息，只应写入受限目录，不要提交或分享。**桌面版和普通 CLI 只加载本地 YAML，不支持 HTTPS 节点。** 当前 Wang 1.1.0 无法把 CPU 窗口和 TLS 合并到同一 Windows 程序，遇到该配置会报错而非转直连。
 
-**macOS arm64 加密版 CLI**：`wang task macos` 另生成 `build/macos-arm64/cli/vpn233`，可用 `check home.source --subscription --ca root.der --dns <IPv4>` 在内存中验证订阅并查看响应提供的配额；`serve` 使用同样参数。支持 `type: https` 或 `type: http` 加 `tls: true` 以及可选 `sni`。不接受跳过证书验证。加密版 CLI 的描述文件可选第二行 `refresh=6h`、`12h`、`24h`、`3d` 或 `7d`（均使用 `refresh=` 前缀），不填则不自动刷新。间隔从上次请求完成时计算。更新在后台运行，不变更监听端口；下载失败、失去选中节点、非法策略组或端口变化时保留旧配置。刷新只更新内存，不写回订阅文件，不由桌面进程调用。
+**macOS arm64 加密版 CLI**：`wang task macos` 另生成 `build/macos-arm64/cli/vpn233`，可用 `check home.source --subscription --ca root.der --dns <SERVERS>` 在内存中验证订阅并查看响应提供的配额；`serve` 使用同样参数。支持 `type: https` 或 `type: http` 加 `tls: true` 以及可选 `sni`。不接受跳过证书验证。加密版 CLI 的描述文件可选第二行 `refresh=6h`、`12h`、`24h`、`3d` 或 `7d`（均使用 `refresh=` 前缀），不填则不自动刷新。间隔从上次请求完成时计算。更新在后台运行，不变更监听端口；下载失败、失去选中节点、非法策略组或端口变化时保留旧配置。刷新只更新内存，不写回订阅文件，不由桌面进程调用。
 
 ## 会话监控
 
