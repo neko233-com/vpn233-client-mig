@@ -22,6 +22,11 @@ fn main() {
   - {name: Hong Kong, type: http, server: localhost, port: 8118}
   - {name: Unlisted, type: http, server: localhost, port: 8119}
 rules:
+  - AND,((NETWORK,UDP),(DST-PORT,53/443)),Tokyo B
+  - DOMAIN-WILDCARD,*.blocked.test,REJECT
+  - DOMAIN-SUFFIX,example.org,Tokyo A
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IN-TYPE,HTTP/SOCKS,PROXY
   - MATCH,PROXY
 "#;
         ui.workspace.state.Open("fixture.yaml",text,"","");

@@ -61,11 +61,31 @@ wang run . -- serve examples/chain.yaml --node local-socks
 - 每个关联拥有独立客户端端口、直连出口和最多 4 个上游中继。直连仅接收最近 120 秒联系过的至多 64 个地址与端口的回复。最多 16 个关联，计入 127 个总连接限制。有效 SOCKS5 UDP 帧不超过 65507 字节（含地址头），不支持分片重组。
 - 连接页按关联展示，统计成功发送的有效负载，不计 SOCKS5 头。多个目标共用同一关联时不把总流量归给最后一个目标。TCP 控制连接关闭、手动断开或空闲 120 秒会释放关联。切换节点、模式或配置成功后丢弃旧出口及回复许可，下一包使用新规则。UDP 代理不等于 TUN 或系统代理。
 
+## 规则与命中查询
+
+桌面规则页支持「默认、类型、策略、域名」四种排序，左右键切换。点击规则查看完整订阅原文，Esc 或 Enter 返回。排序和过滤只影响显示，行号和生效顺序始终以订阅为准。
+
+- `NETWORK` 区分 TCP 与 UDP。`IN-TYPE` 区分 HTTP（含 CONNECT）与 SOCKS（含 UDP），也可以写 `HTTP/SOCKS`。
+- `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别使用请求目标端口、本地客户端源端口和实际接收该连接的监听端口。UDP 使用已绑定的客户端数据报源端口和控制连接的混合监听端口。端口范围写为 `80/443/8000-8090`，也可用逗号分隔；1–65535，最多 64 段，不接受前导零和逆序区间。
+- `DOMAIN-WILDCARD` 匹配完整域名，`*` 表示零个或多个字符（可跨点），`?` 表示一个字符。不对 IP 字面量执行域名通配符匹配。
+- `AND` 和 `OR` 至少需要两个子条件；`NOT` 只能有一个。允许最多 8 层逻辑、每条总计 64 个条件和运算符。原始规则不超过 640 字符，策略名替换为内部动作后不超过 512 字符。每个候选配置生效前会校验所有分支，未命中一律拒绝。
+- 语法参考 [Mihomo 路由规则](https://wiki.metacubex.one/config/rules/)和[端口范围](https://wiki.metacubex.one/handbook/syntax/)。这是受限子集：匹配到不支持 UDP 的上游时直接拒绝，不继续尝试后面的直连规则。
+
+使用 [transport.yaml](examples/transport.yaml) 离线查询，不会启动监听或产生目标流量。下面两个请求使用相同主机和端口，TCP 经 Relay，UDP 被拒绝。
+
+```powershell
+wang run . -- explain example.org examples/transport.yaml --network tcp --in-type http --port 443
+wang run . -- explain example.org examples/transport.yaml --network udp --in-type socks --port 443
+wang run . -- route example.org examples/transport.yaml --network udp --in-type socks --port 53 --src-port 51823
+```
+
+`route` 只输出动作，`explain` 另显示命中的原始规则及实际选择的节点。只需提供判定所必需的参数，监听端口来自配置。如果缺少信息导致无法判断首条命中，命令退出码为 2；不会假设协议、端口或跳到下一条。
+
 ## 配置和边界
 
 - 使用当前目录下的 UTF-8 YAML 文件（不超过 256 KiB）。只读，不导入或覆盖旧客户端的数据。支持 `mixed-port`（省略为 7770）、`proxies`、`proxy-groups` 和非空 `rules`，可用缩进列表或单行内联映射和列表，见 [示例](examples/groups.yaml)。不支持的字段会报错。
 - 节点为无认证的 `http`（CONNECT）或 `socks5`（TCP CONNECT、可选 UDP ASSOCIATE），需要 name/type/server/port。未指定 `--node` 时使用第一项。**这两种代理协议本身不加密流量。**
-- 规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定任意已声明节点或选择组。无匹配拒绝。
+- 除上述条件外，规则还支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定任意已声明节点或选择组。无匹配拒绝。
 - 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。本机回环 DNS 还可写为 `127.0.0.1:端口`。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
 - `proxy-groups` 支持最多 64 个 `type: select` 组，可嵌套、前向引用，默认选择第一项。循环、空组、未知成员、重复名称或不支持的策略会拒绝整个候选配置。可重复指定 `--select 组名 成员`；`--node` 设置默认节点。组名为 `PROXY` 时该组接管规则中的同名目标。Global 模式使用默认节点。工作区文件格式升级至版本 2，仍读取旧版选择。
 - 同一回环端口支持 HTTP CONNECT、SOCKS5 TCP、UDP ASSOCIATE 以及普通 `http://` 绝对地址请求。普通请求只转发一笔交易，支持 Content-Length 和 chunked 流式请求体；要求 Host 一致，不转发逐跳字段、代理认证或后续流水线请求。不支持协议升级、非空分块尾字段和持久连接。普通 HTTP 不提供端到端加密。

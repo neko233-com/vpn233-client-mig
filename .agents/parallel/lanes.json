@@ -21,7 +21,8 @@
         "src/Typography.wang",
         "src/FontData.wang",
         "src/SessionViews.wang",
-        "src/WorkspaceView.wang"
+        "src/WorkspaceView.wang",
+        "src/RuleList.wang"
       ],
       "mode": "write"
     },
@@ -56,7 +57,8 @@
       "id": "L07",
       "name": "rules",
       "owns": [
-        "src/Rules.wang"
+        "src/Rules.wang",
+        "src/RuleFields.wang"
       ],
       "mode": "write"
     },

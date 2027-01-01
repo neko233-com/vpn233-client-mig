@@ -1,6 +1,7 @@
 // Run on a native desktop host. Non-activating test surface, no listener or user data.
 import "../src/Desktop.wang" as Desktop;
 import Binary;
+import Checksum;
 
 fn main() {
     const ui = Desktop.Open(false);
@@ -14,7 +15,15 @@ fn main() {
         if (info.Len() != 80 || Binary.read_le(info, 32, 8) != page + 1) { ok = false; break; }
     }
     if (ok) {
-        const text = "proxies:\n  - \{name: Tokyo, type: http, server: localhost, port: 8110\}\nproxy-groups:\n  - \{name: Region, type: select, proxies: [Tokyo, REJECT]\}\nrules:\n  - MATCH,Region\n";
+        const text = r#"proxies:
+  - {name: Tokyo, type: http, server: localhost, port: 8110}
+proxy-groups:
+  - {name: Region, type: select, proxies: [Tokyo, REJECT]}
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,53/443)),REJECT
+  - DOMAIN-WILDCARD,*.test,DIRECT
+  - MATCH,Region
+"#;
         ui.workspace.state.Open("sample.yaml",text,"","");
         ui.Select(1);
         ui.workspace.Choose(1,232,false);
@@ -26,10 +35,20 @@ fn main() {
         ui.workspace.ReleaseMap(680,344,false);
         ui.dirty = true;
         if (ui.Tick(false) == "error") { ok = false; }
+        ui.Select(2);
+        const original = Checksum.crc32(ui.Draw().pixels);
+        ui.workspace.Choose(2,ui.workspace.Hit(2,718,104),false);
+        Assert(original != Checksum.crc32(ui.Draw().pixels));
+        if (ui.Tick(false) == "error") { ok = false; }
+        ui.workspace.Choose(2,ui.workspace.Hit(2,399,191),false);
+        Assert(ui.workspace.Modal());
+        ui.dirty = true;
+        if (ui.Tick(false) == "error") { ok = false; }
+        Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 13) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 15) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: ten pages, group controls, populated map and rotated frame committed");
+    Io.Println("Native window: ten pages, group controls, map rotation, sorted rules and original detail committed");
 }

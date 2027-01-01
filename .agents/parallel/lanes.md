@@ -5,11 +5,11 @@
 | ID | 模块 | 可写路径 |
 | --- | --- | --- |
 | L00 | integration | * |
-| L01 | desktop | src/Desktop.wang、src/Dashboard.wang、src/Appearance.wang、src/Typography.wang、src/FontData.wang、src/Icons.wang、src/SessionViews.wang、src/WorkspaceView.wang |
+| L01 | desktop | src/Desktop.wang、src/Dashboard.wang、src/Appearance.wang、src/Typography.wang、src/FontData.wang、src/Icons.wang、src/SessionViews.wang、src/WorkspaceView.wang、src/RuleList.wang |
 | L02 | offline geography | src/Geo.wang、src/Coast.wang |
 | L03 | map | src/Globe.wang、src/Atlas.wang |
 | L04 | node timing | src/Latency.wang、src/DelayBoard.wang |
-| L07 | rules | src/Rules.wang |
+| L07 | rules | src/Rules.wang、src/RuleFields.wang |
 | L11 | HTTPS | src/Https.wang、src/Subscription.wang、src/Fetch.wang、src/SecureMain.wang、src/Refresh.wang、src/RefreshWorker.wang、src/transport/ |
 | L12 | window | src/Window.wang |
 | L14 | gateway | src/Gateway.wang、src/Udp.wang、src/Worker.wang、src/Monitor.wang |
