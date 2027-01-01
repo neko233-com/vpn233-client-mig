@@ -6,6 +6,7 @@ import Utf8;
 import "Https.wang" as Https;
 import "Subscription.wang" as Subscription;
 import "Dns.wang" as Dns;
+import "Version.wang" as Version;
 
 fn fetch(args: List<string>) -> string {
     if (args.Len() != 4) { return "expected DESCRIPTOR ROOT.der SERVER_IPV4 NEW.yaml"; }
@@ -29,7 +30,9 @@ fn fetch(args: List<string>) -> string {
 }
 
 fn main() {
-    const error = fetch(OperatingSystem.args());
+    const args = OperatingSystem.args();
+    if (args.Len() == 1 && args.Get(0) == "--version") { Io.Println(Version.Label()); return; }
+    const error = fetch(args);
     if (error != "") {
         Io.Println("vpn233-fetch: " + error);
         OperatingSystem.exit(2);

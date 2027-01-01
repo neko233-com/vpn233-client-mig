@@ -1,4 +1,6 @@
 import OperatingSystem;
+import Binary;
+import "Version.wang" as Version;
 import "Latency.wang" as Latency;
 import "Desktop.wang" as Desktop;
 import "Input.wang" as Input;
@@ -52,10 +54,36 @@ fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<strin
     return command;
 }
 
+// Run before opening the workspace, reading preferences or launching tasks.
+// Check the actual native surface revision, not just an in-memory drawing.
+fn checkWindow() -> bool {
+    const ui = Desktop.Open(false);
+    if (!ui.Available()) { return false; }
+    var ok = true;
+    for i in 0..2 {
+        ui.options.Set(i == 1,"info");
+        ui.Select(i);
+        if (ui.Tick(false) != "") { ok = false; break; }
+        const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle),b"");
+        if (info.Len() != 80 || Binary.read_le(info,32,8) != i+1) { ok = false; break; }
+    }
+    ui.Close();
+    return ok;
+}
+
 fn main() {
     const args = OperatingSystem.args();
-    if (args.Len() == 1 && args.Get(0) == "--help") {
-        Io.Println("vpn233 [PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]]");
+    if (args.Len() > 0 && args.Get(0).StartsWith("--")) {
+        const command = args.Get(0);
+        if (args.Len() != 1) { Input.Fail("unexpected diagnostic arguments"); return; }
+        if (command == "--version") { Io.Println(Version.Label()); return; }
+        if (command == "--check-window") {
+            if (!checkWindow()) { Input.Fail("native window check failed"); return; }
+            Io.Println(Version.Label()+" | native window: 2 frames committed");
+            return;
+        }
+        if (command != "--help") { Input.Fail("unknown option; use --help"); return; }
+        Io.Println("vpn233 [--version | --check-window | PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]]");
         return;
     }
     const ui = Desktop.Model();

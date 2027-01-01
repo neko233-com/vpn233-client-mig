@@ -11,6 +11,7 @@ fn main() {
     const args = OperatingSystem.args();
     const first = Cli.Command(args);
     if (first == 0) {
+        if (args.Len() == 1 && args.Get(0) == "--version") { return; }
         Io.Println("HTTPS: use a local descriptor as PROFILE and add --subscription --ca ROOT.der");
         return;
     }

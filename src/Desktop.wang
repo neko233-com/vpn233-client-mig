@@ -10,6 +10,7 @@ import "SessionViews.wang" as Views;
 import "ViewPreferences.wang" as Preferences;
 import "Worker.wang" as Worker;
 import "Monitor.wang" as Monitor;
+import "Version.wang" as Version;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
@@ -310,7 +311,7 @@ pub class Session {
         }
         UI.Text(c,60,23,"VPN233",UI.Ink,16,true);
         c.Rect(127,21,64,21,UI.Highlight,10);
-        UI.Text(c,133,26,"0.10.0-dev",UI.Muted,11,false);
+        UI.Text(c,133,26,Version.Value,UI.Muted,11,false);
         const icons = ["home","nodes","rules","link","chart","log","layers","dns","settings","map"];
         const tones = [UI.Accent,UI.Accent,UI.Purple,UI.Download,UI.Download,UI.Danger,UI.Accent,UI.Muted,UI.Muted,UI.Accent];
         for i in 0..PAGE_COUNT {
