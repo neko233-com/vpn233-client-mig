@@ -7,6 +7,7 @@ import "Policy.wang" as Policy;
 import "Dns.wang" as Dns;
 
 const FILE = "vpn233.local.json";
+const FORMAT = 2;
 const MAX_ENTRIES = 64;
 const MAX_BYTES = 131072;
 
@@ -122,7 +123,7 @@ pub class Catalog {
             Json.Push(nodes, Json.FromString(self.nodes.Get(i)));
         }
         const doc = Json.Object();
-        Json.Put(doc, "version", Json.FromI64(2));
+        Json.Put(doc, "version", Json.FromI64(FORMAT));
         Json.Put(doc, "paths", paths);
         Json.Put(doc, "nodes", nodes);
         Json.Put(doc, "active", Json.FromI64(self.active));
@@ -201,8 +202,7 @@ pub fn Decode(text: string) -> Catalog {
     }
     const doc = Json.Parse(text);
     if (Json.Type(doc) != "object" || Json.Len(doc) != 8) { return damaged(); }
-    const version = integer(doc,"version");
-    if (version != 1 && version != 2) { return damaged(); }
+    if (integer(doc,"version") != FORMAT) { return damaged(); }
     const paths = Json.Get(doc, "paths");
     const nodes = Json.Get(doc, "nodes");
     const resolver = Json.Get(doc, "resolver");
@@ -221,7 +221,6 @@ pub fn Decode(text: string) -> Catalog {
         const node = Json.Get(nodes, key);
         if (Json.Type(path) != "string" || Json.Type(node) != "string") { return damaged(); }
         c.paths.Push(Json.AsString(path).Replace("\\", "/"));
-        if (version == 1 && Json.AsString(node).Contains("\t")) { return damaged(); }
         c.nodes.Push(Json.AsString(node));
     }
     if (!c.valid()) { return damaged(); }
@@ -308,8 +307,10 @@ fn CatalogWire() {
     Assert(c.Select("test.yaml", "上海 - \"1\""));
     c.port = 2000;
     const wire = c.Encode();
-    const legacy = wire.Replace("\"version\":2", "\"version\":1");
-    AssertEq(Decode(legacy).error, "");
+    for version in ["1","3"] {
+        const other = Decode(wire.Replace("\"version\":2", "\"version\":"+version));
+        Assert(other.error != "" && other.paths.Len() == 0 && other.active == -1);
+    }
     Assert(!c.Select("bad.yaml","user\tincomplete"));
     const restored = Decode(wire);
     AssertEq(restored.error, "");

@@ -111,7 +111,27 @@ fn main() {
     Assert(!state.Ready());
     AssertEq(FileSystem.read_text(file),grouped);
     AssertEq(Catalog.Load().active,-1);
+
+    // Valid local references in an earlier format are not startup input.
+    const source = Catalog.New();
+    Assert(source.Select(file,"indigo"));
+    source.page = 8;
+    source.mode = "global";
+    const old = source.Encode().Replace("\"version\":2","\"version\":1");
+    Assert(old.Contains("\"version\":1"));
+    FileSystem.write_text_atomic("vpn233.local.json",old);
+    const session = Workspace.New();
+    session.Restore();
+    Assert(session.failed && !session.Ready() && session.book.paths.Len() == 0);
+    AssertEq(session.book.page,0);
+    AssertEq(session.book.mode,"rule");
+    session.Import("other.yml");
+    while (session.Busy()) { session.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(session.Ready() && session.failed && session.message.StartsWith("Session only"));
+    AssertEq(session.ActivePath(),"other.yml");
+    AssertEq(FileSystem.read_text("vpn233.local.json"),old);
+    AssertEq(FileSystem.read_text(file),grouped);
     req.Send("");
     Assert(files.Join());
-    Io.Println("Workspace import, live commit, rollback, settings, restart and forget passed");
+    Io.Println("Workspace import, live commit, rollback, settings, restart, forget and no migration passed");
 }
