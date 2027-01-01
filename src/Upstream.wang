@@ -1,13 +1,14 @@
+import Binary;
 import Uri;
 
 // Bounded, recoverable TCP opens in Wang 1.1 accept literal IPv4 only.
 // A name sent to a proxy must not be resolved locally.
-fn openSocket(host: string, port: int64) -> int64 {
+fn openSocket(host: string, port: int64, timeout: int32) -> int64 {
     if (port < 1 || port > 65535) { return -1; }
     var ip = host;
     if (ip == "localhost") { ip = "127.0.0.1"; }
     if (ipv4(ip).Len() != 4) { return -1; }
-    const fd = Net.TryTcpOpen("{ip}:{port}", 5000);
+    const fd = Net.TryTcpOpen("{ip}:{port}", timeout);
     if (fd <= 0) { return -1; }
     return fd;
 }
@@ -115,13 +116,17 @@ fn httpConnect(fd: int64, host: string, port: int64, deadline: int64) -> bool {
     return false;
 }
 
-fn socksConnect(fd: int64, addr: bytes, atyp: int32, port: int64, deadline: int64) -> bool {
+fn socksCommand(fd: int64, request: bytes, reply: bytes, deadline: int64) -> bool {
     const greeting = Bytes.New(3);
     greeting[0] = 5;
     greeting[1] = 1;
-    const reply = Bytes.New(257);
     if (!transfer(fd, greeting, 3, true, deadline) || !transfer(fd, reply, 2, false, deadline)) { return false; }
     if (reply[0] != 5 || reply[1] != 0) { return false; }
+    if (!transfer(fd, request, request.Len(), true, deadline) || !transfer(fd, reply, 4, false, deadline)) { return false; }
+    return reply[0] == 5 && reply[1] == 0 && reply[2] == 0;
+}
+
+fn socksConnect(fd: int64, addr: bytes, atyp: int32, port: int64, deadline: int64) -> bool {
     const request = Bytes.New(addr.Len() + 6);
     request[0] = 5;
     request[1] = 1;
@@ -133,8 +138,8 @@ fn socksConnect(fd: int64, addr: bytes, atyp: int32, port: int64, deadline: int6
     }
     request[4 + i] = (port / 256) as int32;
     request[5 + i] = (port % 256) as int32;
-    if (!transfer(fd, request, request.Len(), true, deadline) || !transfer(fd, reply, 4, false, deadline)) { return false; }
-    if (reply[0] != 5 || reply[1] != 0 || reply[2] != 0) { return false; }
+    const reply = Bytes.New(257);
+    if (!socksCommand(fd, request, reply, deadline)) { return false; }
     var count: int64 = 0;
     if (reply[3] == 1) { count = 4; }
     else if (reply[3] == 4) { count = 16; }
@@ -145,13 +150,45 @@ fn socksConnect(fd: int64, addr: bytes, atyp: int32, port: int64, deadline: int6
     return count > 0 && transfer(fd, reply, count + 2, false, deadline);
 }
 
+// Request an unspecified source. Only an IPv4 relay at the configured
+// upstream is admissible; a wildcard BND.ADDR means that same upstream.
+fn socksAssociate(fd: int64, server: bytes, peer: bytes, deadline: int64) -> bool {
+    const request = Crypto.HexDecodeBytes("05030001000000000000");
+    const reply = Bytes.New(8);
+    if (!socksCommand(fd,request,reply,deadline) || reply[3] != 1) { return false; }
+    if (!transfer(fd,reply,6,false,deadline) || (reply[4] == 0 && reply[5] == 0)) { return false; }
+    var wildcard = true;
+    var same = true;
+    for i in 0..4 {
+        if (reply[i] != 0) { wildcard = false; }
+        if (reply[i] != server[i]) { same = false; }
+    }
+    if (!wildcard && !same) { return false; }
+    for i in 0..4 { reply[i] = server[i] as int32; }
+    return Binary.copy(peer,0,reply,0,8);
+}
+
+// The caller owns the nonblocking TCP control socket for the lifetime
+// of the association. Never publish a partial UDP peer on failure.
+pub fn Associate(server: string, port: int64, peer: bytes) -> int64 {
+    const ip = ipv4(server);
+    if (peer.Len() != 8 || ip.Len() != 4 || ip[0] == 0 || ip[0] >= 224) { return -1; }
+    const deadline = Time.NowMs()+1000;
+    const fd = openSocket(server,port,1000);
+    if (fd < 0) { return -1; }
+    Net.TcpSetNonblocking(fd,true);
+    if (socksAssociate(fd,ip,peer,deadline)) { return fd; }
+    Net.Close(fd);
+    return -1;
+}
+
 pub fn Dial(kind: string, server: string, port: int64, host: string, targetPort: int64) -> int64 {
     if (targetPort < 1 || targetPort > 65535) { return -1; }
-    if (kind == "direct") { return openSocket(host, targetPort); }
+    if (kind == "direct") { return openSocket(host, targetPort, 5000); }
     if (kind != "http" && kind != "socks5") { return -1; }
     const addr = addressBytes(host);
     if (addr.Len() == 0) { return -1; }
-    const fd = openSocket(server, port);
+    const fd = openSocket(server, port, 5000);
     if (fd < 0) { return -1; }
     Net.TcpSetNonblocking(fd, true);
     const deadline = Time.NowMs() + 5000;
@@ -279,4 +316,47 @@ fn upstreamMalformedHeadersAndTimeout() {
     Assert(!transfer(fd, buf, 1, false, Time.NowMs() + 1000));
     Net.Close(fd);
     Net.Close(listener);
+}
+
+fn checkAssociate(response: string, expected: string) {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const fd = Net.TryTcpOpen(Net.LocalAddr(listener),1000);
+    const remote = Net.TcpAccept(listener);
+    Net.TcpSetNonblocking(fd,true);
+    Net.TcpSendHex(remote,response);
+    const peer = Crypto.HexDecodeBytes("ffffffffffffffff");
+    const ok = socksAssociate(fd,ipv4("127.0.0.1"),peer,Time.NowMs()+1000);
+    if (expected == "") {
+        Assert(!ok);
+        AssertEq(Crypto.HexEncode(peer),"ffffffffffffffff");
+    } else {
+        Assert(ok);
+        AssertEq(Crypto.HexEncode(peer),expected);
+        const wire = Bytes.New(13);
+        Net.TcpSetNonblocking(remote,true);
+        Assert(transfer(remote,wire,13,false,Time.NowMs()+1000));
+        AssertEq(Crypto.HexEncode(wire),"05010005030001000000000000");
+    }
+    Net.Close(fd);
+    Net.Close(remote);
+    Net.Close(listener);
+}
+
+@Test
+fn upstreamUdpAssociate() {
+    checkAssociate("0500050000017f00000180ff","7f00000180ff0000");
+    checkAssociate("050005000001000000000035","7f00000100350000");
+    checkAssociate("05ff","");
+    checkAssociate("050005070001","");
+    checkAssociate("050005000101","");
+    checkAssociate("050005000003","");
+    checkAssociate("050005000004","");
+    checkAssociate("0500050000017f0000021234","");
+    checkAssociate("0500050000017f0000010000","");
+    const peer = Bytes.New(8);
+    AssertEq(Associate("127.0.0.1",0,peer),-1);
+    AssertEq(Associate("127.0.0.1",1080,Bytes.New(7)),-1);
+    AssertEq(Associate("example.org",1080,peer),-1);
+    AssertEq(Associate("0.0.0.0",1080,peer),-1);
+    AssertEq(Associate("255.255.255.255",1080,peer),-1);
 }
