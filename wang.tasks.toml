@@ -29,6 +29,7 @@ cmds = [
     "wang check tests/SwitchSmoke.wang",
     "wang check tests/ForwardSmoke.wang",
     "wang check tests/LatencySmoke.wang",
+    "wang check tests/NodeTimingSmoke.wang",
     "wang check tests/UdpSmoke.wang",
     "wang check tests/RuleSmoke.wang",
     "wang check tests/PoolSmoke.wang",

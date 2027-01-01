@@ -303,6 +303,7 @@ pub class Session {
     fn key(vk: int32) -> string {
         if (self.starting && self.pending == "") { return ""; }
         if (self.pending == "" && (self.workspace.Modal() || self.workspacePage()) && self.workspace.Key(self.page, vk, self.running)) {
+            self.pointer.Cancel();
             self.dirty = true;
             return "";
         }
@@ -372,7 +373,7 @@ pub class Session {
             } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
                 command = self.key(event.key);
             } else if (event.kind == NativeWindow.TextInput && self.pending == "" && self.workspacePage()) {
-                if (self.workspace.Input(self.page,event.text)) { self.dirty = true; }
+                if (self.workspace.Input(self.page,event.text)) { self.pointer.Cancel(); self.dirty = true; }
             } else if (event.kind == NativeWindow.TextInput && !blocked && (self.page == 3 || self.page == 5)) {
                 if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
             } else if (event.kind == NativeWindow.Scroll && self.page != 0 &&
@@ -758,6 +759,31 @@ rules:
     AssertEq(state.selected, "east");
     AssertEq(state.book.nodes.Get(0),"east\tSelect\twest");
     AssertEq(state.rules,"MATCH,Select");
+}
+
+@Test
+fn NodeSortCancelsHeldCard() {
+    const ui = Model();
+    const text = r#"proxies:
+  - {name: Tokyo, type: http, server: localhost, port: 8111}
+  - {name: London, type: http, server: localhost, port: 8112}
+rules:
+  - MATCH,PROXY
+"#;
+    ui.workspace.state.Open("timing.yaml",text,"","");
+    ui.Select(Pages.Nodes);
+    ui.pointer.Down(ui.hit(490,182));
+    ui.key(39);
+    Assert(!ui.pointer.Released(ui.hit(490,182)));
+    ui.Click(641,165);
+    const samples = ui.workspace.samples;
+    Assert(samples.Pending("London") && !samples.Pending("Tokyo"));
+    AssertEq(ui.workspace.state.selected,"Tokyo");
+    AssertEq(samples.planned,1);
+    AssertEq(ui.hit(641,165),0);
+    ui.key(27);
+    Assert(!samples.busy);
+    AssertEq(ui.workspace.state.selected,"Tokyo");
 }
 
 @Test

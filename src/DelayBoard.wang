@@ -128,7 +128,7 @@ pub class Board {
             }
         }
         const ms = ParseI64(fields[2]);
-        if (ms == 0 || ms < -2) { return false; }
+        if (ms == 0 || ms < -2 || ms > 11000) { return false; }
         self.values.Set(fields[1], ms);
         self.completed += 1;
         if (ms > 0) { self.successful += 1; }
@@ -293,7 +293,7 @@ fn ScopedTimingKeepsOtherSamples() {
     Assert(!b.Pending("A") && b.Pending("沪 B") && b.Pending("C"));
     const second = ToString(b.generation)+"\t";
     Assert(!b.Receive(first+"C\t10") && !b.Receive(second+"A\t8"));
-    for result in ["","0","-3","4s","2.4","98765432109876543210"] {
+    for result in ["","0","-3","4s","2.4","11001","98765432109876543210"] {
         Assert(!b.Receive(second+"C\t"+result));
     }
     Assert(b.Receive(second+"C\t-1"));

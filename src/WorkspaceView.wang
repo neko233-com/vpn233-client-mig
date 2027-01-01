@@ -47,11 +47,23 @@ const groupCount = 8;
 const profileCount = 6;
 
 fn mapGroup() -> UI.Box { return UI.Bounds(240,88,328,36); }
-fn mapTest() -> UI.Box { return UI.Bounds(580,88,168,36); }
-fn testButton() -> UI.Box { return UI.Bounds(865,102,99,32); }
-fn ordering() -> UI.Box { return UI.Bounds(436,542,112,32); }
+fn mapTest() -> UI.Box { return UI.Bounds(580,88,80,36); }
+fn testButton() -> UI.Box { return UI.Bounds(880,102,84,32); }
+fn testGroup(page: int32) -> UI.Box {
+    if (page == World) { return UI.Bounds(668,88,80,36); }
+    return UI.Bounds(788,102,84,32);
+}
+fn ordering(i: int32) -> UI.Box { return UI.Bounds(436+i*64,542,64,32); }
+const TEST_ALL = 270;
+const TEST_GROUP = 274;
+const ORDER = 285;
+const TEST_ONE = 440;
 fn nodeBox(i: int32) -> UI.Box {
     return UI.Bounds(436+(i%2)*269,152+(i/2)*64,259,56);
+}
+fn testOne(i: int32) -> UI.Box {
+    const b = nodeBox(i);
+    return UI.Bounds(b.x+165,b.y+3,87,24);
 }
 fn groupRow(i: int32) -> UI.Box { return UI.Bounds(233,133+i*49,168,46); }
 fn prevGroup() -> UI.Box { return UI.Bounds(236,542,72,32); }
@@ -61,8 +73,8 @@ fn clear() -> UI.Box { return UI.Bounds(898,88,80,34); }
 fn sortRule(i: int32) -> UI.Box { return UI.Bounds(595+i*50,89,50,32); }
 fn ruleRow(i: int32) -> UI.Box { return UI.Bounds(225,140+i*33,752,33); }
 fn dismissRule() -> UI.Box { return UI.Bounds(874,151,86,32); }
-fn groupSearch() -> UI.Box { return UI.Bounds(574,102,205,32); }
-fn groupClear() -> UI.Box { return UI.Bounds(787,102,70,32); }
+fn groupSearch() -> UI.Box { return UI.Bounds(570,102,151,32); }
+fn groupClear() -> UI.Box { return UI.Bounds(729,102,51,32); }
 fn previous() -> UI.Box { return UI.Bounds(802,542,76,32); }
 fn next() -> UI.Box { return UI.Bounds(888,542,76,32); }
 const BROWSE = 208;
@@ -100,6 +112,13 @@ fn centerText(c: Canvas.Canvas, cx: int32, y: int32, title: string, ink: int32, 
 fn disabled(c: Canvas.Canvas, box: UI.Box, label: string) {
     c.Rect(box.x,box.y,box.w,box.h,UI.Highlight,7);
     centerText(c,box.x+box.w/2,box.y+(box.h-13)/2,label,UI.Muted,13,false);
+}
+
+fn delayInk(ms: int64) -> int32 {
+    if (ms == -1 || ms >= 350) { return UI.Danger; }
+    if (ms >= 150) { return UI.Warning; }
+    if (ms > 0) { return UI.Success; }
+    return UI.Muted;
 }
 
 fn right(c: Canvas.Canvas, x: int32, y: int32, value: string, ink: int32) {
@@ -197,7 +216,8 @@ pub class Panel {
     private inventoryRevision: int64;
     samples: Delays.Board;
     atlas: Atlas.Atlas;
-    private byDelay: bool;
+    private order: int32;
+    private scope: string;
     offset: int32;
     editor: Controls.Editor;
     private query: Controls.Filter;
@@ -247,6 +267,7 @@ pub class Panel {
     fn rotating() -> bool { return self.group > 0 && self.pools.Has(self.groupName); }
 
     fn rebuild(page: int32) {
+        self.scope = "";
         if (page == Rules) {
             self.index = self.table.Filter(self.state.rules,self.query.text);
             if (self.offset >= self.index.Len()) { self.offset = 0; }
@@ -269,12 +290,18 @@ pub class Panel {
             }
         }
         else { return; }
+        // Freeze matching direct members across all pages, without aliases.
+        const members: List<string> = List.New();
         for i in 0..self.items.Len() {
-            if (self.items[i] != "" && self.query.Matches(self.items[i])) { self.index.Push(i); }
+            const name = self.items[i];
+            if (name == "" || !self.query.Matches(name)) { continue; }
+            self.index.Push(i);
+            if (self.samples.Has(name)) { members.Push(name); }
         }
+        self.scope = members.Join("\n");
         if (page == World) { self.atlas.Bind(self.items, self.picked, self.samples); }
-        if (page == Nodes && self.byDelay && !self.samples.busy) {
-            self.index = self.samples.Ordered(self.items, self.index);
+        if (page == Nodes && self.order != 0 && (self.order != 1 || !self.samples.busy)) {
+            self.index = self.samples.Sorted(self.items,self.index,self.order);
         }
         if (self.offset >= self.index.Len()) { self.offset = 0; }
     }
@@ -350,12 +377,31 @@ pub class Panel {
         return page == Nodes || page == World;
     }
 
-    fn test(page: int32) {
-        if (self.samples.busy) { self.samples.Cancel(); }
-        else if (self.state.Ready() && self.samples.total > 0) {
-            if (!self.samples.Start(Latency.Pack(self.samples.generation+1,self.state.text,self.state.book.resolver,self.state.listen))) {
-                self.samples.notice = "上次测试还未结束，请稍后重试。";
+    fn test(page: int32, action: int32) {
+        if (page != Nodes && page != World) { return; }
+        if (self.samples.busy) {
+            if (action != TEST_ALL) { return; }
+            self.samples.Cancel();
+        } else if (!self.state.Busy() && self.state.Ready() && self.samples.total > 0) {
+            const next = self.samples.generation+1;
+            const dns = self.state.book.resolver;
+            const port = self.state.listen;
+            var accepted = false;
+            if (action == TEST_ALL) {
+                accepted = self.samples.Start(Latency.Pack(next,self.state.text,dns,port));
+            } else {
+                var names = self.scope;
+                if (action != TEST_GROUP) {
+                    const row = action-TEST_ONE;
+                    if (page != Nodes || row < 0 || row >= nodeCount || self.offset+row >= self.index.Len()) { return; }
+                    names = self.items[self.index.Get(self.offset+row)];
+                    if (!self.samples.Has(names)) { return; }
+                }
+                if (names == "") { return; }
+                const frame = Latency.PackOnly(next,self.state.text,dns,port,names);
+                accepted = self.samples.StartOnly(frame,names);
             }
+            if (!accepted) { self.samples.notice = "无法开始测试，请稍后重试。"; }
         }
         if (page == World) { self.atlas.Rank(self.samples); self.atlas.message = ""; }
         if (page == Nodes && !self.samples.busy) { self.rebuild(page); }
@@ -423,8 +469,9 @@ pub class Panel {
             if (mapGroup().Contains(x,y) && self.state.groups != "") { return 232; }
             if (mapTest().Contains(x,y)) {
                 if (self.samples.total == 0) { return 27; }
-                return 270;
+                return TEST_ALL;
             }
+            if (testGroup(World).Contains(x,y) && !self.samples.busy && self.scope != "") { return TEST_GROUP; }
             return self.atlas.Hit(x,y);
         }
         if (page == Profiles || page == Nodes || page == Rules) {
@@ -464,17 +511,25 @@ pub class Panel {
             } else {
                 if (groupSearch().Contains(x,y)) { return 230; }
                 if (groupClear().Contains(x,y)) { return 231; }
-                if (testButton().Contains(x,y) && self.samples.total > 0) { return 270; }
-                if (self.index.Len() > 0 && ordering().Contains(x,y)) { return 271; }
+                if (testButton().Contains(x,y) && self.samples.total > 0) { return TEST_ALL; }
+                if (testGroup(Nodes).Contains(x,y) && !self.samples.busy && self.scope != "") { return TEST_GROUP; }
+                if (self.index.Len() > 0) {
+                    for i in 0..4 { if (ordering(i).Contains(x,y)) { return ORDER+i; } }
+                }
                 const groups = self.groups();
                 if (self.railOffset > 0 && prevGroup().Contains(x,y)) { return 272; }
                 if (self.railOffset+groupCount < groups && nextGroup().Contains(x,y)) { return 273; }
                 for i in 0..groupCount {
                     if (self.railOffset+i < groups && groupRow(i).Contains(x,y)) { return 400+i; }
                 }
-                if (self.rotating()) { return 0; }
                 for i in 0..nodeCount {
-                    if (self.offset+i < self.index.Len() && nodeBox(i).Contains(x,y)) { return 420+i; }
+                    if (self.offset+i >= self.index.Len() || !nodeBox(i).Contains(x,y)) { continue; }
+                    if (testOne(i).Contains(x,y) && self.samples.Has(self.items[self.index.Get(self.offset+i)])) {
+                        // A disabled timing control must not fall through to selection.
+                        if (self.samples.busy) { return 0; }
+                        return TEST_ONE+i;
+                    }
+                    if (!self.rotating()) { return 420+i; }
                 }
             }
         }
@@ -544,6 +599,7 @@ pub class Panel {
             if (id == 280) { self.table.detail = -1; }
             return;
         }
+        if (!self.Modal() && id == TEST_ALL && self.samples.busy) { self.test(page,id); return; }
         if (self.state.Busy()) { return; }
         if (self.Modal()) {
             self.question = "";
@@ -590,8 +646,13 @@ pub class Panel {
             self.question = "移除订阅「" + UI.Clip(self.state.book.paths.Get(self.removing),188,16,true) + "」？原文件会保留。";
         }
         if (id >= 300 && page == World) { self.applyMap(self.atlas.Choose(id), running); return; }
-        if (id == 270) { self.test(page); return; }
-        if (id == 271) { self.byDelay = !self.byDelay; self.offset = 0; self.rebuild(page); return; }
+        if (id == TEST_ALL || id == TEST_GROUP || (id >= TEST_ONE && id < TEST_ONE+nodeCount)) { self.test(page,id); return; }
+        if (page == Nodes && id >= ORDER && id < ORDER+4) {
+            self.order = id-ORDER;
+            self.offset = 0;
+            self.rebuild(page);
+            return;
+        }
         if (id == 272 && self.railOffset > 0) { self.railOffset -= groupCount; }
         if (id == 273 && self.railOffset+groupCount < self.groups()) { self.railOffset += groupCount; }
         if (page == Nodes && id >= 400 && id < 400+groupCount && self.railOffset+id-400 < self.groups()) {
@@ -662,6 +723,16 @@ pub class Panel {
             if (vk == 39) { self.atlas.Rotate(15.0); return true; }
             if (vk == 36) { self.atlas.Reset(); return true; }
         }
+        if ((page == World || page == Nodes) && vk == 27 && self.samples.busy) {
+            self.test(page,TEST_ALL);
+            return true;
+        }
+        if (page == Nodes && (vk == 37 || vk == 39) && self.index.Len() > 0) {
+            var delta = 1;
+            if (vk == 37) { delta = 3; }
+            self.Choose(page,ORDER+(self.order+delta)%4,running);
+            return true;
+        }
         if (page == Rules && (vk == 37 || vk == 39)) {
             var delta = 1;
             if (vk == 37) { delta = 3; }
@@ -693,6 +764,14 @@ pub class Panel {
     fn testLabel() -> string {
         if (self.samples.busy) { return "取消测试"; }
         return "测试全部";
+    }
+
+    fn scopeButton(c: Canvas.Canvas, page: int32) {
+        const b = testGroup(page);
+        var label = "测试本组";
+        if (self.query.text != "") { label = "测试筛选"; }
+        if (self.scope == "" || self.samples.busy || self.state.Busy()) { disabled(c,b,label); }
+        else { b.Button(c,label,false); }
     }
 
     fn pager(c: Canvas.Canvas, page: int32) {
@@ -749,19 +828,28 @@ pub class Panel {
         card.Frame(c,8,border,fill);
         const ms = self.samples.Delay(title);
         var label = "—";
-        var color = UI.Muted;
+        var color = delayInk(ms);
         var kind = "策略组";
         if (self.state.kinds.Has(title)) {
             kind = self.state.kinds.Get(title).ToUpper();
-            if (ms > 0) { label = Delays.Label(ms); color = UI.Success; }
-            else if (ms == -2) { label = "不支持"; }
-            else if (ms < 0) { label = "失败"; color = UI.Danger; }
-            else if (self.samples.busy) { label = "测试中"; }
+            if (ms != 0) { label = Delays.Label(ms); }
+            else if (self.samples.Pending(title)) { label = "测试中"; }
+            else { label = "测速"; }
         } else if (self.pools.Has(title)) { kind = "轮询组"; }
         else if (title.ToUpper() == "DIRECT" || title.ToUpper() == "REJECT") { kind = "策略"; }
         UI.Bounds(card.x+10,card.y+13,6,6).Dot(c,color);
-        UI.Text(c,card.x+23,card.y+9,UI.Clip(title,161,13,true),UI.Ink,13,true);
-        right(c,card.x+card.w-12,card.y+10,label,color);
+        var available = 225;
+        if (self.samples.Has(title)) { available = 136; }
+        UI.Text(c,card.x+23,card.y+9,UI.Clip(title,available,13,true),UI.Ink,13,true);
+        if (self.samples.Has(title)) {
+            const b = testOne(i);
+            if (!self.samples.busy && !self.state.Busy()) {
+                b.Frame(c,6,UI.Border,UI.Surface);
+                if (ms == 0) { color = UI.Ink; }
+                UI.Icon(c,b.x+4,b.y+4,"bolt",color);
+            }
+            right(c,b.x+b.w-6,b.y+6,label,color);
+        }
         pill(c,card.x+10,card.y+28,kind,false);
         if (self.state.udp.Has(title)) { UI.UdpBadge(c,card.x+84,card.y+28); }
         if (active) { pill(c,card.x+card.w-55,card.y+28,"当前",true); }
@@ -778,7 +866,8 @@ pub class Panel {
         UI.Text(c,436,122,count,UI.Muted,12,false);
         groupSearch().Field(c,self.query.text,"搜索节点",self.query.focused);
         groupClear().Button(c,"清空",false);
-        if (self.samples.total > 0) { testButton().Button(c,self.testLabel(),false); }
+        self.scopeButton(c,Nodes);
+        if (self.samples.busy || (self.samples.total > 0 && !self.state.Busy())) { testButton().Button(c,self.testLabel(),false); }
         else { disabled(c,testButton(),"测试全部"); }
         c.Rect(436,143,528,1,UI.Border,0);
         if (self.index.Len() == 0) {
@@ -793,9 +882,13 @@ pub class Panel {
             if (i + self.offset >= self.index.Len()) { break; }
             self.drawNode(c,i,self.items[self.index.Get(i+self.offset)]);
         }
-        var order = "按订阅顺序";
-        if (self.byDelay) { order = "按延迟排序"; }
-        ordering().Button(c,order,false);
+        const labels = ["默认","延迟","名称","地区"];
+        UI.Bounds(435,541,258,34).Frame(c,7,UI.Border,UI.Surface);
+        for i in 0..4 {
+            const box = ordering(i);
+            if (self.order == i) { c.Rect(box.x+1,box.y+1,box.w-2,box.h-2,UI.Highlight,6); }
+            centerText(c,box.x+box.w/2,box.y+9,labels[i],UI.Ink,13,self.order == i);
+        }
         self.pager(c,Nodes);
     }
 
@@ -809,7 +902,8 @@ pub class Panel {
             if (self.rotating()) { kind = "轮询组"; }
             mapGroup().Button(c,kind+" · "+UI.Clip(name,208,14,true)+"  >",false);
         }
-        if (self.samples.total == 0) { mapTest().Button(c,"去添加订阅",false); }
+        self.scopeButton(c,World);
+        if (self.samples.total == 0) { mapTest().Button(c,"添加订阅",false); }
         else { mapTest().Button(c,self.testLabel(),false); }
         self.atlas.Draw(c);
     }
@@ -1082,7 +1176,7 @@ pub class Panel {
 pub fn New() -> Panel {
     return new Panel {
         picker:Picker.New(),form:Form.New(),fileDialog:0,inventoryRevision:0,
-        state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
+        state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), order:1,scope:"", offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
         table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", pools:Set.New(), railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
 }
@@ -1182,6 +1276,53 @@ fn WorkspaceEmptyActionsAndProfileCardBounds() {
     Assert(panel.Modal());
     panel.Key(Profiles,27,false);
     AssertEq(panel.state.ActivePath(),"本地.yml");
+}
+
+@Test
+fn NodeTimingLabelsFit() {
+    AssertEq(delayInk(0),UI.Muted);
+    AssertEq(delayInk(149),UI.Success);
+    AssertEq(delayInk(150),UI.Warning);
+    AssertEq(delayInk(349),UI.Warning);
+    AssertEq(delayInk(350),UI.Danger);
+    AssertEq(delayInk(-1),UI.Danger);
+    Assert(UI.Width(Delays.Label(11000),12,false)+30 <= testOne(0).w);
+}
+
+@Test
+fn ScopedTimingAcrossPagesAndFilters() {
+    const p = New();
+    const names: List<string> = List.New();
+    for i in 0..14 { names.Push("Tokyo "+ToString(i)); }
+    const group = names.Join("\t");
+    names.Push("London");
+    p.state.text = "local";
+    p.state.names = names.Join("\n");
+    p.state.groups = "Asia\tTokyo 0\tDIRECT\t"+group+"\tNested\tREJECT\nNested\tLondon\tLondon";
+    p.Enter(Nodes);
+    p.Choose(Nodes,p.Hit(Nodes,270,205),false);
+    AssertEq(p.groupName,"Asia");
+    AssertEq(p.Hit(Nodes,651,166),420);
+    p.Choose(Nodes,p.Hit(Nodes,610,117),false);
+    Assert(p.Input(Nodes,"Tokyo"));
+    p.Choose(Nodes,p.Hit(Nodes,827,116),false);
+    AssertEq(p.samples.planned,14);
+    Assert(p.samples.Pending("Tokyo 13") && !p.samples.Pending("London"));
+    Assert(!p.samples.Pending("DIRECT") && !p.samples.Pending("Nested"));
+    const packet = p.samples.requests.ReceiveOr("");
+    AssertEq(packet,Latency.PackOnly(p.samples.generation,"local","",0,group.Replace("\t","\n")));
+    p.Choose(Nodes,p.Hit(Nodes,275,254),false);
+    AssertEq(p.groupName,"Nested");
+    Assert(p.samples.Pending("Tokyo 0") && !p.samples.Pending("London"));
+    AssertEq(p.Hit(Nodes,828,115),0);
+    Assert(p.Key(Nodes,27,false));
+    AssertEq(p.samples.requests.ReceiveOr(""),"cancel");
+    Assert(!p.samples.busy);
+    p.Choose(Nodes,p.Hit(Nodes,610,117),false);
+    Assert(p.Input(Nodes,"missing"));
+    AssertEq(p.Hit(Nodes,827,116),0);
+    p.Choose(Nodes,TEST_GROUP,false);
+    Assert(!p.samples.busy && p.samples.requests.Len() == 0);
 }
 
 @Test

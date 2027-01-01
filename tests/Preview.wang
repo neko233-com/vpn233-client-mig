@@ -31,6 +31,7 @@ fn main() {
     const ui = Desktop.Model();
     var populated = false;
     var pool = false;
+    var timed = false;
     var panel = "";
     var dark = false;
     for i in 2..args.Len() {
@@ -38,6 +39,7 @@ fn main() {
         if (flag == "--dark" && !dark) { dark = true; }
         else if ((flag == "--node-form" || flag == "--picker" || flag == "--restart" || flag == "--chart") && panel == "") { panel = flag; }
         else if (flag == "--fixture" && !populated) { populated = true; }
+        else if (flag == "--timed" && !populated) { populated = true; timed = true; }
         else if (flag == "--pool" && !populated) { populated = true; pool = true; }
         else { Assert(false); }
     }
@@ -73,6 +75,20 @@ rules:
         const page = args.Get(1).ToInt();
         Assert(page > 0 && page <= Catalog.PageCount);
         ui.Select(page - 1);
+        if (timed) {
+            Assert(page == 2 || page == 10);
+            const p = ui.workspace;
+            const board = p.samples;
+            // No worker is launched: these samples exist in this preview only.
+            p.Choose(ui.page,270,false);
+            Assert(board.requests.ReceiveOr("") != "");
+            const key = ToString(board.generation)+"\t";
+            const delays = ["135","32","209","43","38","-1","88","66","11000"];
+            const names = p.state.names.Split("\n");
+            for i in 0..names.Len() { board.results.Send(key+names[i]+"\t"+delays[i]); }
+            board.results.Send(key+"done");
+            Assert(p.Measurements(ui.page));
+        }
         if (page == 5 && (populated || panel == "--chart")) {
             traffic(ui);
             ui.running = true;

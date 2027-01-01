@@ -15,6 +15,7 @@ pub const Highlight: int32 = 5;
 pub const Accent: int32 = 6;
 pub const Success: int32 = 7;
 pub const Danger: int32 = 8;
+pub const Warning: int32 = 26;
 pub const Upload: int32 = 9;
 pub const Download: int32 = 10;
 pub const BlueTint: int32 = 13;
