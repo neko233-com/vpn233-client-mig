@@ -10,11 +10,13 @@ fn main() {
     Assert(args.Len() <= 4);
     const ui = Desktop.Model();
     var populated = false;
+    var pool = false;
     var dark = false;
     for i in 2..args.Len() {
         const flag = args.Get(i);
         if (flag == "--dark" && !dark) { dark = true; }
         else if (flag == "--fixture" && !populated) { populated = true; }
+        else if (flag == "--pool" && !populated) { populated = true; pool = true; }
         else { Assert(false); }
     }
     ui.options.Set(dark,"info");
@@ -29,13 +31,16 @@ fn main() {
   - {name: Singapore, type: http, server: localhost, port: 8117}
   - {name: Hong Kong, type: http, server: localhost, port: 8118}
   - {name: Unlisted, type: http, server: localhost, port: 8119}
+proxy-groups:
+  - {name: 线路选择, type: select, proxies: [自动轮询, Tokyo A, REJECT]}
+  - {name: 自动轮询, type: load-balance, strategy: round-robin, proxies: [Tokyo A, Tokyo B, Sydney, Seoul, Taipei, London, Singapore, Hong Kong]}
 rules:
   - AND,((NETWORK,UDP),(DST-PORT,53/443)),Tokyo B
   - DOMAIN-WILDCARD,*.blocked.test,REJECT
   - DOMAIN-SUFFIX,example.org,Tokyo A
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IN-TYPE,HTTP/SOCKS,PROXY
-  - MATCH,PROXY
+  - MATCH,线路选择
 "#;
         ui.workspace.state.Open("fixture.yaml",text,"","");
         Assert(ui.workspace.state.Ready());
@@ -46,6 +51,13 @@ rules:
         const page = args.Get(1).ToInt();
         Assert(page > 0 && page <= 10);
         ui.Select(page - 1);
+        if (pool) {
+            Assert(page == 2 || page == 10);
+            ui.Select(1);
+            ui.workspace.Choose(1,ui.workspace.Hit(1,275,249),false);
+            AssertEq(ui.workspace.Hit(1,500,175),0);
+            ui.Select(page-1);
+        }
     }
     const c = ui.Draw();
     // Compare palette-independent pixel indices to catch palette-only skins.

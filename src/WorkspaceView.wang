@@ -130,6 +130,12 @@ pub fn Notice(message: string) -> string {
     if (message.StartsWith("HTTPS node requires")) { return "桌面版暂不支持 HTTPS 节点。"; }
     if (message == "unsupported profile field") { return "订阅包含不支持的配置项，请检查本地文件。"; }
     if (message == "invalid routing rule") { return "分流规则有误，请检查订阅。"; }
+    if (message == "expected an explicit round-robin pool") { return "负载均衡组仅支持显式 round-robin 策略和静态节点列表。"; }
+    if (message == "round-robin groups cannot be selected manually") { return "轮询组自动分配节点，不支持手动指定成员。"; }
+    if (message == "round-robin pool requires concrete nodes") { return "轮询组只能包含订阅中已声明的具体代理节点。"; }
+    if (message == "duplicate or invalid member") { return "策略组成员重复或名称无效。"; }
+    if (message == "unknown or cyclic group member") { return "策略组包含未知成员或循环引用。"; }
+    if (message == "invalid select group fields") { return "策略组类型或字段不受支持。"; }
     if (message == "expected a non-empty rules list") { return "订阅缺少有效的 rules 列表。"; }
     return message;
 }
@@ -968,20 +974,18 @@ fn WorkspaceEmptyActionsAndProfileCardBounds() {
 @Test
 fn PoolNavigationIsReadOnlyButMeasurable() {
     const p = New();
-    // Use a selectable backing group to ensure a leaked click really
-    // would submit a change. The display frame marks Pool as rotating.
     const source = r#"proxies:
   - {name: Tokyo A, type: http, server: localhost, port: 8100}
   - {name: Tokyo B, type: socks5, server: localhost, port: 8101}
 proxy-groups:
-  - {name: Pool, type: select, proxies: [Tokyo A, Tokyo B]}
+  - {name: Pool, type: load-balance, strategy: round-robin, proxies: [Tokyo A, Tokyo B]}
   - {name: Manual, type: select, proxies: [Tokyo A, Pool]}
 rules:
   - MATCH,Manual
 "#;
     p.state.Open("local.yaml",source,"","");
     Assert(p.state.Ready());
-    p.state.groups = "Pool\t\tTokyo A\tTokyo B\nManual\tTokyo A\tTokyo A\tPool";
+    AssertEq(p.state.groups,"Pool\t\tTokyo A\tTokyo B\nManual\tTokyo A\tTokyo A\tPool");
     const original = p.state.groups;
     p.Enter(Nodes);
     Assert(!p.rotating());
@@ -1025,6 +1029,16 @@ rules:
     AssertEq(p.Hit(Nodes,793,183),421);
     p.Choose(Nodes,421,true);
     Assert(p.state.Busy() && p.state.groups == original);
+    const req: Channel<string> = Channel.Create(1);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    p.state.Tick(req,res,changes,true);
+    Assert(changes.Receive().StartsWith("Tokyo A\tManual\tPool\n"));
+    p.state.Acknowledge("applied");
+    Assert(p.Sync(Nodes));
+    AssertEq(p.picked,"Pool");
+    AssertEq(p.state.book.nodes.Get(0),"Tokyo A\tManual\tPool");
+    Assert(p.state.groups.StartsWith("Pool\t\t"));
 }
 
 @Test
