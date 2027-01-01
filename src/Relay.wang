@@ -104,6 +104,7 @@ fn flow() -> Flow {
 }
 
 pub class Tunnel {
+    record: int64;
     client: int64;
     remote: int64;
     local: Endpoint;
@@ -162,7 +163,7 @@ pub fn Start(client: int64, remote: int64) -> Tunnel {
     Net.TcpSetNonblocking(client, true);
     Net.TcpSetNonblocking(remote, true);
     return new Tunnel {
-        client: client, remote: remote, total: 0, uploaded: 0,
+        record:0, client: client, remote: remote, total: 0, uploaded: 0,
         local:Socket(client), server:Socket(remote), buffered:false,
         upload: flow(), download: flow(), deadline: Time.NowUs() + IDLE_US
     };

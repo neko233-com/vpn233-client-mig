@@ -7,6 +7,8 @@ import "Protocol.wang" as Protocol;
 import "Upstream.wang" as Upstream;
 import "Relay.wang" as Relay;
 import "Dns.wang" as Dns;
+import "Udp.wang" as Udp;
+import "Datagram.wang" as Wire;
 
 // One listener + two descriptors per active stream, at most 256 poll records.
 const CAPACITY = 127;
@@ -28,6 +30,8 @@ pub class Gateway {
     error: string;
     streams: List<Relay.Tunnel>;
     pending: List<Protocol.Handshake>;
+    associations: List<Udp.Association>;
+    private nextUdp: int32;
     poll: bytes;
     transferred: int64;
     monitor: Monitor.Tracker;
@@ -62,6 +66,7 @@ pub class Gateway {
         }
         // Established tunnels keep their original endpoints, monitor IDs,
         // route descriptions and counters. New handshakes use the new plan.
+        for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = candidate.config;
         self.plan = candidate.plan;
         self.resolver = candidate.resolver;
@@ -79,6 +84,7 @@ pub class Gateway {
         if (self.config.name != "") { choice = Policy.Choose(selected, "", self.config.name); }
         const next = prepare(text, choice, self.resolver, true, 0, self.mode);
         if (next.error != "" || next.config.listen != self.config.listen) { return false; }
+        for i in 0..self.associations.Len() { self.associations.Get(i).Reset(); }
         self.config = next.config;
         self.plan = next.plan;
         self.monitor.Log("Subscription updated");
@@ -116,14 +122,83 @@ pub class Gateway {
     fn acceptClient() {
         const client = Net.TcpAccept(self.listener);
         if (client <= 0) { return; }
-        if (self.streams.Len() + self.pending.Len() >= CAPACITY) { Net.Close(client); return; }
+        if (self.streams.Len() + self.associations.Len() + self.pending.Len() >= CAPACITY) { Net.Close(client); return; }
         const handshake = Protocol.Begin(client);
         if (handshake.Advance()) { self.connect(client, handshake.request); }
         else { self.pending.Push(handshake); }
     }
 
+    fn associate(client: int64,request: Protocol.Request) {
+        if (self.associations.Len() < Udp.LIMIT) {
+            const flow = Udp.Open(client,request.host,request.port);
+            if (flow.control > 0) {
+                flow.record = self.monitor.Open("UDP","SOCKS5 UDP","-","-",Time.NowMs());
+                self.associations.Push(flow);
+                return;
+            }
+        }
+        Protocol.Reply(client,"socks",1);
+        Net.Close(client);
+    }
+
+    fn dropAssociation(index: int32) {
+        const flow = self.associations.RemoveAt(index);
+        self.monitor.Close(self.monitor.Index(flow.record),Time.NowMs());
+        flow.Close();
+    }
+
+    fn pump(flow: Udp.Association,until: int64) {
+        const packet = flow.packet;
+        const row = self.monitor.Index(flow.record);
+        var up: int64 = 0;
+        for i in 0..Udp.BURST {
+            if (Time.NowUs() >= until) { break; }
+            const n = flow.Read();
+            if (n < 0) { break; }
+            if (n == 0) { continue; }
+            const frame = Wire.Parse(packet,n);
+            if (frame.offset == 0) { continue; }
+            flow.Pin();
+            const index = self.plan.MatchIndex(frame.host);
+            const route = self.plan.Action(index);
+            var chain = route;
+            if (route == "DIRECT") {
+                if (!flow.Direct(n,frame,self.resolver)) { continue; }
+            } else if (route == "PROXY") {
+                const id = self.Exit(index);
+                if (id < 0 || id >= self.config.nodes.Len()) { continue; }
+                const node = self.config.nodes.Get(id);
+                if (node.kind != "socks5" || !node.udp) { continue; }
+                if (!flow.Proxy(n,id,node.server,node.port,self.resolver,self.config.listen)) { continue; }
+                chain = "socks5 / "+node.name;
+            } else { continue; }
+            up += n-frame.offset;
+            const item = self.monitor.live.Get(row);
+            var host = frame.host;
+            if (host.Contains(":")) { host = "["+host+"]"; }
+            const target = host+":"+ToString(frame.port);
+            // A UDP control can multiplex many targets. Never attribute the
+            // entire session's byte totals to its most recent packet.
+            if (item.target == "UDP") {
+                item.target = target;
+                item.route = chain;
+                item.rule = self.Rule(index);
+            } else if (item.target != target || item.route != chain || item.rule != self.Rule(index)) {
+                item.target = "多个目标";
+                item.route = "UDP";
+                item.rule = "按目标分流";
+            }
+        }
+        const down = flow.Replies();
+        if (up+down > 0) {
+            self.monitor.Transfer(row,up,down);
+            self.transferred += up+down;
+        }
+    }
+
     fn connect(client: int64, request: Protocol.Request) {
         if (request.kind == "") { Net.Close(client); return; }
+        if (request.kind == "udp") { self.associate(client,request); return; }
         const index = self.plan.MatchIndex(request.host);
         const route = self.plan.Action(index);
         var address = request.host;
@@ -161,12 +236,12 @@ pub class Gateway {
             chain = node.kind + " / " + node.name;
         }
         self.streams.Push(tunnel);
-        self.monitor.Open(target, request.kind, chain, self.Rule(index), Time.NowMs());
+        tunnel.record = self.monitor.Open(target, request.kind, chain, self.Rule(index), Time.NowMs());
     }
 
     fn dropStream(index: int32) {
         const tunnel = self.streams.RemoveAt(index);
-        self.monitor.Close(index, Time.NowMs());
+        self.monitor.Close(self.monitor.Index(tunnel.record), Time.NowMs());
         tunnel.server.Release();
         Net.Close(tunnel.client);
         Net.Close(tunnel.remote);
@@ -176,6 +251,9 @@ pub class Gateway {
         if (self.listener <= 0) { return false; }
         const count = self.streams.Len() as int32;
         var timeout = waitMs;
+        // TCP and UDP have distinct poll providers. Limit blocking while
+        // datagram sockets are active, without spinning when idle.
+        if (self.associations.Len() > 0 && (timeout > 5 || timeout < 0)) { timeout = 5; }
         var i: int32 = 0;
         while (i < count) {
             // Authenticated plaintext may still be queued after a TLS
@@ -206,10 +284,26 @@ pub class Gateway {
             const delta = tunnel.total - before;
             if (delta > 0) {
                 const up = tunnel.uploaded - uploaded;
-                self.monitor.Transfer(i, up, delta - up);
+                self.monitor.Transfer(self.monitor.Index(tunnel.record), up, delta - up);
                 self.transferred += delta;
             }
             if (!live) { self.dropStream(i); }
+        }
+        // Bound the work of a round even if DNS or initial SOCKS negotiation
+        // was slow. Resume at the next association, not always the first.
+        if (self.associations.Len() > 0) {
+            const until = Time.NowUs()+5000;
+            const total = self.associations.Len();
+            for k in 0..total {
+                if (self.nextUdp >= self.associations.Len()) { self.nextUdp = 0; }
+                const flow = self.associations.Get(self.nextUdp);
+                if (!flow.Alive()) { self.dropAssociation(self.nextUdp); }
+                else {
+                    self.pump(flow,until);
+                    self.nextUdp += 1;
+                }
+                if (Time.NowUs() >= until) { break; }
+            }
         }
         while (j > 0) {
             j -= 1;
@@ -227,8 +321,11 @@ pub class Gateway {
     // A stale UI row must never close its replacement.
     pub fn Disconnect(id: int64) -> bool {
         if (id <= 0) { return false; }
-        for i in 0..self.monitor.live.Len() {
-            if (self.monitor.live.Get(i).id == id) {
+        for i in 0..self.associations.Len() {
+            if (self.associations.Get(i).record == id) { self.dropAssociation(i); return true; }
+        }
+        for i in 0..self.streams.Len() {
+            if (self.streams.Get(i).record == id) {
                 self.dropStream(i);
                 return true;
             }
@@ -237,6 +334,7 @@ pub class Gateway {
     }
 
     pub fn DisconnectAll() {
+        while (self.associations.Len() > 0) { self.dropAssociation(self.associations.Len()-1); }
         while (self.streams.Len() > 0) { self.dropStream(self.streams.Len() - 1); }
     }
 
@@ -294,7 +392,7 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     if (error == "" && mode == "global") { plan = Rules.Compile("MATCH,PROXY"); }
     return new Gateway {
         connector: Relay.PlainConnector(), config: cfg, plan: plan, resolver: resolver, mode: mode, secure:secure, listener: 0, error: error,
-        streams: List.New(), pending: List.New(), poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
+        streams: List.New(), pending: List.New(), associations:List.New(), nextUdp:0, poll: Bytes.New(16 + CAPACITY * 32), transferred: 0, monitor: Monitor.New()
     };
 }
 

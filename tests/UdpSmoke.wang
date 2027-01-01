@@ -70,14 +70,21 @@ fn packet(target: int32, domain: bool, body: string) -> bytes {
 }
 
 fn transmit(fd: int64, target: bytes, data: bytes) {
-    AssertEq(Net.TryUdpSendTo(fd,data,0,data.Len(),target),data.Len());
+    // Native UDP windows require owning byte buffers, not decoded views.
+    const wire = Bytes.New(data.Len());
+    Assert(Binary.copy(wire,0,data,0,data.Len()));
+    AssertEq(Net.TryUdpSendTo(fd,wire,0,wire.Len(),target),wire.Len());
 }
 
 fn ready(fd: int64, timeout: int32) -> bool {
     const watch = Bytes.New(16);
     Binary.write_le(watch,0,8,fd);
     watch[8] = 1;
-    const n = Net.UdpPoll(watch,0,1,timeout);
+    var n = 0;
+    for i in 0..(timeout/50) {
+        n = Net.UdpPoll(watch,0,1,50);
+        if (n != 0) { break; }
+    }
     Assert(n == 0 || (n == 1 && watch[12] == 1));
     return n == 1;
 }
@@ -205,12 +212,43 @@ fn main() {
     const fresh = Bytes.New(8);
     const another = bind();
     const second = associate(address,0,fresh);
+    // A malformed sender must not claim the wildcard port.
+    transmit(stranger,fresh,fragment);
+    Assert(!ready(origin,200));
     exchange(another,fresh,origin,stranger,false);
     transmit(stranger,fresh,packet(port(origin),false,"7788"));
     Assert(!ready(origin,250));
     observe(updates,view,1,4);
-    commands.Send(view.live.Get(0).id);
-    observe(updates,view,0,4);
+    // Interleave TCP and UDP rows and close by stable ID after compaction.
+    const udpId = view.live.Get(0).id;
+    AssertEq(view.live.Get(0).kind,"SOCKS5 UDP");
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const stream = Net.TryTcpOpen(address,1000);
+    Assert(stream > 0);
+    Net.SetTimeout(stream,1500);
+    Net.TcpSend(stream,"CONNECT "+Net.LocalAddr(listener)+" HTTP/1.1\r\n\r\n");
+    const success = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    AssertEq(read(stream,success.Len() as int32).AsString(),success);
+    const remote = Net.TcpAccept(listener);
+    Net.SetTimeout(remote,1500);
+    observe(updates,view,2,4);
+    const tcpId = view.live.Get(1).id;
+    commands.Send(udpId);
+    observe(updates,view,1,4);
+    AssertEq(view.live.Get(0).id,tcpId);
+    commands.Send(udpId);
+    Net.TcpSend(stream,"abcdef");
+    AssertEq(read(remote,6).AsString(),"abcdef");
+    Net.TcpSend(remote,"abcd");
+    AssertEq(read(stream,4).AsString(),"abcd");
+    observe(updates,view,1,5);
+    AssertEq(view.live.Get(0).up,6);
+    AssertEq(view.live.Get(0).down,4);
+    commands.Send(Worker.CloseAll);
+    observe(updates,view,0,5);
+    Net.Close(stream);
+    Net.Close(remote);
+    Net.Close(listener);
     AssertEq(Net.TryTcpRecvInto(second,Bytes.New(1),0,1),0);
     Net.Close(second);
     commands.Send(Worker.Stop);

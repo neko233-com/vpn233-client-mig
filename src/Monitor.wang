@@ -76,6 +76,21 @@ pub class Tracker {
         return id;
     }
 
+    // TCP streams and UDP controls have separate poll lists, but the UI
+    // always sees one increasing sequence of live connection IDs.
+    pub fn Index(id: int64) -> int32 {
+        var lo = 0;
+        var hi = self.live.Len() as int32;
+        while (lo < hi) {
+            const mid = (lo+hi)/2;
+            const current = self.live.Get(mid).id;
+            if (current == id) { return mid; }
+            if (current < id) { lo = mid+1; }
+            else { hi = mid; }
+        }
+        return -1;
+    }
+
     // Use actual writes, not bytes waiting in the two relay buffers.
     pub fn Transfer(index: int32, upDelta: int64, downDelta: int64) {
         if (index < 0 || index >= self.live.Len() || upDelta < 0 || downDelta < 0) { return; }

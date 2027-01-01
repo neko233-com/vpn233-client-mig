@@ -6,6 +6,7 @@ import "Policy.wang" as Policy;
 pub class Node {
     name: string;
     kind: string;
+    udp: bool;
     server: string;
     tlsName: string;
     port: int64;
@@ -35,15 +36,15 @@ pub class Config {
             const node = Json.Get(nodes, "[" + ToString(i) + "]");
             i += 1;
             const prefix = "proxy #" + ToString(i) + ": ";
-            if (Json.Type(node) != "object" || Json.Len(node) < 4 || Json.Len(node) > 6) {
-                return prefix + "expected name, type, server, port and optional TLS fields";
+            if (Json.Type(node) != "object" || Json.Len(node) < 4 || Json.Len(node) > 7) {
+                return prefix + "expected name, type, server, port and optional TLS or UDP fields";
             }
             const name = field(node, "name");
             var kind = field(node, "type");
             const keys = Json.Keys(node);
             for j in 0..keys.Len() {
                 const key = keys[j];
-                if (key != "name" && key != "type" && key != "server" && key != "port" && key != "tls" && key != "sni") {
+                if (key != "name" && key != "type" && key != "server" && key != "port" && key != "tls" && key != "sni" && key != "udp") {
                     return prefix + "unsupported proxy field";
                 }
             }
@@ -51,6 +52,13 @@ pub class Config {
                 const tls = Json.Get(node, "tls");
                 if (kind != "http" || Json.Type(tls) != "bool") { return prefix + "invalid TLS option"; }
                 if (Json.AsBool(tls)) { kind = "https"; }
+            }
+            var udp = false;
+            if (Json.Has(node,"udp")) {
+                const option = Json.Get(node,"udp");
+                if (Json.Type(option) != "bool") { return prefix + "invalid UDP option"; }
+                udp = Json.AsBool(option);
+                if (udp && kind != "socks5") { return prefix + "UDP requires a socks5 node"; }
             }
             const server = field(node, "server");
             const port = portNumber(field(node, "port"));
@@ -68,7 +76,7 @@ pub class Config {
             if (!validHost(server)) { return prefix + "invalid server"; }
             if (port == 0) { return prefix + "invalid port"; }
             names.Push(name);
-            self.nodes.Push(new Node {name:name, kind:kind, server:server, tlsName:identity, port:port});
+            self.nodes.Push(new Node {name:name, kind:kind, udp:udp, server:server, tlsName:identity, port:port});
             if (primary) {
                 self.kind = kind;
                 self.server = server;
@@ -229,6 +237,16 @@ proxies:
 rules:
   - MATCH,PROXY
 "#;
+}
+
+@Test
+fn DatagramSupportRequiresOptIn() {
+    const text = twoNodes();
+    Assert(!Parse(text,"").nodes.Get(1).udp);
+    Assert(Parse(text.Replace("1080","1080\n    udp: true"),"").nodes.Get(1).udp);
+    Assert(!Parse(text.Replace("1080","1080\n    udp: false"),"").nodes.Get(1).udp);
+    Assert(Parse(text.Replace("1080","1080\n    udp: 'true'"),"").error != "");
+    Assert(Parse(text.Replace("8080","8080\n    udp: true"),"").error != "");
 }
 
 @Test
