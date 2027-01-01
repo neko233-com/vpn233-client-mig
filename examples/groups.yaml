@@ -1,0 +1,13 @@
+mixed-port: 17782
+proxies:
+  - { name: West, type: http, server: 127.0.0.1, port: 17780 }
+  - { name: East, type: socks5, server: 127.0.0.1, port: 17780 }
+proxy-groups:
+  - { name: Browsing, type: select, proxies: [Regional, REJECT] }
+  - name: Regional
+    type: select
+    proxies: [West, East]
+rules:
+  - DOMAIN,blocked.test,REJECT
+  - DOMAIN,fixed.test,East
+  - MATCH,Browsing

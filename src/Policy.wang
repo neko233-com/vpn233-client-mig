@@ -1,0 +1,184 @@
+// Proxy indices are nonnegative. No negative decision may silently dial.
+pub const Direct: int32 = -2;
+pub const Reject: int32 = -3;
+pub const Missing: int32 = -1;
+const MAX_GROUPS = 64;
+
+pub fn Label(name: string) -> bool {
+    if (name == "" || name != name.Trim() || name.Len() > 128 || name.Contains(",") || name.Contains("://")) { return false; }
+    const data = Bytes.FromString(name);
+    for i in 0..data.Len() {
+        if (data[i] < 32 || data[i] == 127) { return false; }
+    }
+    return true;
+}
+
+// Default followed by zero or more tab-delimited group/member pairs.
+// Plain node selections from the original workspace remain valid.
+pub fn Valid(value: string) -> bool {
+    if (Bytes.FromString(value).Len() > 32768) { return false; }
+    const fields = value.Split("\t");
+    if (fields.Len()%2 != 1 || fields.Len() > 2*MAX_GROUPS + 1) { return false; }
+    if (fields[0] != "" && !Label(fields[0])) { return false; }
+    const seen: Set<string> = Set.New();
+    var i: int32 = 1;
+    while (i < fields.Len()) {
+        if (!Label(fields[i]) || !Label(fields[i+1]) || !seen.Add(fields[i])) { return false; }
+        i += 2;
+    }
+    return true;
+}
+
+pub fn Choose(current: string, group: string, member: string) -> string {
+    if (!Valid(current) || !Label(member) || (group != "" && !Label(group))) { return "\n"; }
+    const fields = current.Split("\t");
+    const output: List<string> = List.New();
+    if (group == "") { output.Push(member); }
+    else { output.Push(fields[0]); }
+    var i: int32 = 1;
+    while (i < fields.Len()) {
+        if (fields[i] != group) {
+            output.Push(fields[i]);
+            output.Push(fields[i+1]);
+        }
+        i += 2;
+    }
+    if (group != "") { output.Push(group); output.Push(member); }
+    return output.Join("\t");
+}
+
+pub class Group {
+    name: string;
+    members: List<string>;
+    selected: string;
+}
+
+fn field(value: json, key: string) -> string {
+    const item = Json.Get(value, key);
+    if (Json.Type(item) != "string") { return ""; }
+    return Json.AsString(item);
+}
+
+pub class Graph {
+    groups: List<Group>;
+    private destinations: Map<string, int32>;
+    private known: Set<string>;
+    private fallback: int32;
+
+    pub fn Default() -> int32 { return self.fallback; }
+
+    pub fn Display() -> string {
+        const rows: List<string> = List.New();
+        for i in 0..self.groups.Len() {
+            const group = self.groups.Get(i);
+            rows.Push(group.name + "\t" + group.selected + "\t" + group.members.Join("\t"));
+        }
+        return rows.Join("\n");
+    }
+
+    pub fn Resolve(name: string) -> int32 {
+        const upper = name.ToUpper();
+        if (upper == "DIRECT") { return Direct; }
+        if (upper == "REJECT") { return Reject; }
+        if (self.destinations.Has(name)) { return self.destinations.Get(name); }
+        if (upper == "PROXY" && self.destinations.Has("PROXY")) { return self.destinations.Get("PROXY"); }
+        if (upper == "PROXY" && !self.known.Has("PROXY")) { return self.fallback; }
+        return Missing;
+    }
+
+    pub fn AddNode(name: string, primary: bool) -> bool {
+        if (!Label(name) || !self.known.Add(name)) { return false; }
+        const id = self.destinations.Len() as int32;
+        self.destinations.Set(name, id);
+        if (primary) { self.fallback = id; }
+        return true;
+    }
+
+    fn add(row: json, overrides: Map<string, string>) -> string {
+        if (Json.Type(row) != "object" || Json.Len(row) != 3) { return "invalid select group fields"; }
+        const name = field(row, "name");
+        const upper = name.ToUpper();
+        if (!Label(name) || upper == "DIRECT" || upper == "REJECT" || upper == "NO-RESOLVE" ||
+        (upper == "PROXY" && name != "PROXY") || !self.known.Add(name)) { return "duplicate or invalid group name"; }
+        if (field(row, "type") != "select") { return "expected a select group"; }
+        const members = Json.Get(row, "proxies");
+        if (Json.Type(members) != "array" || Json.Len(members) == 0) { return "empty or invalid group"; }
+        const group = new Group { name:name, members:List.New(), selected:"" };
+        const seen: Set<string> = Set.New();
+        for i in 0..Json.Len(members) {
+            const member = field(members, "[" + ToString(i) + "]");
+            if (!Label(member) || !seen.Add(member)) { return "duplicate or invalid member"; }
+            group.members.Push(member);
+        }
+        group.selected = group.members.Get(0);
+        if (overrides.Has(name)) {
+            const selected = overrides.Get(name);
+            if (!seen.Has(selected)) { return "invalid group selection"; }
+            group.selected = selected;
+        }
+        self.groups.Push(group);
+        return "";
+    }
+
+    pub fn Load(doc: json, choices: string) -> string {
+        if (!Valid(choices)) { return "invalid policy selections"; }
+        const fields = choices.Split("\t");
+        const overrides: Map<string,string> = Map.New();
+        var k: int32 = 1;
+        while (k < fields.Len()) {
+            overrides.Set(fields[k], fields[k+1]);
+            k += 2;
+        }
+        if (!Json.Has(doc,"proxy-groups")) {
+            if (overrides.Len() > 0) { return "group not found"; }
+            return "";
+        }
+        const rows = Json.Get(doc,"proxy-groups");
+        if (Json.Type(rows) != "array" || Json.Len(rows) > MAX_GROUPS) { return "invalid group list"; }
+        var matched: int32 = 0;
+        for i in 0..Json.Len(rows) {
+            const error = self.add(Json.Get(rows,"["+ToString(i)+"]"),overrides);
+            if (error != "") { return error; }
+            if (overrides.Has(self.groups.Get(i).name)) { matched += 1; }
+        }
+        if (matched != overrides.Len()) { return "group not found"; }
+
+        // Resolve leaves first. Validate *every* edge, including non-selected
+        // members, so a future click cannot reveal a cycle or unknown exit.
+        var left = self.groups.Len();
+        while (left > 0) {
+            const before = left;
+            for i in 0..self.groups.Len() {
+                const group = self.groups.Get(i);
+                if (self.destinations.Has(group.name)) { continue; }
+                var complete = true;
+                for j in 0..group.members.Len() {
+                    if (self.Resolve(group.members.Get(j)) == Missing) { complete = false; break; }
+                }
+                if (complete) {
+                    self.destinations.Set(group.name, self.Resolve(group.selected));
+                    left -= 1;
+                }
+            }
+            if (before == left) { return "unknown or cyclic group member"; }
+        }
+        return "";
+    }
+}
+
+pub fn New() -> Graph {
+    return new Graph {groups:List.New(), destinations:Map.New(), known:Set.New(), fallback:Missing};
+}
+
+@Test
+fn IndependentPicks() {
+    const choices = Choose(Choose("a","first","b"),"second","DIRECT");
+    Assert(Valid(choices));
+    AssertEq(Choose(choices,"","c"),"c\tfirst\tb\tsecond\tDIRECT");
+    AssertEq(Choose(choices,"first","a"),"a\tsecond\tDIRECT\tfirst\ta");
+    Assert(!Valid("one\tbad"));
+    Assert(!Valid("node\tA\tb\tA\tc"));
+    Assert(!Valid("url://invalid"));
+    Assert(!Valid(Choose("test","invalid\nlabel","second")));
+    Assert(Valid(""));
+}

@@ -69,17 +69,32 @@ pub class Gateway {
         return "";
     }
 
-    fn dial(route: string, host: string, port: int64) -> Relay.Endpoint {
+    pub fn Exit(index: int32) -> int32 {
+        if (index < 0 || self.plan.Action(index) != "PROXY") { return -1; }
+        if (self.mode == "global") { return self.config.graph.Default(); }
+        if (index >= self.config.targets.Len()) { return -1; }
+        return self.config.targets.Get(index);
+    }
+
+    pub fn Rule(index: int32) -> string {
+        if (self.mode == "rule" && index >= 0 && index < self.config.sources.Len()) {
+            return self.config.sources.Get(index);
+        }
+        return self.plan.Source(index);
+    }
+
+    fn dial(route: string, id: int32, host: string, port: int64) -> Relay.Endpoint {
         if (route == "DIRECT") {
             const ip = Dns.Resolve(host, self.resolver);
             if (ip == "" || loops(ip, port, self.config.listen)) { return Relay.Socket(-1); }
             return Relay.Socket(Upstream.Dial("direct", "", 0, ip, port));
         }
-        if (route != "PROXY" || self.config.kind == "") { return Relay.Socket(-1); }
+        if (route != "PROXY" || id < 0 || id >= self.config.nodes.Len()) { return Relay.Socket(-1); }
         // Only the upstream server, never the proxied destination, needs local DNS.
-        const server = Dns.Resolve(self.config.server, self.resolver);
-        if (server == "" || loops(server, self.config.port, self.config.listen)) { return Relay.Socket(-1); }
-        return self.connector.Connect(server, self.config.kind, self.config.port, self.config.tlsName, host, port);
+        const node = self.config.nodes.Get(id);
+        const server = Dns.Resolve(node.server, self.resolver);
+        if (server == "" || loops(server, node.port, self.config.listen)) { return Relay.Socket(-1); }
+        return self.connector.Connect(server, node.kind, node.port, node.tlsName, host, port);
     }
 
     fn acceptClient() {
@@ -99,12 +114,13 @@ pub class Gateway {
         if (address.Contains(":")) { address = "[" + address + "]"; }
         const target = address + ":" + ToString(request.port);
         if (route == "REJECT") {
-            self.monitor.Log("Reject " + target + " : " + self.plan.Source(index));
+            self.monitor.Log("Reject " + target + " : " + self.Rule(index));
             Protocol.Reply(client, request.kind, 2);
             Net.Close(client);
             return;
         }
-        const endpoint = self.dial(route, request.host, request.port);
+        const id = self.Exit(index);
+        const endpoint = self.dial(route, id, request.host, request.port);
         const remote = endpoint.Handle();
         if (remote <= 0) {
             self.monitor.Log("Dial failed " + target + " via " + route);
@@ -115,11 +131,21 @@ pub class Gateway {
         Protocol.Reply(client, request.kind, 0);
         const tunnel = Relay.Start(client, remote);
         tunnel.server = endpoint;
-        tunnel.buffered = route == "PROXY" && self.config.kind == "https";
-        self.streams.Push(tunnel);
+        if (request.kind == "forward" && !tunnel.Forward(request.head, request.length)) {
+            Protocol.Reply(client, request.kind, 5);
+            tunnel.server.Release();
+            Net.Close(remote);
+            Net.Close(client);
+            return;
+        }
         var chain = route;
-        if (route == "PROXY") { chain = self.config.kind + " / " + self.config.name; }
-        self.monitor.Open(target, request.kind, chain, self.plan.Source(index), Time.NowMs());
+        if (id >= 0) {
+            const node = self.config.nodes.Get(id);
+            tunnel.buffered = node.kind == "https";
+            chain = node.kind + " / " + node.name;
+        }
+        self.streams.Push(tunnel);
+        self.monitor.Open(target, request.kind, chain, self.Rule(index), Time.NowMs());
     }
 
     fn dropStream(index: int32) {
@@ -227,13 +253,25 @@ fn prepare(text: string, selected: string, resolver: string, secure: bool, port:
     if (mode != "rule" && mode != "global" && mode != "direct") { error = "invalid routing mode"; }
     if (error == "" && mode == "global" && cfg.kind == "") { error = "global mode requires a proxy"; }
     if (error == "" && resolver != "" && !Dns.ValidServer(resolver)) { error = "expected an IPv4 DNS server"; }
-    if (error == "" && cfg.kind == "https" && !secure) { error = "HTTPS node requires a TLS-capable build and --ca ROOT.der"; }
-    if (error == "" && cfg.kind != "") {
-        const ip = Dns.Resolve(cfg.server, "");
-        if (ip == "" && (resolver == "" || cfg.server.Contains(":"))) {
-            error = "upstream requires IPv4, localhost or an explicit IPv4 DNS resolver";
+    if (error == "") {
+        // Validate each enabled path just once. Inactive members may need a
+        // different DNS/transport configuration when explicitly selected.
+        const used: Set<int32> = Set.New();
+        if (cfg.graph.Default() >= 0) { used.Add(cfg.graph.Default()); }
+        if (mode == "rule") {
+            for i in 0..cfg.targets.Len() { used.Add(cfg.targets.Get(i)); }
         }
-        if (loops(ip, cfg.port, cfg.listen)) { error = "upstream points to this listener"; }
+        for i in 0..cfg.nodes.Len() {
+            if (!used.Has(i)) { continue; }
+            const node = cfg.nodes.Get(i);
+            if (node.kind == "https" && !secure) { error = "HTTPS node requires a TLS-capable build and --ca ROOT.der"; break; }
+            const ip = Dns.Resolve(node.server, "");
+            if (ip == "" && (resolver == "" || node.server.Contains(":"))) {
+                error = "upstream requires IPv4, localhost or an explicit IPv4 DNS resolver";
+                break;
+            }
+            if (loops(ip, node.port, cfg.listen)) { error = "upstream points to this listener"; break; }
+        }
     }
     // Always validate original rules before applying a mode override.
     if (error == "" && mode == "direct") { plan = Rules.Compile("MATCH,DIRECT"); }

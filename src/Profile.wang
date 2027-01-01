@@ -1,6 +1,15 @@
 // Decode into a temporary Config. Never return partially validated nodes.
 import Uri;
-import YamlConfig;
+import "FlowYaml.wang" as FlowYaml;
+import "Policy.wang" as Policy;
+
+pub class Node {
+    name: string;
+    kind: string;
+    server: string;
+    tlsName: string;
+    port: int64;
+}
 
 pub class Config {
     error: string;
@@ -12,10 +21,14 @@ pub class Config {
     name: string;
     rules: string;
     names: string;
+    originalRules: string;
+    sources: List<string>;
+    nodes: List<Node>;
+    targets: List<int32>;
+    graph: Policy.Graph;
 
     fn readNodes(nodes: json, selected: string) -> string {
         if (Json.Type(nodes) != "array") { return "expected a proxies list"; }
-        const seen: Set<string> = Set.New();
         const names: List<string> = List.New();
         var i: int32 = 0;
         while (i < Json.Len(nodes)) {
@@ -44,7 +57,8 @@ pub class Config {
             if (!singleLine(name) || name.Len() > 128 || name.Contains(",") || policy(name.ToUpper()) || name.ToLower() == "no-resolve") {
                 return prefix + "invalid or reserved name";
             }
-            if (!seen.Add(name)) { return prefix + "duplicate name"; }
+            const primary = (selected == "" && i == 1) || selected == name;
+            if (!self.graph.AddNode(name, primary)) { return prefix + "duplicate or invalid name"; }
             if (kind != "http" && kind != "socks5" && kind != "https") { return prefix + "expected http, https or socks5"; }
             var identity = server;
             if (Json.Has(node, "sni")) {
@@ -54,7 +68,8 @@ pub class Config {
             if (!validHost(server)) { return prefix + "invalid server"; }
             if (port == 0) { return prefix + "invalid port"; }
             names.Push(name);
-            if ((selected == "" && i == 1) || selected == name) {
+            self.nodes.Push(new Node {name:name, kind:kind, server:server, tlsName:identity, port:port});
+            if (primary) {
                 self.kind = kind;
                 self.server = server;
                 self.tlsName = identity;
@@ -66,8 +81,8 @@ pub class Config {
         return "";
     }
 
-    // Rules.Valid owns the grammar. Resolve only exact matches with the selected
-    // node; never substitute that node for a different explicitly named proxy.
+    // The rule matcher uses normalized actions. Keep an aligned concrete
+    // exit per rule and preserve source names for display and diagnostics.
     fn readRules(rows: json) -> string {
         if (Json.Type(rows) != "array" || Json.Len(rows) == 0) { return "expected a non-empty rules list"; }
         const lines: List<string> = List.New();
@@ -84,21 +99,21 @@ pub class Config {
             if (last > 0 && parts[last].Trim().ToLower() == "no-resolve") { last -= 1; }
             if (last < 1) { return prefix + "missing action"; }
             const target = parts[last].Trim();
-            if (target != "" && target == self.name) {
-                var start: int32 = 0;
-                var j: int32 = 0;
-                while (j < last) {
-                    start += parts[j].Len() + 1;
-                    j += 1;
-                }
-                const end = start + parts[last].Len();
-                lines.Push(line.Substr(0, start) + "PROXY" + line.Substr(end, line.Len() - end));
-            } else {
-                if (!policy(target.ToUpper())) { return prefix + "unknown or unselected action"; }
-                if (target.ToUpper() == "PROXY" && self.kind == "") { return prefix + "no proxy configured"; }
-                lines.Push(line);
+            const id = self.graph.Resolve(target);
+            if (id == Policy.Missing) { return prefix + "unknown action or missing node"; }
+            var normalized = "PROXY";
+            if (id == Policy.Direct) { normalized = "DIRECT"; }
+            if (id == Policy.Reject) { normalized = "REJECT"; }
+            const fields: List<string> = List.New();
+            for j in 0..parts.Len() {
+                if (j == last) { fields.Push(normalized); }
+                else { fields.Push(parts[j]); }
             }
+            self.targets.Push(id);
+            self.sources.Push(line);
+            lines.Push(fields.Join(","));
         }
+        self.originalRules = self.sources.Join("\n");
         self.rules = lines.Join("\n");
         return "";
     }
@@ -106,7 +121,8 @@ pub class Config {
 
 fn emptyConfig(reason: string) -> Config {
     return new Config {
-        error: reason, listen: 0, kind: "", server: "", tlsName: "", port: 0, name: "", rules: "", names: ""
+        error: reason, listen: 0, kind: "", server: "", tlsName: "", port: 0, name: "", rules: "", names: "",
+        originalRules:"", sources:List.New(), nodes:List.New(), targets:List.New(), graph:Policy.New()
     };
 }
 
@@ -157,15 +173,17 @@ fn policy(text: string) -> bool {
 }
 
 pub fn Parse(text: string, selected: string) -> Config {
-    const parsed = YamlConfig.try_parse_number_text(text, 262144, 2048, 4, 8192);
-    if (!parsed.ok) { return emptyConfig("YAML line " + ToString(parsed.line) + ": " + parsed.code); }
+    if (!Policy.Valid(selected)) { return emptyConfig("invalid selection"); }
+    const primary = selected.Split("\t")[0];
+    const parsed = FlowYaml.Parse(text);
+    if (parsed.error != "") { return emptyConfig(parsed.error); }
     const doc = parsed.value;
     if (Json.Type(doc) != "object") { return emptyConfig("expected a profile mapping"); }
     const keys = Json.Keys(doc);
     var i: int32 = 0;
     while (i < keys.Len()) {
         const key = keys[i];
-        if (key != "mixed-port" && key != "proxies" && key != "rules") {
+        if (key != "mixed-port" && key != "proxies" && key != "proxy-groups" && key != "rules") {
             return emptyConfig("unsupported profile field");
         }
         i += 1;
@@ -177,10 +195,12 @@ pub fn Parse(text: string, selected: string) -> Config {
         if (cfg.listen == 0) { return emptyConfig("invalid mixed-port"); }
     }
     if (Json.Has(doc, "proxies")) {
-        const problem = cfg.readNodes(Json.Get(doc, "proxies"), selected);
+        const problem = cfg.readNodes(Json.Get(doc, "proxies"), primary);
         if (problem != "") { return emptyConfig(problem); }
     }
-    if (selected != "" && cfg.name == "") { return emptyConfig("selected proxy not found"); }
+    if (primary != "" && cfg.name == "") { return emptyConfig("selected proxy not found"); }
+    const groupError = cfg.graph.Load(doc, selected);
+    if (groupError != "") { return emptyConfig(groupError); }
     const problem = cfg.readRules(Json.Get(doc, "rules"));
     if (problem != "") { return emptyConfig(problem); }
     return cfg;
@@ -236,7 +256,12 @@ fn namedPolicy() {
     const cfg = Parse(input, "");
     AssertEq(cfg.error, "");
     AssertEq(cfg.rules, "IP-CIDR,10.0.0.0/8,PROXY,no-resolve\nMATCH,PROXY");
-    Assert(Parse(input, "西区 #2").error != "");
+    const other = Parse(input, "西区 #2");
+    AssertEq(other.error, "");
+    AssertEq(other.graph.Default(), 1);
+    AssertEq(other.targets.Get(0), 0);
+    AssertEq(other.targets.Get(1), 0);
+    Assert(other.originalRules.Contains("MATCH,东区"));
 }
 
 @Test
@@ -284,4 +309,56 @@ fn SecureNodes() {
     Assert(Parse(text.Replace("sni: localhost", "skip-cert-verify: true"), "").error != "");
     Assert(Parse(text.Replace("sni: localhost", "ca: file"), "").error != "");
     Assert(Parse(text.Replace("localhost", "name/path"), "").error != "");
+}
+
+fn grouped() -> string {
+    return r#"proxies:
+  - {name: alpha, type: http, server: localhost, port: 8111}
+  - {name: beta, type: socks5, server: localhost, port: 8112}
+proxy-groups:
+  - {name: Route, type: select, proxies: [Service, DIRECT]}
+  - {name: Service, type: select, proxies: [alpha, beta, REJECT]}
+rules:
+  - DOMAIN,fixed.test,beta
+  - DOMAIN,default.test,PROXY
+  - MATCH,Route
+"#;
+}
+
+@Test
+fn GroupResolution() {
+    const a = Parse(grouped(), "");
+    AssertEq(a.error, "");
+    AssertEq(a.targets.Get(0),1);
+    AssertEq(a.targets.Get(1),0);
+    AssertEq(a.targets.Get(2),0);
+    AssertEq(a.graph.Display(),"Route\tService\tService\tDIRECT\nService\talpha\talpha\tbeta\tREJECT");
+    const b = Parse(grouped(), "beta\tRoute\tDIRECT\tService\tREJECT");
+    AssertEq(b.error,"");
+    AssertEq(b.targets.Get(0),1);
+    AssertEq(b.targets.Get(1),1);
+    AssertEq(b.targets.Get(2),Policy.Direct);
+    AssertEq(b.rules, "DOMAIN,fixed.test,PROXY\nDOMAIN,default.test,PROXY\nMATCH,DIRECT");
+    const deny = Parse(grouped(),"\tService\tREJECT");
+    AssertEq(deny.targets.Get(2), Policy.Reject);
+    Assert(deny.rules.EndsWith("MATCH,REJECT"));
+    Assert(Parse(grouped(),"\tService\tDIRECT").error != "");
+    Assert(Parse(grouped(),"\tUnknown\talpha").error != "");
+    const named = grouped().Replace("Route","PROXY");
+    AssertEq(Parse(named,"beta").targets.Get(1),0);
+    AssertEq(Parse(named,"beta\tService\tbeta").targets.Get(1),1);
+}
+
+@Test
+fn RejectInvalidGroupGraphs() {
+    const raw = grouped();
+    Assert(Parse(raw.Replace("alpha, beta, REJECT","alpha, beta, Route"),"").error != "");
+    Assert(Parse(raw.Replace("alpha, beta, REJECT","alpha, beta, Service"),"").error != "");
+    Assert(Parse(raw.Replace("alpha, beta, REJECT","alpha, beta, missing"),"").error != "");
+    Assert(Parse(raw.Replace("alpha, beta, REJECT","beta, beta"),"").error != "");
+    Assert(Parse(raw.Replace("name: Route", "name: alpha"),"").error != "");
+    Assert(Parse(raw.Replace("name: Route", "name: Service"),"").error != "");
+    Assert(Parse(raw.Replace("type: select","type: unknown"),"").error != "");
+    Assert(Parse(raw.Replace("type: select","type: select, extra: yes"),"").error != "");
+    Assert(Parse(raw.Replace("Service, DIRECT",""),"").error != "");
 }

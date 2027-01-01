@@ -2,6 +2,7 @@ import "Catalog.wang" as Catalog;
 import "Gateway.wang" as Gateway;
 import "Input.wang" as Input;
 import "Worker.wang" as Worker;
+import "Policy.wang" as Policy;
 import "Dns.wang" as Dns;
 
 // Only one candidate may be in flight. A snapshot is not an acknowledgement.
@@ -51,6 +52,9 @@ pub class State {
     book: Catalog.Catalog;
     text: string;
     selected: string;
+    groups: string;
+    private selection: string;
+    private newGroups: string;
     names: string;
     rules: string;
     listen: int64;
@@ -90,7 +94,8 @@ pub class State {
     fn copy() {
         self.draft = self.book.Copy();
         self.content = self.text;
-        self.node = self.selected;
+        self.node = self.selection;
+        self.newGroups = self.groups;
         self.path = self.ActivePath();
         self.newNames = self.names;
         self.newRules = self.rules;
@@ -101,7 +106,9 @@ pub class State {
         self.book = self.draft.Copy();
         self.text = self.content;
         self.content = "";
-        self.selected = self.node;
+        self.selection = self.node;
+        self.selected = self.node.Split("\t")[0];
+        self.groups = self.newGroups;
         self.names = self.newNames;
         self.rules = self.newRules;
         self.listen = self.newPort;
@@ -118,6 +125,7 @@ pub class State {
         if (self.draft.error != "") { self.abort("Invalid workspace choices."); return; }
         if (self.content == "") {
             if (running) { self.abort("Stop the proxy first."); return; }
+            self.newGroups = "";
             self.newNames = "";
             self.newRules = "";
             self.newPort = 0;
@@ -128,13 +136,15 @@ pub class State {
         const next = Gateway.PrepareDesktop(self.content, self.node, self.draft.resolver, self.draft.port, self.draft.mode);
         if (next.error != "") { self.abort(next.error); return; }
         const cfg = next.config;
-        if (self.path != "" && !self.draft.Select(self.path, cfg.name)) {
+        if (cfg.name != "") { self.node = Policy.Choose(self.node, "", cfg.name); }
+        if (self.path != "" && !self.draft.Select(self.path, self.node)) {
             self.abort("Cannot add this profile to the workspace.");
             return;
         }
-        self.node = cfg.name;
+        if (self.draft.Encode() == "") { self.abort("Workspace exceeds its size limit."); return; }
+        self.newGroups = cfg.graph.Display();
         self.newNames = cfg.names;
-        self.newRules = cfg.rules;
+        self.newRules = cfg.originalRules;
         self.newPort = cfg.listen;
         if (running) {
             self.phase = PROPOSE;
@@ -155,9 +165,13 @@ pub class State {
     }
 
     pub fn Choose(node: string, running: bool) {
-        if (self.Busy() || !self.Ready() || node == self.selected) { return; }
+        self.ChooseIn("",node,running);
+    }
+
+    pub fn ChooseIn(group: string, node: string, running: bool) {
+        if (self.Busy() || !self.Ready() || (group == "" && node == self.selected)) { return; }
         self.copy();
-        self.node = node;
+        self.node = Policy.Choose(self.selection,group,node);
         self.validate(running, true);
     }
 
@@ -189,7 +203,7 @@ pub class State {
     }
 
     pub fn Initial() -> string {
-        return Worker.Pack(self.text, self.selected, self.book.resolver, self.book.port, self.book.mode);
+        return Worker.Pack(self.text, self.selection, self.book.resolver, self.book.port, self.book.mode);
     }
 
     pub fn Acknowledge(message: string) {
@@ -270,7 +284,7 @@ pub class State {
 
 pub fn New() -> State {
     return new State {
-        book:Catalog.New(), text:"", selected:"", names:"", rules:"", listen:0, revision:0, generation:"",
+        book:Catalog.New(), text:"", selected:"", groups:"", selection:"", newGroups:"", names:"", rules:"", listen:0, revision:0, generation:"",
         message:"", failed:false, phase:IDLE, draft:Catalog.New(), path:"", content:"",
         node:"", newNames:"", newRules:"", newPort:0, readOnly:false
     };

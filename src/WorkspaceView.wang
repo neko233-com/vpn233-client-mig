@@ -16,6 +16,9 @@ pub fn PageName(page: int32) -> string {
 }
 
 fn search() -> UI.Box { return UI.Bounds(240, 86, 492, 40); }
+fn groupSearch() -> UI.Box { return UI.Bounds(240,86,280,40); }
+fn groupTab() -> UI.Box { return UI.Bounds(532,86,320,40); }
+fn groupClear() -> UI.Box { return UI.Bounds(864,86,112,40); }
 fn clear() -> UI.Box { return UI.Bounds(744, 86, 232, 40); }
 fn table() -> UI.Box { return UI.Bounds(240, 142, 736, 384); }
 fn previous() -> UI.Box { return UI.Bounds(680, 544, 132, 44); }
@@ -59,6 +62,9 @@ pub class Panel {
     private query: Controls.Filter;
     private index: List<int32>;
     private items: [string];
+    private group: int32;
+    private groupName: string;
+    private picked: string;
     private currentMode: string;
     private initial: int32;
     private question: string;
@@ -70,7 +76,21 @@ pub class Panel {
 
     fn rebuild(page: int32) {
         self.index.Clear();
-        if (page == Nodes) { self.items = self.state.names.Split("\n"); }
+        if (page == Nodes) {
+            self.groupName = "";
+            self.picked = self.state.selected;
+            self.items = self.state.names.Split("\n");
+            const groups = self.state.groups.Split("\n");
+            if (self.group > groups.Len() || self.state.groups == "") { self.group = 0; }
+            if (self.group > 0) {
+                const fields = groups[self.group-1].Split("\t");
+                self.groupName = fields[0];
+                self.picked = fields[1];
+                const names: List<string> = List.New();
+                for i in 2..fields.Len() { names.Push(fields[i]); }
+                self.items = names.Join("\n").Split("\n");
+            }
+        }
         else if (page == Rules) { self.items = self.state.rules.Split("\n"); }
         else { return; }
         for i in 0..self.items.Len() {
@@ -81,6 +101,7 @@ pub class Panel {
 
     pub fn Enter(page: int32) {
         self.revision = self.state.revision;
+        self.group = 0;
         self.offset = 0;
         self.question = "";
         self.removing = -1;
@@ -140,8 +161,14 @@ pub class Panel {
             }
         }
         if (page == Nodes || page == Rules) {
-            if (search().Contains(x,y)) { return 230; }
-            if (clear().Contains(x,y)) { return 231; }
+            if (page == Nodes && self.state.groups != "") {
+                if (groupSearch().Contains(x,y)) { return 230; }
+                if (groupTab().Contains(x,y)) { return 232; }
+                if (groupClear().Contains(x,y)) { return 231; }
+            } else {
+                if (search().Contains(x,y)) { return 230; }
+                if (clear().Contains(x,y)) { return 231; }
+            }
             const row = table().RowAt(x,y,48);
             if (page == Nodes && row >= 0 && self.offset+row < self.index.Len()) { return 240+row; }
         }
@@ -188,10 +215,13 @@ pub class Panel {
             self.removing = self.offset + id-220;
             self.question = "Forget profile " + ToString(self.removing+1) + "? File stays.";
         }
-        if (id == 231) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
+        if (id == 232 && page == Nodes) {
+            self.group = (self.group+1) % (1 + self.state.groups.Split("\n").Len());
+        }
+        if (id == 231 || id == 232) { self.query.Clear(); self.offset = 0; self.rebuild(page); }
         if (id >= 240 && id < 248 && self.offset + id-240 < self.index.Len()) {
             const name = self.items[self.index.Get(self.offset+id-240)];
-            self.state.Choose(name, running);
+            if (self.picked != name) { self.state.ChooseIn(self.groupName, name, running); }
         }
         if (id == 251) { self.editor.Set(""); }
         if (id == 252) { self.initial = (self.initial+1)%9; }
@@ -248,8 +278,16 @@ pub class Panel {
     fn list(c: Canvas.Canvas, page: int32) {
         var hint = "Search nodes";
         if (page == Rules) { hint = "Search rules"; }
-        search().Field(c, self.query.text, hint, self.query.focused);
-        clear().Button(c, "Clear filter", false);
+        if (page == Nodes && self.state.groups != "") {
+            groupSearch().Field(c, self.query.text, hint, self.query.focused);
+            var name = self.groupName;
+            if (name == "") { name = "Default"; }
+            groupTab().Button(c, "Group: " + Canvas.Printable(name, 15) + " >", true);
+            groupClear().Button(c, "Clear", false);
+        } else {
+            search().Field(c, self.query.text, hint, self.query.focused);
+            clear().Button(c, "Clear filter", false);
+        }
         const area = table();
         area.Card(c);
         if (self.index.Len() == 0) {
@@ -262,7 +300,7 @@ pub class Panel {
             const index = self.index.Get(self.offset+i);
             const title = self.items[index];
             var marker = "";
-            if (page == Nodes && title == self.state.selected) { marker = "Active"; }
+            if (page == Nodes && title == self.picked) { marker = "Active"; }
             area.Row(i,48).Item(c, ToString(index+1), title, marker, i>0);
         }
         c.Label(240,558,ToString(self.index.Len())+" items   Page "+ToString(self.offset/8+1),UI.Muted,2);
@@ -350,6 +388,7 @@ pub class Panel {
         if (self.state.failed) { color = UI.Danger; }
         if (hint == "") {
             if (page == Nodes) { hint = "Select a node for new connections."; }
+            if (page == Nodes && self.state.groups != "") { hint = "Click Group to cycle. Choose a member below."; }
             if (page == Rules) { hint = "First match wins in rule mode."; }
             if (page == Profiles) { hint = "Click a row to load it. Forget never deletes YAML."; }
         }
@@ -361,6 +400,6 @@ pub class Panel {
 pub fn New() -> Panel {
     return new Panel {
         state:Workspace.New(), offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
-        index:List.New(), items:[""], currentMode:"rule", initial:0, question:"", removing:-1, revision:0
+        index:List.New(), items:[""], group:0, groupName:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
 }

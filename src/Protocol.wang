@@ -6,10 +6,14 @@ pub class Request {
     host: string;
     port: int64;
     kind: string;
+    // Only forward requests have an initial upstream head. A body length
+    // of -1 denotes chunked transfer; zero means no body to relay.
+    head: bytes;
+    length: int64;
 }
 
 fn invalid() -> Request {
-    return new Request { host: "", port: 0, kind: "" };
+    return new Request { host: "", port: 0, kind: "", head: b"", length: 0 };
 }
 
 fn send(client: int64, data: bytes) -> bool {
@@ -29,7 +33,8 @@ pub fn Reply(client: int64, kind: string, code: int64) {
         response[1] = code as int32;
         response[3] = 1;
         send(client, response);
-    } else if (kind == "http") {
+    } else if (kind == "http" || kind == "forward") {
+        if (kind == "forward" && code == 0) { return; }
         if (code == 0) {
             send(client, b"HTTP/1.1 200 Connection Established\r\n\r\n");
             return;
@@ -55,15 +60,134 @@ fn target(authority: string, kind: string) -> Request {
     } else if (host.EndsWith(".")) {
         host = data.Slice(0, data.Len() - 1).AsString();
     }
-    return new Request { host: host, port: origin.port as int64, kind: kind };
+    return new Request { host: host, port: origin.port as int64, kind: kind, head: b"", length: 0 };
+}
+
+// Only route the validated authority. Preserve the URI path/query spelling
+// (including escapes and an explicitly empty query) in the upstream request.
+fn matchesAuthority(value: string, origin: Uri.Origin) -> bool {
+    if (value == "" || value.Len() > 260 || value.Contains("/") || value.Contains("?") || value.Contains("#")) {
+        return false;
+    }
+    const supplied = Uri.origin("http://" + value, 267);
+    return supplied.ok && supplied.key == origin.key;
+}
+
+fn fieldName(name: string) -> bool {
+    const data = Bytes.FromString(name);
+    if (data.Len() == 0) { return false; }
+    for i in 0..data.Len() {
+        const c = data[i] as int32;
+        if ((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 33 ||
+        (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 ||
+        c == 94 || c == 95 || c == 96 || c == 124 || c == 126) { continue; }
+        return false;
+    }
+    return true;
+}
+
+fn decimalLength(value: string) -> int64 {
+    const data = Bytes.FromString(value);
+    if (data.Len() == 0 || data.Len() > 19) { return -1; }
+    var n: int64 = 0;
+    for i in 0..data.Len() {
+        const digit = data[i] as int64 - 48;
+        if (digit < 0 || digit > 9 || n > (9223372036854775807 - digit) / 10) { return -1; }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+fn methodAllowed(method: string) -> bool {
+    return method == "GET" || method == "HEAD" || method == "POST" || method == "PUT" ||
+    method == "DELETE" || method == "PATCH" || method == "OPTIONS" || method == "PROPFIND" ||
+    method == "PROPPATCH" || method == "MKCOL" || method == "COPY" || method == "MOVE" ||
+    method == "LOCK" || method == "UNLOCK" || method == "REPORT";
+}
+
+fn forwardHeaders(lines: [string], method: string, url: string, version: string) -> Request {
+    if (!methodAllowed(method)) { return invalid(); }
+    const origin = Uri.origin(url, 8192);
+    if (!origin.ok || origin.scheme != "http" || origin.port < 1) { return invalid(); }
+    const address = Uri.parse(url);
+    if (!address.ok || address.has_fragment || address.path.StartsWith("//")) { return invalid(); }
+    var resource = address.path;
+    if (resource == "") {
+        resource = "/";
+        if (method == "OPTIONS" && !address.has_query) { resource = "*"; }
+    }
+    if (address.has_query) { resource += "?" + address.query; }
+    var host = origin.host;
+    if (host.StartsWith("[")) { host = host.Substr(1, host.Len() - 2); }
+    else if (host.EndsWith(".")) { host = host.Substr(0, host.Len() - 1); }
+    var authority = address.host;
+    if (address.port != "") { authority += ":" + ToString(origin.port); }
+
+    // A connection option may appear *after* the field it nominates.
+    const remove: Set<string> = Set.New();
+    const names: List<string> = List.New();
+    const kept: List<string> = List.New();
+    var hasHost = false;
+    var framed = false;
+    var length: int64 = 0;
+    for i in 1..lines.Len() {
+        const line = lines[i];
+        const colon = line.IndexOf(":") as int32;
+        if (colon < 1) { return invalid(); }
+        const name = line.Substr(0, colon).ToLower();
+        if (!fieldName(name)) { return invalid(); }
+        const value = line.Substr(colon + 1, line.Len() - colon - 1).Trim();
+        if (name == "host") {
+            if (hasHost || !matchesAuthority(value, origin)) { return invalid(); }
+            hasHost = true;
+        } else if (name == "content-length") {
+            if (framed) { return invalid(); }
+            length = decimalLength(value);
+            if (length < 0) { return invalid(); }
+            framed = true;
+        } else if (name == "transfer-encoding") {
+            if (framed || version != "HTTP/1.1" || value.ToLower() != "chunked") { return invalid(); }
+            length = -1;
+            framed = true;
+        } else if (name == "connection" || name == "proxy-connection") {
+            const tokens = value.Split(",");
+            for j in 0..tokens.Len() {
+                const option = tokens[j].Trim().ToLower();
+                if (!fieldName(option) || option == "upgrade" || option == "host" ||
+                option == "content-length" || option == "transfer-encoding") { return invalid(); }
+                remove.Add(option);
+            }
+        } else if (name == "upgrade" || name == "transfer_encoding" || name == "content_length") {
+            return invalid();
+        } else if (!name.StartsWith("proxy-") && !name.StartsWith("proxy_") &&
+        name != "keep-alive" && name != "trailer" && name != "te") {
+            names.Push(name);
+            kept.Push(line);
+        }
+    }
+    if (!hasHost && version == "HTTP/1.1") { return invalid(); }
+
+    const out: List<string> = List.New();
+    out.Push(method + " " + resource + " " + version);
+    out.Push("Host: " + authority);
+    for i in 0..names.Len() {
+        if (!remove.Has(names.Get(i))) { out.Push(kept.Get(i)); }
+    }
+    if (length < 0) { out.Push("Transfer-Encoding: chunked"); }
+    else if (framed) { out.Push("Content-Length: " + ToString(length)); }
+    out.Push("Connection: close");
+    const head = Bytes.FromString(out.Join("\r\n") + "\r\n\r\n");
+    if (head.Len() > 8192) { return invalid(); }
+    return new Request {host:host, port:origin.port as int64, kind:"forward", head:head, length:length};
 }
 
 fn httpHeaders(data: bytes, length: int32) -> Request {
     const lines = data.Slice(0, length).AsString().Split("\r\n");
     if (lines.Len() > 101) { return invalid(); }
     const first = lines[0].Split(" ");
-    if (first.Len() != 3 || first[0] != "CONNECT") { return invalid(); }
+    if (first.Len() != 3) { return invalid(); }
     if (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") { return invalid(); }
+    if (first[0] != "CONNECT") { return forwardHeaders(lines, first[0], first[1], first[2]); }
     const request = target(first[1], "http");
     if (request.kind == "") { return request; }
     var hasHost = false;
@@ -219,7 +343,7 @@ pub class Handshake {
             if (self.used < self.want) { continue; }
             if (self.stage == "prefix") {
                 if (self.data[0] == 5) { self.frame("count", 1); }
-                else if (self.data[0] == 67) { self.stage = "http"; self.want = 2; }
+                else if (self.data[0] >= 65 && self.data[0] <= 90) { self.stage = "http"; self.want = 2; }
                 else { return self.fail("http", 400); }
             } else if (self.stage == "http") {
                 if (self.header()) { return true; }
@@ -342,4 +466,97 @@ fn socksRefusals() {
     checkSocks("010005030001", "", 0, "050005070001000000000000");
     checkSocks("01000501000300", "", 0, "050005080001000000000000");
     checkSocks("0100050100017f0000010000", "", 0, "050005010001000000000000");
+}
+
+fn forwardExample(text:string) -> Request {
+    const data = Bytes.FromString(text);
+    return httpHeaders(data, data.Len());
+}
+
+@Test
+fn forwardHeaderRewrite() {
+    const request = forwardExample(
+    "POST http://ExAmple.org:8080/a%2Fb?q=%23&k=1&k=2 HTTP/1.1\r\n" +
+    "Host: example.org:8080\r\nProxy-Authorization: ignored\r\n" +
+    "X-Discard: first\r\nX-Stay: a\tb\r\nX-Stay: c\r\n" +
+    "Keep-Alive: timeout=5\r\nConnection: keep-alive,X-Discard\r\n" +
+    "Proxy-Connection: X-Other\r\nx-other: second\r\nTE: trailers\r\n" +
+    "Content-Length: 00042\r\nExpect: 100-continue");
+    AssertEq(request.kind, "forward");
+    AssertEq(request.host, "example.org");
+    AssertEq(request.port, 8080);
+    AssertEq(request.length, 42);
+    AssertEq(request.head.AsString(), "POST /a%2Fb?q=%23&k=1&k=2 HTTP/1.1\r\nHost: ExAmple.org:8080\r\n" +
+    "X-Stay: a\tb\r\nX-Stay: c\r\nExpect: 100-continue\r\nContent-Length: 42\r\nConnection: close\r\n\r\n");
+}
+
+@Test
+fn forwardTargetForms() {
+    const plain = forwardExample("GET http://example.org? HTTP/1.1\r\nHost: example.org:80");
+    AssertEq(plain.head.AsString(), "GET /? HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n");
+    AssertEq(plain.length, 0);
+    AssertEq(plain.port, 80);
+    Assert(forwardExample("OPTIONS http://example.org HTTP/1.0").head.AsString().StartsWith("OPTIONS * HTTP/1.0\r\n"));
+    Assert(forwardExample("HEAD http://example.org HTTP/1.0").head.AsString().StartsWith("HEAD / HTTP/1.0\r\n"));
+    const ipv6 = forwardExample("PUT http://[::1]:9090/x HTTP/1.1\r\nHost: [::1]:9090\r\ntRANSFER-EncOding: Chunked");
+    AssertEq(ipv6.length,-1);
+    AssertEq(ipv6.host, "0000:0000:0000:0000:0000:0000:0000:0001");
+    AssertEq(ipv6.head.AsString(),"PUT /x HTTP/1.1\r\nHost: [::1]:9090\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+}
+
+@Test
+fn forwardInvalidRequests() {
+    const first = "PATCH http://example.org/file HTTP/1.1";
+    const good = first + "\r\nHost: example.org\r\n";
+    const invalidFields = [
+    "Host: example.org", "Host : example.org", " Cookie: value", "Transfer-Encoding: gzip",
+    "Transfer-Encoding: chunked\r\nContent-Length: 2", "Content-Length: 0\r\nTransfer-Encoding: chunked",
+    "Transfer-Encoding: chunked, chunked", "Content-Length: 2,2", "Content-Length: 2\r\nContent-Length: 2",
+    "Content-Length: -1", "Content-Length: 9223372036854775808", "Content-Length: 2x",
+    "Connection: Content-Length", "connection: X, Host", "Connection: Upgrade", "Upgrade: websocket"
+    ];
+    for i in 0..invalidFields.Len() {
+        AssertEq(forwardExample(good + invalidFields[i]).kind, "");
+    }
+    AssertEq(forwardExample(first).kind, "");
+    AssertEq(forwardExample(first + "\r\nHost: other.org").kind, "");
+    AssertEq(forwardExample(first + "\r\nHost: example.org:81").kind, "");
+    AssertEq(forwardExample(first + "\r\nHost: example.org/a").kind, "");
+    AssertEq(forwardExample("PUT http://example.org/file HTTP/1.0\r\nTransfer-Encoding: chunked").kind, "");
+    const badTargets = [ "https://example.org/", "http://user@example.org/", "/file", "http://example.org/#", "http://example.org:0/", "http://127.1/", "http://example.org/%fg", "http://example.org/a b" ];
+    for i in 0..badTargets.Len() {
+        AssertEq(forwardExample("GET " + badTargets[i] + " HTTP/1.0").kind, "");
+    }
+}
+
+@Test
+fn forwardFragmentedWithEarlyBody() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    Net.SetTimeout(client, 1000);
+    const h = Begin(server);
+    Net.TcpSend(client, "POS");
+    Assert(!h.Advance());
+    Net.TcpSend(client, "T http://example.org/x HTTP/1.1\r\nHost: example.org\r\nContent-Length: 4\r");
+    Assert(!h.Advance());
+    Net.TcpSend(client, "\n\r\n");
+    Net.TcpSendHex(client, "0001fffe");
+    var tries = 1000;
+    while (!h.Advance()) {
+        Assert(tries > 0);
+        Time.SleepMs(1);
+        tries -= 1;
+    }
+    AssertEq(h.request.kind, "forward");
+    AssertEq(h.request.length, 4);
+    Net.TcpSetNonblocking(server, false);
+    Net.SetTimeout(server, 1000);
+    AssertEq(Net.TcpRecvHex(server, 4), "0001fffe");
+    Reply(server, "forward", 0);
+    Net.TcpSend(server, "HTTP/1.1 204 No Content\r\n\r\n");
+    AssertEq(Net.TcpRecv(client, 128), "HTTP/1.1 204 No Content\r\n\r\n");
+    Net.Close(client);
+    Net.Close(server);
+    Net.Close(listener);
 }

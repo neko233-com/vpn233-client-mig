@@ -1,0 +1,365 @@
+// Expand only single-line flow collections in value positions. Keep every
+// scalar's original spelling for the checked built-in YAML decoder. In
+// particular, never synthesize JSON or decode strings, numbers or booleans
+// here, and never write the normalized document back to the source file.
+import YamlConfig;
+
+const SIZE = 262144;
+const WIDTH = 2048;
+const DEPTH = 4;
+const ITEMS = 8192;
+const EXPANDED = 524288;
+
+pub class Document {
+    error: string;
+    value: json;
+}
+
+fn invalid(line: int32, code: string) -> Document {
+    return new Document {error:"YAML line " + ToString(line) + ": " + code, value:Json.Null()};
+}
+
+fn blank(c: string) -> bool { return c == " " || c == "\t"; }
+fn opens(c: string) -> bool { return c == "[" || c == "\{"; }
+fn closes(c: string) -> bool { return c == "]" || c == "\}"; }
+fn quoted(c: string) -> bool { return c == "'" || c == "\""; }
+
+class Layout {
+    rows: List<string>;
+    size: int32;
+    items: int32;
+    boundary: int32;
+    line: int32;
+    origin: List<int32>;
+
+    fn admit() -> bool {
+        self.items += 1;
+        return self.items <= ITEMS;
+    }
+
+    fn close(column: int32) {
+        self.boundary = column;
+    }
+
+    fn append(row: string) -> bool {
+        self.size += row.Len() + 1;
+        if (self.size > EXPANDED || row.Len() > WIDTH) { return false; }
+        self.rows.Push(row);
+        self.origin.Push(self.line);
+        return true;
+    }
+}
+
+class Cursor {
+    raw: string;
+    chars: [string];
+    pos: int32;
+
+    fn skip() {
+        while (self.pos < self.chars.Len() && blank(self.chars[self.pos])) { self.pos += 1; }
+    }
+
+    // Only identify the closing quote. YamlConfig checks double-quoted JSON
+    // escapes and single-quote doubling when decoding the emitted scalar.
+    fn quote() -> bool {
+        const q = self.chars[self.pos];
+        self.pos += 1;
+        while (self.pos < self.chars.Len()) {
+            const c = self.chars[self.pos];
+            self.pos += 1;
+            if (q == "\"" && c == "\\") { self.pos += 1; }
+            else if (q == c) {
+                if (q != "'" || self.pos == self.chars.Len() || self.chars[self.pos] != "'") { return true; }
+                self.pos += 1;
+            }
+        }
+        return false;
+    }
+
+    fn atom(key: bool) -> string {
+        const start = self.pos;
+        const n = self.chars.Len();
+        if (start >= n) { return ""; }
+        if (quoted(self.chars[start])) {
+            if (!self.quote()) { return ""; }
+            return self.raw.Substr(start, self.pos - start);
+        }
+        var end = start;
+        while (self.pos < n) {
+            const c = self.chars[self.pos];
+            if (c == "," || closes(c)) { break; }
+            if (opens(c) || (c == "#" && (self.pos == start || blank(self.chars[self.pos-1])))) { return ""; }
+            if (c == ":") {
+                if (key) { break; }
+                if (self.pos + 1 == n || blank(self.chars[self.pos+1])) { return ""; }
+            }
+            self.pos += 1;
+            if (!blank(c)) { end = self.pos; }
+        }
+        if (end == start || self.chars[end-1] == ":") { return ""; }
+        const token = self.raw.Substr(start, end-start);
+        // Do not let the block decoder reinterpret a flow atom as a new
+        // sequence, a compact mapping, or a merge directive.
+        if (token == "-" || token.StartsWith("- ") || token.StartsWith("-\t") ||
+        (key && token == "<<")) { return ""; }
+        return token;
+    }
+
+    fn expand(layout: Layout, prefix: string, pad: string, depth: int32) -> bool {
+        if (depth > DEPTH) { return false; }
+        const n = self.chars.Len();
+        const open = self.chars[self.pos];
+        var close = "]";
+        if (open == "\{") { close = "\}"; }
+        self.pos += 1;
+        self.skip();
+        if (self.pos >= n) { return false; }
+        if (self.chars[self.pos] == close) {
+            self.pos += 1;
+            if (prefix == "") { return layout.append(open + close); }
+            return layout.append(prefix + " " + open + close);
+        }
+        if (prefix != "" && !layout.append(prefix)) { return false; }
+        while (self.pos < n) {
+            if (!layout.admit()) { return false; }
+            var label = pad + "-";
+            if (open == "\{") {
+                const key = self.atom(true);
+                if (key == "") { return false; }
+                self.skip();
+                if (self.pos >= n || self.chars[self.pos] != ":") { return false; }
+                self.pos += 1;
+                if (self.pos >= n) { return false; }
+                // Adjacent values are unambiguous for JSON-style quoted
+                // keys and collection openers; reject plain key:value.
+                if (!blank(self.chars[self.pos]) && !opens(self.chars[self.pos]) &&
+                !quoted(key.Substr(0,1))) { return false; }
+                self.skip();
+                label = pad + key + ":";
+            }
+            if (self.pos >= n) { return false; }
+            if (opens(self.chars[self.pos])) {
+                if (!self.expand(layout, label, pad+"  ", depth+1)) { return false; }
+            } else {
+                const value = self.atom(false);
+                if (value == "" || !layout.append(label + " " + value)) { return false; }
+            }
+            self.skip();
+            if (self.pos >= n) { return false; }
+            if (self.chars[self.pos] == close) { self.pos += 1; return true; }
+            if (self.chars[self.pos] != ",") { return false; }
+            self.pos += 1;
+            self.skip();
+            if (self.pos < n && self.chars[self.pos] == close) { self.pos += 1; return true; }
+        }
+        return false;
+    }
+
+    fn row(layout: Layout) -> bool {
+        const n = self.chars.Len();
+        while (self.pos < n && self.chars[self.pos] == " ") { self.pos += 1; }
+        if (self.pos == n || self.chars[self.pos] == "#") { return true; }
+        if (self.chars[self.pos] == "\t") { return false; }
+        // A flow value is already complete. Indented continuation lines
+        // must not accidentally become extra fields inside the expansion.
+        if (layout.boundary == -1) {
+            if (self.pos != 0 || !self.raw.StartsWith("...")) { return false; }
+            self.pos = 3;
+            if (self.pos < n && !blank(self.chars[self.pos])) { return false; }
+            self.skip();
+            if (self.pos < n && self.chars[self.pos] != "#") { return false; }
+            return layout.append(self.raw);
+        }
+        if (self.pos > layout.boundary) { return false; }
+        layout.close(WIDTH);
+        if (!self.raw.Contains("[") && !self.raw.Contains("\{")) { return layout.append(self.raw); }
+        var column = self.pos;
+        var prefix = "";
+        if (self.chars[self.pos] == "-" && self.pos+1 < n && blank(self.chars[self.pos+1])) {
+            self.pos += 1;
+            prefix = self.raw.Substr(0,self.pos);
+            self.skip();
+        }
+        if (self.pos >= n || self.chars[self.pos] == "#") { return layout.append(self.raw); }
+        if (!opens(self.chars[self.pos])) {
+            column = self.pos;
+            if (quoted(self.chars[self.pos])) {
+                if (!self.quote()) { return false; }
+                self.skip();
+            } else {
+                while (self.pos < n) {
+                    const c = self.chars[self.pos];
+                    if (c == "#" && (self.pos == column || blank(self.chars[self.pos-1]))) { break; }
+                    if (c == ":" && self.pos+1 < n && blank(self.chars[self.pos+1])) { break; }
+                    self.pos += 1;
+                }
+            }
+            if (self.pos+1 >= n || self.chars[self.pos] != ":" || !blank(self.chars[self.pos+1])) {
+                return layout.append(self.raw);
+            }
+            self.pos += 1;
+            prefix = self.raw.Substr(0,self.pos);
+            self.skip();
+        }
+        if (self.pos >= n || !opens(self.chars[self.pos])) { return layout.append(self.raw); }
+        var pad = "";
+        if (prefix == "") {
+            // A flow root may follow a document marker, not another value.
+            if (column != 0 || layout.rows.Len() > 1) { return false; }
+            if (layout.rows.Len() == 1 && layout.rows.Get(0).Split("#")[0].Trim() != "---") { return false; }
+            layout.close(-1);
+        } else {
+            layout.close(column);
+            const spaces = Bytes.New(column+2);
+            for i in 0..spaces.Len() { spaces[i] = 32; }
+            pad = spaces.AsString();
+        }
+        if (!self.expand(layout, prefix, pad, 1)) { return false; }
+        if (self.pos == n) { return true; }
+        if (!blank(self.chars[self.pos])) { return false; }
+        self.skip();
+        return self.pos == n || self.chars[self.pos] == "#";
+    }
+}
+
+pub fn Parse(text: string) -> Document {
+    if (text.Len() > SIZE || Bytes.FromString(text).Len() > SIZE) { return invalid(0,"document_too_long"); }
+    const original = YamlConfig.try_parse_number_text(text, SIZE, WIDTH, DEPTH, ITEMS);
+    if (original.ok) { return new Document {error:"", value:original.value}; }
+    if (original.code == "line_too_long" || original.code == "invalid_control" ||
+    (!text.Contains("[") && !text.Contains("\{"))) { return invalid(original.line, original.code); }
+    const rows = text.Replace("\r\n", "\n").Replace("\r", "\n").Split("\n");
+    const layout = new Layout {rows:List.New(), size:0, items:0, boundary:WIDTH, line:0, origin:List.New()};
+    for i in 0..rows.Len() {
+        var raw = rows[i];
+        if (i == 0 && raw.StartsWith("\u{feff}")) {
+            raw = raw.Substr(1, raw.Len()-1);
+            if (raw.StartsWith("\u{feff}")) { return invalid(1, "invalid_bom"); }
+        }
+        if (raw == "") { continue; }
+        layout.line = i+1;
+        const cursor = new Cursor {raw:raw, chars:raw.Split(""), pos:0};
+        if (!cursor.row(layout)) { return invalid(i+1, "invalid_flow"); }
+    }
+    const expanded = YamlConfig.try_parse_number_text(layout.rows.Join("\n"), EXPANDED, WIDTH, DEPTH, ITEMS);
+    if (!expanded.ok) {
+        var line = expanded.line;
+        if (line > 0 && line <= layout.origin.Len()) { line = layout.origin.Get(line-1); }
+        return invalid(line, expanded.code);
+    }
+    return new Document {error:"", value:expanded.value};
+}
+
+@Test
+fn inlineProfiles() {
+    const text = r#"proxies:
+  - {name: '东: #1', type: http, server: 127.0.0.1, port: 8080}
+  - name: Tokyo
+    type: socks5
+    server: localhost
+    port: 1080
+proxy-groups:
+  - {name: MyGroup, type: select, proxies: ['东: #1', Tokyo, DIRECT]}
+rules: ["MATCH,MyGroup"] # a comment
+"#;
+    const doc = Parse(text);
+    AssertEq(doc.error, "");
+    AssertEq(Json.AsString(Json.Get(doc.value,"proxies[0].name")), "东: #1");
+    AssertEq(Json.AsString(Json.Get(doc.value,"proxies[0].port")), "8080");
+    AssertEq(Json.AsString(Json.Get(doc.value,"proxies[1].port")), "1080");
+    AssertEq(Json.AsString(Json.Get(doc.value,"proxy-groups[0].proxies[0]")), "东: #1");
+    AssertEq(Json.AsString(Json.Get(doc.value,"proxy-groups[0].proxies[2]")), "DIRECT");
+    AssertEq(Json.AsString(Json.Get(doc.value,"rules[0]")), "MATCH,MyGroup");
+}
+
+@Test
+fn nestedAndQuoted() {
+    const text = r#"---
+node: {"name":"A, #1: [x] {z}", note: 'don''t', url: https://example.test/#frag, tls: true, x: [], y: {}}
+other: [{name: "日本\u0020🌐"}, {name: foo#bar}]
+groups:
+  - proxies: [alpha, beta,]
+    name: a
+...
+"#;
+    const doc = Parse("\u{feff}"+text.Replace("\n","\r\n"));
+    AssertEq(doc.error, "");
+    AssertEq(Json.AsString(Json.Get(doc.value,"node.name")), "A, #1: [x] \{z\}");
+    AssertEq(Json.AsString(Json.Get(doc.value,"node.note")), "don't");
+    AssertEq(Json.AsString(Json.Get(doc.value,"node.url")), "https://example.test/#frag");
+    Assert(Json.AsBool(Json.Get(doc.value,"node.tls")));
+    AssertEq(Json.Type(Json.Get(doc.value,"node.x")), "array");
+    AssertEq(Json.Type(Json.Get(doc.value,"node.y")), "object");
+    AssertEq(Json.AsString(Json.Get(doc.value,"other[0].name")), "日本 🌐");
+    AssertEq(Json.AsString(Json.Get(doc.value,"other[1].name")), "foo#bar");
+    AssertEq(Json.AsString(Json.Get(doc.value,"groups[0].proxies[1]")), "beta");
+    AssertEq(Json.AsString(Json.Get(doc.value,"groups[0].name")), "a");
+}
+
+@Test
+fn preservesPlainScalars() {
+    const block = "name: 'North [rack]'\nurl: https://host.test/a#tag\nport: 1200\n";
+    const direct = YamlConfig.try_parse_number_text(block, SIZE, WIDTH, DEPTH, ITEMS);
+    Assert(direct.ok);
+    const parsed = Parse(block);
+    AssertEq(parsed.error, "");
+    AssertEq(Json.Stringify(parsed.value), Json.Stringify(direct.value));
+    const mixed = Parse(block + "list: [foo, bar]");
+    AssertEq(mixed.error, "");
+    AssertEq(Json.AsString(Json.Get(mixed.value,"name")), "North [rack]");
+    AssertEq(Json.AsString(Json.Get(mixed.value,"url")), "https://host.test/a#tag");
+    const root = Parse(r#"{rules:["MATCH,DIRECT"], proxies: []}"#);
+    AssertEq(root.error,"");
+    AssertEq(Json.AsString(Json.Get(root.value,"rules[0]")), "MATCH,DIRECT");
+}
+
+fn checkRefused(text: string) {
+    const result = Parse(text);
+    Assert(result.error.StartsWith("YAML"));
+    Assert(!result.error.Contains("private"));
+    AssertEq(Json.Type(result.value),"null");
+}
+
+@Test
+fn rejectsInvalidFlow() {
+    const invalid = [
+    "a: [x, y", "a: [x,,y]", "a: [x]junk", "a: [x]#comment",
+    "a: [\\n, y\} # private", "a: [private, x] #\0", "a: [x, # bad]",
+    "a: [\"bad\\q\"]", "a: ['broken]", "a: [x] \n  - injected",
+    "a: [foo]\n---\nb: [bar]", "a: [x]\na: [y]", "a: [x] \nb: !tag",
+    "a: [&a x, *a]", "a: [!!map x]", "a: [foo: bar]", "a: [- x]",
+    "a: [[[[x]]]]", "a: [[[[]]]]", "\ta: [x]"
+    ];
+    for i in 0..invalid.Len() { checkRefused(invalid[i]); }
+    checkRefused(r#"a: {name: private, "name": foo}"#);
+    checkRefused(r#"a: [x]
+{b: 2}"#);
+    checkRefused(r#"{a: 1}
+...b: 2"#);
+    checkRefused(r#"{a: 1}
+b: [x]"#);
+    const duplicate = Parse(r#"# config
+a: [{x: 1}, {x: 1}]
+b: {foo: private, foo: duplicate}"#);
+    Assert(duplicate.error.StartsWith("YAML line 3:"));
+    checkRefused(r#"a: {name: private, "\u006eame": foo}"#);
+    checkRefused(r#"a: {<<: *a}"#);
+    checkRefused(r#"a: {x: }"#);
+    checkRefused(r#"a: {key:value}"#);
+    checkRefused(r#"a: [x, {b: 1} tail]"#);
+    checkRefused(r#"a: {foo: [bar]} # xx
+  extra: rejected"#);
+}
+
+@Test
+fn flowBudgets() {
+    var longLine = "x";
+    for i in 0..11 { longLine += longLine; }
+    checkRefused("a: ["+longLine+"]");
+    var entries = "x,";
+    for i in 0..9 { entries += entries; }
+    const list = "  - ["+entries+"]\n";
+    var many = "a:\n";
+    for i in 0..16 { many += list; }
+    checkRefused(many);
+}

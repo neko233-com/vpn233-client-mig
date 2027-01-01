@@ -1,5 +1,6 @@
 import FileSystem;
 import Utf8;
+import "Policy.wang" as Policy;
 import OperatingSystem;
 import "Subscription.wang" as Subscription;
 import "Dns.wang" as Dns;
@@ -36,6 +37,8 @@ pub fn Load(args: List<string>, first: int32) -> Options {
     const result = Local("");
     var remote = false;
     var root = "";
+    const groups: Set<string> = Set.New();
+    var defaultSet = false;
     if (args.Len() <= first) { result.error = "expected a local file"; return result; }
     var index = first + 1;
     while (index < args.Len()) {
@@ -45,8 +48,18 @@ pub fn Load(args: List<string>, first: int32) -> Options {
             result.error = "missing option value";
             return result;
         }
-        if (key == "--node" && result.selected == "") {
-            result.selected = args.Get(index+1);
+        if (key == "--select") {
+            if (index + 2 >= args.Len() || !groups.Add(args.Get(index+1))) {
+                result.error = "expected a unique --select GROUP MEMBER";
+                return result;
+            }
+            const group = args.Get(index+1);
+            if (!Policy.Label(group)) { result.error = "invalid group name"; return result; }
+            result.selected = Policy.Choose(result.selected, group, args.Get(index+2));
+            index += 1;
+        } else if (key == "--node" && !defaultSet) {
+            defaultSet = true;
+            result.selected = Policy.Choose(result.selected, "", args.Get(index+1));
         } else if (key == "--ca" && root == "") {
             root = args.Get(index+1);
         } else if (key == "--dns" && result.resolver == "") {
@@ -57,6 +70,7 @@ pub fn Load(args: List<string>, first: int32) -> Options {
         }
         index += 2;
     }
+    if (!Policy.Valid(result.selected)) { result.error = "invalid policy selection"; return result; }
     if (result.resolver != "" && !Dns.ValidServer(result.resolver)) {
         result.error = "expected an IPv4 DNS resolver";
         return result;

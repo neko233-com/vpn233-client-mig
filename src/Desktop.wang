@@ -387,3 +387,35 @@ fn SettingsAndModalBounds() {
     AssertEq(s.hit(42,180),0);
     AssertEq(s.choose(s.hit(570,381)), "close");
 }
+
+@Test
+fn GroupTabKeepsPendingSelectionPrivate() {
+    const s = Model();
+    const text = r#"proxies:
+  - {name: east, type: http, server: localhost, port: 8120}
+  - {name: west, type: http, server: localhost, port: 8121}
+proxy-groups:
+  - {name: Select, type: select, proxies: [east, west]}
+rules:
+  - MATCH,Select
+"#;
+    const state = s.workspace.state;
+    state.Open("real.yaml", text, "", "");
+    AssertEq(state.message, "Applied");
+    s.Select(1);
+    s.running = true;
+    s.choose(s.hit(650,105));
+    s.choose(s.hit(345,207));
+    Assert(state.Busy());
+    const req: Channel<string> = Channel.Create(1);
+    const res: Channel<string> = Channel.Create(1);
+    const changes: Channel<string> = Channel.Create(1);
+    state.Tick(req,res,changes,true);
+    Assert(changes.Receive().StartsWith("east\tSelect\twest\n"));
+    Assert(state.groups.StartsWith("Select\teast\t"));
+    state.Acknowledge("applied");
+    Assert(state.groups.StartsWith("Select\twest\t"));
+    AssertEq(state.selected, "east");
+    AssertEq(state.book.nodes.Get(0),"east\tSelect\twest");
+    AssertEq(state.rules,"MATCH,Select");
+}

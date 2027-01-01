@@ -6,11 +6,23 @@ pub fn Run(args: List<string>, service: Gateway.Gateway) {
     const cmd = args.Get(0);
     if (service.error != "") { Input.Fail(service.error); return; }
     if (cmd == "route") { Io.Println(service.plan.Route(args.Get(1))); return; }
+    if (cmd == "explain") {
+        const index = service.plan.MatchIndex(args.Get(1));
+        const id = service.Exit(index);
+        var exit = service.plan.Action(index);
+        if (id >= 0) { exit += " " + service.config.nodes.Get(id).name; }
+        Io.Println(exit + " : " + service.Rule(index));
+        return;
+    }
+    if (cmd == "groups") {
+        Io.Println(service.config.graph.Display());
+        return;
+    }
     if (cmd == "nodes") { Io.Println(service.config.names); return; }
     const address = "127.0.0.1:" + ToString(service.config.listen);
     if (cmd == "check") { Io.Println("OK " + address); return; }
     if (!service.Start()) { Input.Fail(service.error); return; }
-    Io.Println("VPN233 listening on " + address + " (HTTP CONNECT / SOCKS5)");
+    Io.Println("VPN233 listening on " + address + " (HTTP / CONNECT / SOCKS5)");
     while (service.Step(500)) {}
     service.Close();
     Input.Fail(service.error);
@@ -19,14 +31,14 @@ pub fn Run(args: List<string>, service: Gateway.Gateway) {
 pub fn Command(args: List<string>) -> int32 {
     if (args.Len() == 0 || args.Get(0) == "--help") {
         Io.Println("VPN233 Wang 0.10.0-dev | loopback TCP proxy");
-        Io.Println("vpn233 check|nodes|serve PROFILE [--node NAME] [--dns IPV4]");
-        Io.Println("vpn233 route HOST PROFILE [--node NAME] [--dns IPV4]");
+        Io.Println("vpn233 check|nodes|groups|serve PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]");
+        Io.Println("vpn233 route|explain HOST PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]");
         return 0;
     }
     const cmd = args.Get(0);
     var first: int32 = 1;
-    if (cmd == "route") { first = 2; }
-    else if (cmd != "check" && cmd != "nodes" && cmd != "serve") {
+    if (cmd == "route" || cmd == "explain") { first = 2; }
+    else if (cmd != "check" && cmd != "nodes" && cmd != "groups" && cmd != "serve") {
         Input.Fail("unknown command; use --help");
         return 0;
     }

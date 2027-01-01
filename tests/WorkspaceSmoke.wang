@@ -79,6 +79,15 @@ fn main() {
     state.Import(file);
     while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
     AssertEq(state.selected, "indigo");
+    const grouped = text.Replace("rules:\n  - MATCH,REJECT","proxy-groups:\n  - \{name: Europe, type: select, proxies: [indigo, amber]\}\nrules:\n  - MATCH,Europe");
+    FileSystem.write_text_atomic(file, grouped);
+    state.Import(file);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.failed);
+    state.ChooseIn("Europe","amber",false);
+    while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
+    Assert(!state.failed);
+    AssertEq(Catalog.Load().nodes.Get(0),"indigo\tEurope\tamber");
     state.Settings("127.0.0.1", 0, "global", 8, false);
     while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
     Assert(!state.failed);
@@ -86,6 +95,8 @@ fn main() {
     restored.Restore();
     Assert(restored.Ready());
     AssertEq(restored.selected,"indigo");
+    AssertEq(restored.groups,"Europe\tamber\tindigo\tamber");
+    AssertEq(restored.rules,"MATCH,Europe");
     AssertEq(restored.book.mode,"global");
     AssertEq(restored.book.page,8);
     AssertEq(restored.book.resolver,"127.0.0.1");
@@ -93,7 +104,7 @@ fn main() {
     state.Forget(0,false);
     while (state.Busy()) { state.Tick(req,res,changes,false); Time.SleepMs(1); }
     Assert(!state.Ready());
-    AssertEq(FileSystem.read_text(file),text);
+    AssertEq(FileSystem.read_text(file),grouped);
     AssertEq(Catalog.Load().active,-1);
     req.Send("");
     Assert(files.Join());

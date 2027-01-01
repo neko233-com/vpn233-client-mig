@@ -177,6 +177,21 @@ fn main() {
     const peerD = upstream(first, d, address);
     exchange(d, peerD);
 
+    const grouped = text.Replace("rules:\n  - MATCH,PROXY", "proxy-groups:\n  - \{name: Region, type: select, proxies: [alpha, beta, REJECT]\}\nrules:\n  - DOMAIN,fixed.test,alpha\n  - MATCH,Region");
+    change(changes, updates, view, Worker.Pack(grouped, "alpha\tRegion\tbeta", "", port(replacement), "rule"), true);
+    const regional = begin(replacement, "chosen.test:80");
+    const regionalPeer = upstream(second, regional, "chosen.test:80");
+    exchange(regional, regionalPeer);
+    const fixed = begin(replacement, "fixed.test:80");
+    const fixedPeer = upstream(first, fixed, "fixed.test:80");
+    exchange(fixed, fixedPeer);
+    change(changes, updates, view, Worker.Pack(grouped, "alpha\tRegion\tunknown", "", port(replacement), "rule"), false);
+    change(changes, updates, view, Worker.Pack(grouped, "beta\tRegion\tREJECT", "", port(replacement), "rule"), true);
+    const rejected = begin(replacement, "chosen.test:80");
+    Assert(headers(rejected).StartsWith("HTTP/1.1 403 "));
+    Net.Close(rejected);
+    exchange(regional, regionalPeer);
+    exchange(fixed, fixedPeer);
     const reject = text.Replace("MATCH,PROXY", "MATCH,REJECT");
     change(changes, updates, view, Worker.Pack(reject, "alpha", "", port(replacement), "rule"), true);
     const denied = begin(replacement, address);
@@ -187,7 +202,7 @@ fn main() {
     Assert(task.Join());
     while (updates.Len() > 0) { AssertEq(update(updates, view), "snapshot"); }
     AssertEq(view.live.Len(), 0);
-    AssertEq(view.closed.Len(), 5);
+    AssertEq(view.closed.Len(), 7);
     var retained = false;
     for i in 0..view.closed.Len() {
         const row = view.closed.Get(i);
@@ -199,12 +214,12 @@ fn main() {
         }
     }
     Assert(retained);
-    AssertEq(view.up, 9);
-    AssertEq(view.down, 9);
-    const sockets = [a, peerA, b, peerB, c, peerC, d, peerD, first, second, target, dns];
+    AssertEq(view.up, 13);
+    AssertEq(view.down, 13);
+    const sockets = [a, peerA, b, peerB, c, peerC, d, peerD, regional, regionalPeer, fixed, fixedPeer, first, second, target, dns];
     for i in 0..sockets.Len() { Net.Close(sockets[i]); }
     const rebound = Net.TryTcpListen(original);
     Assert(Result.IsOk(rebound));
     Net.Close(Result.UnwrapOr(rebound, 0 as int64));
-    Io.Println("Live changes: refusal rollback, upstream switch, DNS, port, routing and retained streams passed");
+    Io.Println("Live changes: refusal rollback, named and grouped upstream switch, DNS, port, routing and retained streams passed");
 }

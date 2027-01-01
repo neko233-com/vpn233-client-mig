@@ -50,7 +50,7 @@ fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<strin
 fn main() {
     const args = OperatingSystem.args();
     if (args.Len() == 1 && args.Get(0) == "--help") {
-        Io.Println("vpn233 [PROFILE [--node NAME] [--dns IPV4]]");
+        Io.Println("vpn233 [PROFILE [--node NAME] [--select GROUP MEMBER] [--dns IPV4]]");
         return;
     }
     const ui = Desktop.Model();

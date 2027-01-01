@@ -1,4 +1,5 @@
 import "Gateway.wang" as Gateway;
+import "Policy.wang" as Policy;
 
 pub const Stop: int64 = -1;
 pub const CloseAll: int64 = -2;
@@ -12,7 +13,7 @@ pub fn Updates() -> Channel<string> {
 // The first four fields are single-line; the untouched YAML occupies the
 // tail. Never interpolate this private frame into diagnostics or snapshots.
 pub fn Pack(text: string, selected: string, resolver: string, port: int64, mode: string) -> string {
-    if (selected.Len() > 128 || resolver.Len() > 32 || mode.Len() > 6 ||
+    if (!Policy.Valid(selected) || resolver.Len() > 32 || mode.Len() > 6 ||
     selected.Contains("\n") || selected.Contains("\r") || resolver.Contains("\n") ||
     resolver.Contains("\r") || mode.Contains("\n") || mode.Contains("\r") ||
     port < 0 || port > 65535 || text.Len() > 262144) { return ""; }
@@ -29,14 +30,14 @@ class Change {
 
 fn unpack(packet: string) -> Change {
     const result = new Change {text:"", selected:"", resolver:"", port:-1, mode:""};
-    if (packet == "" || packet.Len() > 262320) { return result; }
+    if (packet == "" || packet.Len() > 295040) { return result; }
     const data = Bytes.FromString(packet);
     const fields: List<string> = List.New();
     var start: int32 = 0;
-    // UTF-8 node names can occupy four bytes per scalar. No splitting the
+    // The bounded selection frame includes optional group choices. Do not split the
     // profile into lines; it may include arbitrary indentation and CRLF.
     for i in 0..data.Len() {
-        if (i > 560 || data[i] == 13) { return result; }
+        if (i > 32816 || data[i] == 13) { return result; }
         if (data[i] != 10) { continue; }
         fields.Push(data.Slice(start,i).AsString());
         start = i + 1;

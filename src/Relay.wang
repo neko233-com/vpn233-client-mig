@@ -1,6 +1,7 @@
 // The gateway owns and closes both sockets. The transport owns only
 // protocol-specific state (for example a verified TLS record session).
 import Binary;
+import "RequestBody.wang" as RequestBody;
 import "Upstream.wang" as Upstream;
 
 const WINDOW = 32768;
@@ -57,6 +58,7 @@ class Flow {
     first: int32;
     limit: int32;
     eof: bool;
+    body: RequestBody.Body;
 
     fn reading() -> int32 {
         if (!self.eof && self.first == self.limit) { return 1; }
@@ -75,23 +77,30 @@ class Flow {
             if (got == -1) { return 0; }
             if (got < 0) { return -1; }
             if (got == 0) {
-                if (!dst.Shutdown()) { return -1; }
+                if (!self.body.Finish() || !dst.Shutdown()) { return -1; }
                 self.eof = true;
                 return 0;
             }
             self.first = 0;
-            self.limit = got;
+            self.limit = self.body.Consume(self.data, got);
+            if (self.limit <= 0) { return -1; }
         }
         const sent = dst.Write(self.data, self.first, self.limit - self.first, output);
         if (sent == -1) { return 0; }
         if (sent <= 0) { return -1; }
         self.first += sent;
+        if (self.first == self.limit && self.body.done) {
+            // The completed request is the only one on this route. Flush
+            // the last byte before signalling EOF; responses stay readable.
+            if (!dst.Shutdown()) { return -1; }
+            self.eof = true;
+        }
         return sent as int64;
     }
 }
 
 fn flow() -> Flow {
-    return new Flow { data: Bytes.New(WINDOW), first: 0, limit: 0, eof: false };
+    return new Flow { data: Bytes.New(WINDOW), first: 0, limit: 0, eof: false, body: RequestBody.New(-2) };
 }
 
 pub class Tunnel {
@@ -105,6 +114,15 @@ pub class Tunnel {
     upload: Flow;
     download: Flow;
     deadline: int64;
+
+    // Queue the normalized header in the same short-write window as the body.
+    pub fn Forward(head: bytes, length: int64) -> bool {
+        if (head.Len() < 1 || head.Len() > WINDOW || length < -1) { return false; }
+        if (!Binary.copy(self.upload.data, 0, head, 0, head.Len())) { return false; }
+        self.upload.limit = head.Len();
+        self.upload.body = RequestBody.New(length);
+        return true;
+    }
 
     // Two 16-byte Net.TcpPoll records. Rewrite all interests because the
     // owner may compact its connection list between polls.

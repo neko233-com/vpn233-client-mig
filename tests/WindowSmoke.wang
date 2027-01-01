@@ -13,7 +13,16 @@ fn main() {
         const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
         if (info.Len() != 80 || Binary.read_le(info, 32, 8) != page + 1) { ok = false; break; }
     }
+    if (ok) {
+        const text = "proxies:\n  - \{name: alpha, type: http, server: localhost, port: 8110\}\nproxy-groups:\n  - \{name: Region, type: select, proxies: [alpha, REJECT]\}\nrules:\n  - MATCH,Region\n";
+        ui.workspace.state.Open("sample.yaml",text,"","");
+        ui.Select(1);
+        ui.workspace.Choose(1,232,false);
+        if (ui.workspace.state.failed || ui.Tick(false) == "error") { ok = false; }
+        const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 10) { ok = false; }
+    }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: nine frames committed");
+    Io.Println("Native window: nine pages and group controls committed");
 }

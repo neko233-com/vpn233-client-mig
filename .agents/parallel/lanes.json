@@ -62,7 +62,8 @@
       "id": "L15",
       "name": "protocol",
       "owns": [
-        "src/Protocol.wang"
+        "src/Protocol.wang",
+        "src/RequestBody.wang"
       ],
       "mode": "write"
     },
@@ -78,7 +79,9 @@
       "id": "L17",
       "name": "profile",
       "owns": [
-        "src/Profile.wang"
+        "src/Profile.wang",
+        "src/FlowYaml.wang",
+        "src/Policy.wang"
       ],
       "mode": "write"
     },

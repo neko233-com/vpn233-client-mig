@@ -15,6 +15,8 @@ wang task restore
 wang task check
 wang run . -- check examples/local.yaml
 wang run . -- nodes examples/chain.yaml
+wang run . -- groups examples/groups.yaml
+wang run . -- explain example.org examples/groups.yaml --select Regional East
 wang run . -- route example.org examples/chain.yaml --node local-http
 wang task build
 wang task desktop          # Windows x64
@@ -38,18 +40,20 @@ wang run . -- serve examples/chain.yaml --node local-socks
 ## 桌面工作区
 
 - 首次打开点 **Import YAML**，或按 7，在输入框填写当前工作目录下的相对路径（如 `profiles/home.yaml`），按 Enter 导入。支持最多 64 个本地 YAML 引用。选一行切换，Reload active 重读文件，Forget 二次确认后只忘记引用，原件不动。移除活动配置前需要停止代理。
-- 节点和规则页可搜索。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
+- 节点和规则页可搜索。含策略组时点击节点页的 Group 按钮轮换组，再点成员切换。Default 是全局默认节点，其他组独立记忆选择；某条规则固定指定节点时不会被默认选择替换。运行中切换节点、配置、监听端口或解析器时，由网络线程确认成功后再更新界面。新请求使用新配置，已有隧道保持原来的出口。校验失败或新端口占用时继续使用旧配置。
 - DNS 只支持显式 IPv4 解析器和本地转发器。设置页支持端口覆盖、启动页和 Rule / Global / Direct 模式。**Global 和 Direct 会忽略全部规则，包括 REJECT**，切换前需确认。Global 必须有节点。
 - 工作区在 Wang 文件沙箱根目录的 `vpn233.local.json` 中保存相对路径、每个配置的选中节点、DNS、端口、模式和启动页。请使用可写且可信的私有工作目录，避免多个实例共用。损坏、不可写或被修改的工作区不会用默认值主动覆盖；保存失败时界面标明只在本次会话生效。启动时不会自动接管网络。
 - Tab 聚焦输入，方向键、Home / End、退格和 Delete 编辑，Esc 撤销编辑，PgUp / PgDn 翻页。非 ASCII 显示为码位，不改变原文件名或节点名。
 
 ## 配置和边界
 
-- 使用当前目录下的 UTF-8 YAML 文件（不超过 256 KiB）。只读，不导入或覆盖旧客户端的数据。只接受 `mixed-port`（省略为 7770）、`proxies` 和非空 `rules`，使用缩进列表，见 [示例](examples/chain.yaml)。不支持的字段会报错。
+- 使用当前目录下的 UTF-8 YAML 文件（不超过 256 KiB）。只读，不导入或覆盖旧客户端的数据。支持 `mixed-port`（省略为 7770）、`proxies`、`proxy-groups` 和非空 `rules`，可用缩进列表或单行内联映射和列表，见 [示例](examples/groups.yaml)。不支持的字段会报错。
 - 节点为无认证的 `http`（CONNECT）或 `socks5`（TCP CONNECT），需要 name/type/server/port。未指定 `--node` 时使用第一项。**这两种代理协议本身不加密流量。**
-- 规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定当前选中的节点名。无匹配拒绝。
+- 规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6 和 MATCH。IP 规则只匹配请求里的字面地址，不做隐式 DNS。按顺序首次命中，动作 DIRECT / REJECT / PROXY，也可指定任意已声明节点或选择组。无匹配拒绝。
 - 直连和上游服务器拨号使用 IPv4。localhost 在本地处理；要解析其他服务器或直连域名需显式提供 `--dns <IPv4>`，只查询该服务器的 UDP/53 A 记录。本机回环 DNS 还可写为 `127.0.0.1:端口`。PROXY 的目标域名交给上游，不在本地解析。DNS 和上游拨号有超时，但仍可能延迟其他连接。最多同时保留 127 个握手和隧道，已建立隧道空闲 120 秒关闭。
-- 暂不支持全设备 TUN、系统代理接管、普通 HTTP 正向代理、UDP 转发、托盘、自动更新及旧版全部页面。不要用开发版替换正式安装。
+- `proxy-groups` 支持最多 64 个 `type: select` 组，可嵌套、前向引用，默认选择第一项。循环、空组、未知成员、重复名称或不支持的策略会拒绝整个候选配置。可重复指定 `--select 组名 成员`；`--node` 设置默认节点。组名为 `PROXY` 时该组接管规则中的同名目标。Global 模式使用默认节点。工作区文件格式升级至版本 2，仍读取旧版选择。
+- 同一回环端口支持 HTTP CONNECT、SOCKS5 TCP 以及普通 `http://` 绝对地址请求。普通请求只转发一笔交易，支持 Content-Length 和 chunked 流式请求体；要求 Host 一致，不转发逐跳字段、代理认证或后续流水线请求。不支持协议升级、非空分块尾字段和持久连接。普通 HTTP 不提供端到端加密。
+- 暂不支持全设备 TUN、系统代理接管、UDP 转发、托盘、自动更新及旧版全部页面。不要用开发版替换正式安装。
 
 ## HTTPS 订阅和上游
 
