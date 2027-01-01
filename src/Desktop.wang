@@ -11,22 +11,23 @@ import "ViewPreferences.wang" as Preferences;
 import "Worker.wang" as Worker;
 import "Monitor.wang" as Monitor;
 import "Version.wang" as Version;
+import "Catalog.wang" as Catalog;
+import "ProcessView.wang" as Process;
 
 const WIDTH = 1000;
 const HEIGHT = 660;
-const PAGE_COUNT = 10;
 
 // Drawing and input share the same logical geometry.
 fn nav(i: int32) -> UI.Box { return UI.Bounds(12,58+i*39,180,36); }
-fn navPage(i: int32) -> int32 {
-    const order = [0,6,1,9,3,4,2,5,7,8];
-    return order[i];
-}
 fn exitDialog() -> UI.Dialog { return UI.Confirmation(UI.Bounds(292, 236, 416, 194)); }
 
-fn action(running: bool) -> string {
-    if (running) { return "stop"; }
-    return "start";
+fn platformName() -> string {
+    const host = Runtime.Platform();
+    const os = Json.AsString(Json.Get(host,"os"));
+    const arch = Json.AsString(Json.Get(host,"arch"));
+    if (os == "windows" && arch == "x86_64") { return "Windows x64"; }
+    if (os == "macos" && arch == "aarch64") { return "macOS arm64"; }
+    return os+" "+arch;
 }
 
 pub class Session {
@@ -70,9 +71,12 @@ pub class Session {
     }
 
     pub fn Begin() {
+        self.starting = false;
+        self.failed = false;
         self.monitor = Views.New();
         self.monitor.Select(self.page == 5);
-        self.started = Time.NowMs();
+        self.started = Time.NowUs();
+        self.proxyStart = Process.Stamp(Time.NowMs());
         self.seconds = 0;
         self.dirty = true;
     }
@@ -82,7 +86,7 @@ pub class Session {
             const level = packet.Substr(6,packet.Len()-6);
             if (Worker.LevelCommand(level) != 0) {
                 self.appliedLevel = level;
-                if (self.page == 5) { self.dirty = true; }
+                if (self.page == 5 || self.page == Pages.Processes) { self.dirty = true; }
             }
             return;
         }
@@ -108,7 +112,13 @@ pub class Session {
     workspace: Pages.Panel;
     page: int32;
     dirty: bool;
-    closing: bool;
+    private pending: string;
+    private platform: string;
+    private appStart: string;
+    private proxyStart: string;
+    private boot: int64;
+    private uptime: int64;
+    starting: bool;
     pointer: Controls.Pointer;
     hover: int32;
     started: int64;
@@ -119,10 +129,49 @@ pub class Session {
     failed: bool;
     refresh: int64;
 
-    pub fn Failed() {
-        self.failed = true;
+    pub fn Launching() {
+        self.starting = true;
+        self.failed = false;
+        self.running = false;
+        self.cancelInput();
         self.dirty = true;
-        self.page = 0;
+    }
+
+    pub fn Stopped() {
+        self.starting = false;
+        self.running = false;
+        self.seconds = 0;
+        self.started = 0;
+        self.proxyStart = "";
+        if (self.pending != "close") { self.pending = ""; }
+        self.cancelInput();
+        self.dirty = true;
+    }
+
+    pub fn Failed() {
+        self.Stopped();
+        self.failed = true;
+        if (self.page != Pages.Processes) { self.Select(0); }
+    }
+
+    pub fn ProcessInfo() -> Process.Snapshot {
+        const state = self.workspace.state;
+        const info = new Process.Snapshot {
+            status:"offline",ready:state.Ready(),busy:state.Busy(),uptime:self.uptime,elapsed:0,
+            port:0,connections:0,platform:self.platform,level:self.options.level,
+            appStart:self.appStart,proxyStart:""
+        };
+        if (self.starting) { info.status = "starting"; }
+        else if (self.failed) { info.status = "failed"; }
+        else if (self.running) {
+            info.status = "running";
+            info.port = state.listen;
+            info.proxyStart = self.proxyStart;
+            info.connections = self.monitor.data.live.Len();
+            info.elapsed = self.seconds;
+            if (self.appliedLevel != "") { info.level = self.appliedLevel; }
+        }
+        return info;
     }
 
     fn cancelInput() {
@@ -141,7 +190,7 @@ pub class Session {
     }
 
     pub fn Select(page: int32) {
-        if (page < 0 || page >= PAGE_COUNT) { return; }
+        if (page < 0 || page >= Catalog.PageCount) { return; }
         self.pointer.Cancel();
         self.hover = 0;
         self.page = page;
@@ -151,35 +200,50 @@ pub class Session {
     }
 
     fn workspacePage() -> bool {
-        return self.page == Pages.Nodes || self.page == Pages.Rules || self.page >= Pages.Profiles;
+        return self.page == Pages.Nodes || self.page == Pages.Rules || (self.page >= Pages.Profiles && self.page <= Pages.World);
     }
 
     fn hit(x: int32, y: int32) -> int32 {
-        if (self.closing) {
+        if (self.pending != "") {
             const dialog = exitDialog();
             if (dialog.cancel.Contains(x, y)) { return 8; }
             if (dialog.confirm.Contains(x, y)) { return 9; }
             return 0;
         }
+        if (self.starting) { return 0; }
         if (self.workspace.Modal()) { return self.workspace.Hit(self.page,x,y); }
         if ((self.page == 3 || self.page == 5) && self.monitor.Modal()) { return self.monitor.Hit(x,y); }
-        for i in 0..PAGE_COUNT {
-            if (nav(i).Contains(x,y)) { return navPage(i)+Home.Navigate; }
+        for i in 0..Catalog.PageCount {
+            if (nav(i).Contains(x,y)) { return Pages.NavPage(i)+Home.Navigate; }
         }
         const actionId = Home.Hit(x,y,self.page == 0);
         if (actionId != 0) { return actionId; }
+        if (self.page == Pages.Processes) { return Process.Hit(self.ProcessInfo(),x,y); }
         if (self.workspacePage()) { return self.workspace.Hit(self.page,x,y); }
         if (self.page == 3 || self.page == 5) { return self.monitor.Hit(x,y); }
         return 0;
     }
 
+    // Both the header and the process card use the same confirmation path.
+    fn request(command: string) {
+        self.cancelInput();
+        self.pending = command;
+        self.dirty = true;
+    }
+
+    pub fn Click(x: int32,y: int32) -> string { return self.choose(self.hit(x,y)); }
+
     fn choose(id: int32) -> string {
         if (id == 0) { return ""; }
         self.pointer.Cancel();
         self.dirty = true;
-        if (self.closing) {
-            if (id == 9 && !self.workspace.state.Busy()) { return "close"; }
-            if (id == 8) { self.closing = false; }
+        if (self.pending != "") {
+            if (id == 9 && !self.workspace.state.Busy()) {
+                const command = self.pending;
+                self.pending = "";
+                if (command == "close" || (self.running && !self.starting)) { return command; }
+            }
+            if (id == 8) { self.pending = ""; }
             return "";
         }
         if (id >= Home.ModeStart && id < Home.ModeStart+3) {
@@ -196,26 +260,33 @@ pub class Session {
         }
         if (id >= 200) { self.workspace.Choose(self.page,id,self.running); return ""; }
         if (id >= 100) { self.monitor.Choose(id); return ""; }
-        if (id >= 21 && id < 21+PAGE_COUNT) { self.Select(id-21); }
-        if (id == Home.Toggle && !self.workspace.state.Busy()) {
+        if (id >= Home.Navigate && id < Home.Navigate+Catalog.PageCount) { self.Select(id-Home.Navigate); }
+        if (self.workspace.state.Busy()) { return ""; }
+        if (id == Process.Exit) { self.request("close"); return ""; }
+        if (self.starting) { return ""; }
+        if (id == Process.Restart && self.running && self.workspace.state.Ready()) {
+            self.request("restart");
+        } else if (id == Home.Toggle || id == Process.Start || id == Process.Stop) {
+            if (self.running) { self.request("stop"); return ""; }
             if (!self.workspace.state.Ready()) { self.Select(Pages.Profiles); return ""; }
             self.failed = false;
-            return action(self.running);
+            return "start";
         }
         return "";
     }
 
     fn key(vk: int32) -> string {
-        if (!self.closing && (self.workspace.Modal() || self.workspacePage()) && self.workspace.Key(self.page, vk, self.running)) {
+        if (self.starting && self.pending == "") { return ""; }
+        if (self.pending == "" && (self.workspace.Modal() || self.workspacePage()) && self.workspace.Key(self.page, vk, self.running)) {
             self.dirty = true;
             return "";
         }
-        if (!self.closing && (self.page == 3 || self.page == 5) && self.monitor.Key(vk)) {
+        if (self.pending == "" && (self.page == 3 || self.page == 5) && self.monitor.Key(vk)) {
             self.dirty = true;
             return "";
         }
         if (vk == 27) { return self.choose(8); }
-        if (self.closing) {
+        if (self.pending != "") {
             if (vk == 13) { return self.choose(9); }
             return "";
         }
@@ -234,7 +305,7 @@ pub class Session {
         const y = Binary.read_signed_le(frame.packet,base+28,4) * HEIGHT / 256 / frame.height;
         if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) { return; }
         var hover = 0;
-        if (x < 204 || y < 70 || self.page == 0) { hover = self.hit(x as int32,y as int32); }
+        if (x < 204 || y < 70 || self.page == 0 || self.page == Pages.Processes) { hover = self.hit(x as int32,y as int32); }
         if (self.hover != hover) { self.hover = hover; self.dirty = true; }
         if (self.page == Pages.World && self.workspace.atlas.Move(x as int32,y as int32)) { self.dirty = true; }
     }
@@ -243,7 +314,11 @@ pub class Session {
         var command = "";
         for i in 0..frame.Count() {
             const event = frame.EventAt(i, WIDTH, HEIGHT);
-            const blocked = self.closing || self.workspace.Modal() || self.monitor.Modal();
+            if (command != "" && event.kind != NativeWindow.CloseRequest) { continue; }
+            // Only allow closing while waiting for the initial snapshot.
+            // A profile edit here would be staged against an idle session.
+            if (self.starting && self.pending == "" && event.kind != NativeWindow.CloseRequest) { continue; }
+            const blocked = self.pending != "" || self.workspace.Modal() || self.monitor.Modal();
             if (!blocked && event.kind == 1) { self.motion(frame,i); continue; }
             if (!blocked && self.page == Pages.World) {
                 if (event.primary && event.kind == NativeWindow.Down && Atlas.Inside(event.x,event.y)) {
@@ -258,21 +333,20 @@ pub class Session {
                 }
             }
             if (event.kind == NativeWindow.CloseRequest) {
-                self.closing = true;
-                self.dirty = true;
+                self.request("close");
                 command = "";
-                self.cancelInput();
+                break;
             } else if (event.kind >= 10) {
                 self.cancelInput();
                 self.dirty = true;
             } else if (event.kind == NativeWindow.KeyDown && event.flags == 0 && command == "") {
                 command = self.key(event.key);
-            } else if (event.kind == NativeWindow.TextInput && !self.closing && self.workspacePage()) {
+            } else if (event.kind == NativeWindow.TextInput && self.pending == "" && self.workspacePage()) {
                 if (self.workspace.Input(self.page,event.text)) { self.dirty = true; }
             } else if (event.kind == NativeWindow.TextInput && !blocked && (self.page == 3 || self.page == 5)) {
                 if (self.monitor.filter.Input(event.text)) { self.monitor.offset = 0; self.dirty = true; }
             } else if (event.kind == NativeWindow.Scroll && self.page != 0 &&
-            (!blocked || (!self.closing && self.workspace.EditingFile()))) {
+            (!blocked || (self.pending == "" && self.workspace.EditingFile()))) {
                 if (self.page == 3 || self.page == 5) {
                     if (event.scrollY != 0) {
                         var direction = 1;
@@ -294,9 +368,12 @@ pub class Session {
                     self.monitor.Capture(id);
                     self.pointer.Down(id);
                 } else {
-                    if (self.pointer.Released(id) && command == "") { command = self.choose(id); }
+                    if (self.pointer.Released(id)) { command = self.Click(event.x,event.y); }
                 }
             }
+            // A new confirmation has to be presented before another event
+            // can accept it, even when the window delivered a batch of keys.
+            if (!blocked && self.pending != "") { break; }
         }
         return command;
     }
@@ -313,10 +390,10 @@ pub class Session {
         UI.Text(c,60,23,"VPN233",UI.Ink,16,true);
         c.Rect(127,21,64,21,UI.Highlight,10);
         UI.Text(c,133,26,Version.Value,UI.Muted,11,false);
-        const icons = ["home","nodes","rules","link","chart","log","layers","dns","settings","map"];
-        const tones = [UI.Accent,UI.Accent,UI.Purple,UI.Download,UI.Download,UI.Danger,UI.Accent,UI.Muted,UI.Muted,UI.Accent];
-        for i in 0..PAGE_COUNT {
-            const id = navPage(i);
+        const icons = ["home","nodes","rules","link","chart","log","layers","dns","settings","map","server"];
+        const tones = [UI.Accent,UI.Accent,UI.Purple,UI.Download,UI.Download,UI.Danger,UI.Accent,UI.Muted,UI.Muted,UI.Accent,UI.Muted];
+        for i in 0..Catalog.PageCount {
+            const id = Pages.NavPage(i);
             const b = nav(i);
             if (id == self.page) {
                 c.Rect(b.x,b.y,b.w,b.h,UI.BlueTint,6);
@@ -350,17 +427,20 @@ pub class Session {
     pub fn Draw() -> Canvas.Canvas {
         const c = UI.Themed(WIDTH,HEIGHT,self.options.dark);
         self.sidebar(c);
-        Home.Header(c,self.page,self.workspace.state,self.running,self.failed,self.hover);
+        Home.Header(c,self.page,self.workspace.state,self.running,self.failed,self.starting,self.hover);
         if (self.page == 0) {
             Home.Draw(c,self.workspace.state,self.monitor,self.running,self.failed,self.seconds,self.hover);
         }
+        else if (self.page == Pages.Processes) { Process.Draw(c,self.ProcessInfo(),self.hover); }
         else if (self.page == 4) { self.monitor.Traffic(c); }
         else if (self.page == 3 || self.page == 5) {
             self.monitor.DrawWithLevel(c,self.options.level,self.pendingLevel(),self.options.failed);
         }
         else { self.workspace.Draw(c,self.page,self.options.dark,self.options.failed); }
-        if (self.closing) {
+        if (self.pending != "") {
             if (self.workspace.state.Busy()) { exitDialog().Draw(c, "正在应用更改，请稍候", "取消", "等待"); }
+            else if (self.pending == "stop") { exitDialog().Draw(c,"停止代理并断开所有连接？","取消","停止代理"); }
+            else if (self.pending == "restart") { exitDialog().Draw(c,"重启代理会断开所有连接，继续？","取消","重启代理"); }
             else { exitDialog().Draw(c, "确定退出 VPN233？", "取消", "退出"); }
         } else { self.workspace.DrawModal(c); }
         return c;
@@ -381,8 +461,12 @@ pub class Session {
         self.cursor = frame.cursor;
         if (frame.reset) { self.cancelInput(); self.dirty = true; }
         const now = Time.NowMs();
-        if (running && self.started > 0 && now >= self.started) {
-            const elapsed = (now-self.started)/1000;
+        const tick = Time.NowUs();
+        const age = (tick-self.boot)/1000000;
+        if (self.page == Pages.Processes && self.uptime != age) { self.dirty = true; }
+        self.uptime = age;
+        if (running && tick >= self.started) {
+            const elapsed = (tick-self.started)/1000000;
             if (elapsed != self.seconds) { self.dirty = true; self.seconds = elapsed; }
         }
         if (self.running != running || (now >= self.refresh && (self.active != active || self.sent != transferred))) {
@@ -406,7 +490,9 @@ pub fn Model() -> Session {
     return new Session {
         options:Preferences.New(), sentLevel:"", appliedLevel:"",
         monitor:Views.New(), workspace:Pages.New(), handle:0, cursor:0, page:0,
-        dirty:true, closing:false, pointer:Controls.NewPointer(), active:0, sent:0,
+        dirty:true, pending:"", pointer:Controls.NewPointer(), active:0, sent:0,
+        starting:false,platform:platformName(),boot:Time.NowUs(),uptime:0,
+        appStart:Process.Stamp(Time.NowMs()),proxyStart:"",
         running:false, failed:false, refresh:0, hover:0, started:0, seconds:0
     };
 }
@@ -500,12 +586,64 @@ fn Navigation() {
     s.key(51);
     AssertEq(s.page,2);
     s.key(49);
+    AssertEq(s.key(13),"");
+    AssertEq(s.pending,"stop");
     AssertEq(s.key(13),"stop");
-    s.closing = true;
+    s.request("close");
     AssertEq(s.choose(s.hit(400,380)),"");
-    Assert(!s.closing);
-    s.closing = true;
+    AssertEq(s.pending,"");
+    s.request("close");
     AssertEq(s.key(13),"close");
+}
+
+@Test
+fn GatewayButtonsRequireSeparateConfirmation() {
+    const ui = Model();
+    ui.Select(Pages.Processes);
+    AssertEq(ui.ProcessInfo().status,"offline");
+    AssertEq(ui.Click(678,340),"");
+    AssertEq(ui.page,Pages.Profiles);
+    const state = ui.workspace.state;
+    state.Open("profile.yaml","rules:\n  - MATCH,REJECT\n","","");
+    ui.Select(Pages.Processes);
+    AssertEq(ui.Click(678,340),"start");
+    ui.Launching();
+    AssertEq(ui.ProcessInfo().status,"starting");
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.Click(678,340),"");
+    AssertEq(ui.ProcessInfo().port,0);
+    ui.InitialLevel();
+    ui.Begin();
+    ui.running = true;
+    AssertEq(ui.Click(775,340),"");
+    AssertEq(ui.pending,"restart");
+    AssertEq(ui.hit(39,76),0);
+    AssertEq(ui.key(27),"");
+    AssertEq(ui.pending,"");
+    Assert(ui.running);
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.pending,"stop");
+    AssertEq(ui.Click(400,380),"");
+    Assert(ui.running && ui.pending == "");
+    AssertEq(ui.Click(923,102),"");
+    AssertEq(ui.pending,"close");
+    AssertEq(ui.key(27),"");
+    AssertEq(ui.Click(288,340),"");
+    AssertEq(ui.key(13),"close");
+    state.Settings("",12345,"rule",Pages.Processes,true);
+    Assert(state.Busy());
+    AssertEq(ui.hit(775,340),0);
+    AssertEq(ui.hit(678,340),0);
+    AssertEq(ui.Click(920,34),"");
+    AssertEq(ui.pending,"");
+    ui.request("close");
+    AssertEq(ui.key(13),"");
+    AssertEq(ui.pending,"close");
+    ui.key(27);
+    ui.Failed();
+    AssertEq(ui.ProcessInfo().port,0);
+    AssertEq(ui.ProcessInfo().status,"failed");
+    AssertEq(ui.page,Pages.Processes);
 }
 
 @Test
@@ -543,7 +681,7 @@ fn SettingsAndModalBounds() {
     s.key(13);
     Assert(s.workspace.state.failed);
     AssertEq(s.workspace.state.book.resolver,"");
-    s.closing = true;
+    s.request("close");
     AssertEq(s.hit(42,150),0);
     AssertEq(s.choose(s.hit(570,381)), "close");
 }
@@ -631,8 +769,8 @@ rules:
 @Test
 fn DashboardAndHeaderRouting() {
     const ui = Model();
-    const ids = [0,6,1,9,3,4,2,5,7,8];
-    for i in 0..PAGE_COUNT {
+    const ids = [0,6,1,9,3,4,2,5,7,10,8];
+    for i in 0..Catalog.PageCount {
         ui.choose(ui.hit(40,76+i*39));
         AssertEq(ui.page,ids[i]);
     }

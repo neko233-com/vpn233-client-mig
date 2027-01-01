@@ -1,20 +1,22 @@
 // Run on a native desktop host. Non-activating test surface, no listener or user data.
 import "../src/Desktop.wang" as Desktop;
+import "../src/Catalog.wang" as Catalog;
 import Binary;
 import Checksum;
 
 fn main() {
     const ui = Desktop.Open(false);
     Assert(ui.Available());
+    AssertEq(Catalog.PageCount,11);
     var ok = true;
     const day = ui.Draw();
     for theme in 0..2 {
         ui.options.Set(theme == 1,"info");
-        for page in 0..10 {
+        for page in 0..Catalog.PageCount {
             ui.Select(page);
             if (ui.Tick(false) == "error") { ok = false; break; }
             const info = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-            if (info.Len() != 80 || Binary.read_le(info,32,8) != theme*10+page+1) { ok = false; break; }
+            if (info.Len() != 80 || Binary.read_le(info,32,8) != theme*Catalog.PageCount+page+1) { ok = false; break; }
         }
         if (!ok) { break; }
     }
@@ -67,9 +69,9 @@ rules:
         if (ui.Tick(false) == "error") { ok = false; }
         Assert(ui.workspace.Key(2,27,false) && !ui.workspace.Modal());
         const last = Result.UnwrapOr(Sys.GuiWindowInfo(ui.handle), b"");
-        if (last.Len() != 80 || Binary.read_le(last,32,8) != 28) { ok = false; }
+        if (last.Len() != 80 || Binary.read_le(last,32,8) != 2*Catalog.PageCount+8) { ok = false; }
     }
     ui.Close();
     Assert(ok);
-    Io.Println("Native window: ten pages in light and dark, local node form, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
+    Io.Println("Native window: eleven pages in light and dark, process control, local node form, ordered DNS, manual and round-robin groups, map rotation, sorted rules and original detail committed");
 }

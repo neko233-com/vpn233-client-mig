@@ -5,54 +5,8 @@ import "Latency.wang" as Latency;
 import "Desktop.wang" as Desktop;
 import "Input.wang" as Input;
 import "Workspace.wang" as Workspace;
-import "Worker.wang" as Worker;
+import "DesktopRun.wang" as Run;
 import "ViewPreferences.wang" as Preferences;
-
-fn active(ui: Desktop.Session, requests: Channel<string>, results: Channel<string>) -> string {
-    const commands: Channel<int64> = Channel.Create(16);
-    const changes: Channel<string> = Channel.Create(1);
-    const updates = Worker.Updates();
-    const state = ui.workspace.state;
-    const worker = Worker.LaunchWithLevel(state.Initial(),commands,updates,changes,ui.InitialLevel());
-    var command = "";
-    var started = false;
-    while (command == "") {
-        while (updates.Len() > 0) {
-            const packet = updates.Receive();
-            if (packet.StartsWith("error:")) {
-                if (ui.options.level != "silent") { ui.monitor.data.Log(packet); }
-                command = "failed";
-                break;
-            }
-            if (packet.StartsWith("level:")) {
-                ui.Update(packet);
-            } else if (packet == "applied" || packet.StartsWith("refused:")) {
-                ui.Acknowledge(packet);
-            } else {
-                if (!started) { ui.Begin(); started = true; }
-                ui.Update(packet);
-            }
-        }
-        if (command != "" || worker.IsDone()) { command = "failed"; break; }
-        ui.Advance(requests, results, changes, true);
-        command = ui.Tick(started);
-        if (command == "start") { command = ""; }
-        if (ui.monitor.request != 0 && commands.Len() < 15) {
-            commands.Send(ui.monitor.TakeRequest());
-        }
-        ui.SendLevel(commands);
-        Time.SleepMs(16);
-    }
-    if (!worker.IsDone()) { commands.Send(Worker.Stop); }
-    if (!worker.Join()) { return "error"; }
-    while (updates.Len() > 0) {
-        const packet = updates.Receive();
-        if (packet == "applied" || packet.StartsWith("refused:")) { ui.Acknowledge(packet); }
-        else { ui.Update(packet); }
-    }
-    ui.monitor.TakeRequest();
-    return command;
-}
 
 // Run before opening the workspace, reading preferences or launching tasks.
 // Check the actual native surface revision, not just an in-memory drawing.
@@ -114,8 +68,9 @@ fn main() {
     while (true) {
         ui.Advance(requests, results, idle, false);
         var command = ui.Tick(false);
-        if (command == "start" && !state.Busy() && state.Ready()) { command = active(ui, requests, results); }
-        if (command == "failed") { ui.Failed(); }
+        while (command == "start" && !state.Busy() && state.Ready()) {
+            command = Run.Active(ui,requests,results);
+        }
         if (command == "close" || command == "error" || timing.IsDone() || files.IsDone()) { break; }
         Time.SleepMs(16);
     }

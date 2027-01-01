@@ -8,6 +8,7 @@ import "Dns.wang" as Dns;
 
 const FILE = "vpn233.local.json";
 const FORMAT = 2;
+pub const PageCount = 11;
 const MAX_ENTRIES = 64;
 const MAX_BYTES = 131072;
 
@@ -101,7 +102,7 @@ pub class Catalog {
 
     fn valid() -> bool {
         if (self.error != "" || self.paths.Len() != self.nodes.Len() || self.paths.Len() > MAX_ENTRIES) { return false; }
-        if (self.active < -1 || self.active >= self.paths.Len() || self.page < 0 || self.page > 9) { return false; }
+        if (self.active < -1 || self.active >= self.paths.Len() || self.page < 0 || self.page >= PageCount) { return false; }
         if (self.port < 0 || self.port > 65535 || (self.resolver != "" && !Dns.ValidResolvers(self.resolver))) { return false; }
         if (self.mode != "rule" && self.mode != "global" && self.mode != "direct") { return false; }
         const seen: Set<string> = Set.New();
@@ -292,6 +293,8 @@ fn CatalogBounds() {
     AssertEq(c.Encode(), "");
     c.mode = "direct";
     c.page = 10;
+    AssertEq(Decode(c.Encode()).page,10);
+    c.page = PageCount;
     AssertEq(c.Encode(), "");
     c.page = 0;
     c.port = 65536;

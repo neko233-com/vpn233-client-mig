@@ -60,7 +60,7 @@ fn modes(c: Canvas.Canvas,x: int32,y: int32,w: int32,mode: string,hover: int32) 
     }
 }
 
-pub fn Header(c: Canvas.Canvas,page: int32,state: Workspace.State,running: bool,failed: bool,hover: int32) {
+pub fn Header(c: Canvas.Canvas,page: int32,state: Workspace.State,running: bool,failed: bool,starting: bool,hover: int32) {
     c.Rect(204,69,796,1,UI.Border,0);
     c.Rect(224,22,3,26,UI.Accent,1);
     UI.Text(c,237,24,Pages.PageName(page),UI.Ink,20,true);
@@ -70,6 +70,7 @@ pub fn Header(c: Canvas.Canvas,page: int32,state: Workspace.State,running: bool,
     var fill = UI.Highlight;
     var label = "启动代理";
     if (failed) { status = "启动失败"; ink = UI.Danger; fill = UI.RedTint; }
+    if (starting) { status = "启动中"; ink = UI.Accent; fill = UI.BlueTint; label = "请稍候"; }
     if (running) { status = "监听中"; ink = UI.Success; fill = UI.GreenTint; label = "停止代理"; }
     if (state.Busy()) { label = "请稍候"; }
     c.Rect(784,23,85,24,fill,12);

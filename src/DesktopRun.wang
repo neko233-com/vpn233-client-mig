@@ -1,0 +1,82 @@
+// One cycle owns exactly one listener task and its private queues. The
+// desktop never reuses the old control channel for a replacement worker.
+import "Desktop.wang" as Desktop;
+import "Worker.wang" as Worker;
+
+pub class Cycle {
+    private commands: Channel<int64>;
+    private updates: Channel<string>;
+    private changes: Channel<string>;
+    private started: bool;
+
+    pub fn Launch(ui: Desktop.Session) -> Task {
+        ui.Launching();
+        return Worker.LaunchWithLevel(ui.workspace.state.Initial(),self.commands,self.updates,self.changes,ui.InitialLevel());
+    }
+
+    fn drain(ui: Desktop.Session) -> bool {
+        var ok = true;
+        while (self.updates.Len() > 0) {
+            const packet = self.updates.Receive();
+            if (packet.StartsWith("error:")) {
+                if (ui.options.level != "silent") { ui.monitor.data.Log(packet); }
+                ok = false;
+            } else if (packet == "applied" || packet.StartsWith("refused:")) {
+                ui.Acknowledge(packet);
+            } else {
+                // Only the first real snapshot proves the port was bound.
+                if (!self.started && !packet.StartsWith("level:")) {
+                    ui.Begin();
+                    self.started = true;
+                }
+                ui.Update(packet);
+            }
+        }
+        return ok;
+    }
+
+    pub fn Step(ui: Desktop.Session, requests: Channel<string>, results: Channel<string>) -> string {
+        if (!self.drain(ui)) { return "failed"; }
+        ui.Advance(requests,results,self.changes,true);
+        const command = ui.Tick(self.started);
+        if (command != "") { return command; }
+        if (ui.monitor.request != 0 && self.commands.Len() < 15) {
+            self.commands.Send(ui.monitor.TakeRequest());
+        }
+        ui.SendLevel(self.commands);
+        return "";
+    }
+
+    pub fn Finish(ui: Desktop.Session, worker: Task, command: string) -> string {
+        if (!worker.IsDone()) { self.commands.Send(Worker.Stop); }
+        if (!worker.Join()) { return "error"; }
+        const ok = self.drain(ui);
+        ui.monitor.TakeRequest();
+        ui.Stopped();
+        if (command == "error" || command == "close") { return command; }
+        if (!ok || command == "failed" || !self.started) {
+            ui.Failed();
+            return "failed";
+        }
+        // The next cycle may only be requested after Join and the terminal
+        // snapshot. Do not reopen YAML or reset committed settings.
+        if (command == "restart" && !ui.workspace.state.Busy() && ui.workspace.state.Ready()) { return "start"; }
+        return "stop";
+    }
+}
+
+pub fn New() -> Cycle {
+    return new Cycle {commands:Channel.Create(16),changes:Channel.Create(1),updates:Worker.Updates(),started:false};
+}
+
+pub fn Active(ui: Desktop.Session, requests: Channel<string>, results: Channel<string>) -> string {
+    const cycle = New();
+    const worker = cycle.Launch(ui);
+    var command = "";
+    while (command == "") {
+        if (worker.IsDone()) { command = "failed"; break; }
+        command = cycle.Step(ui,requests,results);
+        if (command == "") { Time.SleepMs(16); }
+    }
+    return cycle.Finish(ui,worker,command);
+}

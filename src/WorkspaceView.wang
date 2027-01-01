@@ -7,6 +7,7 @@ import Controls;
 import "Appearance.wang" as UI;
 import "RuleList.wang" as RuleList;
 import "Workspace.wang" as Workspace;
+import "Catalog.wang" as Catalog;
 import "ProfilePicker.wang" as Picker;
 import "NodeForm.wang" as Form;
 import "Dns.wang" as Dns;
@@ -17,14 +18,27 @@ pub const Profiles = 6;
 pub const DNS = 7;
 pub const Settings = 8;
 pub const World = 9;
-pub const PageCount = 10;
+pub const Processes = 10;
 pub const LightMode = 254;
 pub const DarkMode = 255;
 
 pub fn PageName(page: int32) -> string {
-    const labels = ["首页","节点","规则","连接","流量","日志","订阅","DNS","设置","地图"];
+    const labels = ["首页","节点","规则","连接","流量","日志","订阅","DNS","设置","地图","进程"];
     if (page < 0 || page >= labels.Len()) { return ""; }
     return labels[page];
+}
+
+// Stored IDs and number keys stay stable regardless of sidebar position.
+pub fn NavPage(i: int32) -> int32 {
+    const order = [0,Profiles,Nodes,World,3,4,Rules,5,DNS,Processes,Settings];
+    return order[i];
+}
+
+fn following(page: int32) -> int32 {
+    for i in 0..Catalog.PageCount {
+        if (NavPage(i) == page) { return NavPage((i+1)%Catalog.PageCount); }
+    }
+    return 0;
 }
 
 const nodeCount = 12;
@@ -597,7 +611,7 @@ pub class Panel {
             if (self.picked != name) { self.state.ChooseIn(self.groupName, name, running); }
         }
         if (id == 251) { self.editor.Set(""); }
-        if (id == 252) { self.initial = (self.initial+1)%PageCount; }
+        if (id == 252) { self.initial = following(self.initial); }
         if (id >= 260 && id < 263) { self.currentMode = mode(id-260); }
         if (id == 250) {
             const book = self.state.book;
@@ -1108,6 +1122,20 @@ fn DnsDraftAndCommittedOrdering() {
     const error = Notice("Invalid DNS resolver list.");
     Assert(error.Contains("英文逗号") && error == Notice("expected an IPv4 DNS resolver list"));
     Assert(UI.Width(error,13,false) <= 754);
+}
+
+@Test
+fn StartupOrderFollowsSidebar() {
+    const p = New();
+    p.Enter(Settings);
+    for i in 0..Catalog.PageCount {
+        AssertEq(p.initial,NavPage(i));
+        Assert(PageName(p.initial) != "");
+        p.Choose(Settings,252,false);
+    }
+    AssertEq(p.initial,0);
+    p.state.Settings("",0,"rule",Processes,false);
+    AssertEq(p.state.book.page,Processes);
 }
 
 @Test

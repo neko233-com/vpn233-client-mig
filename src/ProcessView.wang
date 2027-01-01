@@ -1,4 +1,5 @@
 import Canvas;
+import DateTime;
 import "Appearance.wang" as UI;
 import "Monitor.wang" as Monitor;
 import "Version.wang" as Version;
@@ -15,6 +16,8 @@ pub class Snapshot {
     busy: bool;
     uptime: int64;
     elapsed: int64;
+    appStart: string;
+    proxyStart: string;
     port: int64;
     connections: int64;
     platform: string;
@@ -45,13 +48,23 @@ pub fn Hit(s: Snapshot, x: int32, y: int32) -> int32 {
 
 fn button(c: Canvas.Canvas, b: UI.Box, title: string, action: int32, s: Snapshot, hover: int32) {
     const available = enabled(s,action);
-    if (available && hover != action) { b.Button(c,title,false); return; }
+    const danger = action == Stop || action == Exit;
+    if (available && hover != action && !danger) { b.Button(c,title,false); return; }
     var ink = UI.Muted;
     if (available) {
-        b.Frame(c,6,UI.Border,UI.Highlight);
+        var fill = UI.Surface;
+        if (hover == action) { fill = UI.Highlight; }
+        b.Frame(c,6,UI.Border,fill);
         ink = UI.Ink;
+        if (danger) { ink = UI.Danger; }
     } else { c.Rect(b.x,b.y,b.w,b.h,UI.Highlight,6); }
     UI.Text(c,b.x+(b.w-UI.Width(title,13,false))/2,b.y+9,title,ink,13,false);
+}
+
+// Wall time is for display only. Elapsed durations use a monotonic clock.
+pub fn Stamp(ms: int64) -> string {
+    const d = DateTime.from_epoch_ms(ms);
+    return d.to_date_string()+" "+d.to_time_string();
 }
 
 fn duration(seconds: int64) -> string {
@@ -95,17 +108,20 @@ fn card(c: Canvas.Canvas, x: int32, icon: string, name: string, role: string, st
 fn gateway(c: Canvas.Canvas, s: Snapshot, hover: int32) {
     card(c,607,"server","内置代理","HTTP / SOCKS5",s.status);
     var elapsed = "—";
+    var started = "—";
     var listener = "—";
     var count = "—";
     // A prior worker's terminal snapshot can outlive its listener.
     if (s.status == "running") {
         elapsed = duration(s.elapsed);
+        started = s.proxyStart;
         if (s.port > 0 && s.port <= 65535) { listener = "127.0.0.1:"+ToString(s.port); }
         if (s.connections >= 0) { count = ToString(s.connections)+" 个"; }
     }
-    row(c,623,214,339,"运行时长",elapsed);
-    row(c,623,250,339,"监听地址",listener);
-    row(c,623,286,339,"活跃连接",count);
+    row(c,623,207,339,"运行时长",elapsed);
+    row(c,623,236,339,"启动时间 (UTC)",started);
+    row(c,623,265,339,"监听地址",listener);
+    row(c,623,294,339,"活跃连接",count);
     if (s.status == "running") {
         button(c,stop(),"停止代理",Stop,s,hover);
         button(c,restart(),"重启代理",Restart,s,hover);
@@ -121,9 +137,10 @@ pub fn Draw(c: Canvas.Canvas, s: Snapshot, hover: int32) {
     UI.Text(c,224,95,"1 个进程",UI.Ink,13,true);
     button(c,quit(),"退出 VPN233",Exit,s,hover);
     card(c,224,"home","VPN233","桌面客户端","running");
-    row(c,240,214,339,"运行时长",duration(s.uptime));
-    row(c,240,250,339,"客户端版本",Version.Value);
-    row(c,240,286,339,"日志级别",logName(s.level));
+    row(c,240,207,339,"运行时长",duration(s.uptime));
+    row(c,240,236,339,"启动时间 (UTC)",s.appStart);
+    row(c,240,265,339,"客户端版本",Version.Value);
+    row(c,240,294,339,"日志级别",logName(s.level));
     button(c,exitApp(),"退出应用",Exit,s,hover);
     gateway(c,s,hover);
 
@@ -142,6 +159,8 @@ pub fn Draw(c: Canvas.Canvas, s: Snapshot, hover: int32) {
     if (s.busy) { UI.Text(c,224,612,"正在应用更改，请稍候",UI.Muted,13,false); }
     else if (s.status == "failed") {
         UI.Text(c,224,612,"代理启动失败，请检查监听端口和配置后重试。",UI.Danger,13,false);
+    } else {
+        UI.Text(c,224,612,"停止代理会断开当前连接，VPN233 窗口仍保持打开。",UI.Muted,13,false);
     }
 }
 
@@ -149,7 +168,7 @@ pub fn Draw(c: Canvas.Canvas, s: Snapshot, hover: int32) {
 fn ProcessControlsFollowWorkerState() {
     const s = new Snapshot {
         status:"offline",ready:false,busy:false,uptime:65,elapsed:25,port:7770,
-        connections:3,platform:"Windows x64",level:"info"
+        connections:3,platform:"Windows x64",level:"info",appStart:Stamp(0),proxyStart:""
     };
     AssertEq(Hit(s,288,340),Exit);
     AssertEq(Hit(s,923,102),Exit);
@@ -179,6 +198,8 @@ fn ProcessControlsFollowWorkerState() {
 
 @Test
 fn ProcessLabels() {
+    AssertEq(Stamp(0),"1970-01-01 00:00:00");
+    AssertEq(Stamp(86399999),"1970-01-01 23:59:59");
     AssertEq(duration(-1),"—");
     AssertEq(duration(0),"0 秒");
     AssertEq(duration(61),"1 分 1 秒");
@@ -191,19 +212,20 @@ fn ProcessLabels() {
 fn ProcessHidesStaleListenerAndCounters() {
     const s = new Snapshot {
         status:"offline",ready:true,busy:false,uptime:566,elapsed:0,port:0,
-        connections:0,platform:"macOS arm64",level:"error"
+        connections:0,platform:"macOS arm64",level:"error",appStart:Stamp(0),proxyStart:""
     };
     const empty = UI.New(1000,660);
     Draw(empty,s,0);
     s.port = 65535;
     s.connections = 113;
     s.elapsed = 275;
+    s.proxyStart = Stamp(3000);
     const stopped = UI.Themed(1000,660,true);
     Draw(stopped,s,0);
     AssertEq(empty.pixels,stopped.pixels);
     s.status = "running";
     Draw(stopped,s,0);
-    for y in [214,250,286] {
+    for y in [207,236,265,294] {
         var changed = false;
         for j in y..(y+14) {
             for i in 768..962 {

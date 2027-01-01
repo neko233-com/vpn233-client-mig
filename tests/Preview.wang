@@ -1,5 +1,6 @@
 // Offline render of the real desktop. Never opens a window or reads a profile.
 import "../src/Desktop.wang" as Desktop;
+import "../src/Catalog.wang" as Catalog;
 import OperatingSystem;
 import FileSystem;
 import Png;
@@ -16,7 +17,7 @@ fn main() {
     for i in 2..args.Len() {
         const flag = args.Get(i);
         if (flag == "--dark" && !dark) { dark = true; }
-        else if ((flag == "--node-form" || flag == "--picker") && panel == "") { panel = flag; }
+        else if ((flag == "--node-form" || flag == "--picker" || flag == "--restart") && panel == "") { panel = flag; }
         else if (flag == "--fixture" && !populated) { populated = true; }
         else if (flag == "--pool" && !populated) { populated = true; pool = true; }
         else { Assert(false); }
@@ -51,8 +52,16 @@ rules:
     }
     if (args.Len() >= 2) {
         const page = args.Get(1).ToInt();
-        Assert(page > 0 && page <= 10);
+        Assert(page > 0 && page <= Catalog.PageCount);
         ui.Select(page - 1);
+        if (page == 11 && populated) {
+            ui.Begin();
+            ui.running = true;
+            if (panel == "--restart") {
+                AssertEq(ui.Click(775,340),"");
+                panel = "";
+            }
+        }
         if (pool) {
             Assert(page == 2 || page == 10);
             ui.Select(1);
@@ -62,7 +71,7 @@ rules:
         }
     }
     if (panel != "") {
-        Assert(ui.page == 6 && !populated);
+        Assert(ui.page == 6 && !populated && panel != "--restart");
         const p = ui.workspace;
         if (panel == "--node-form") {
             p.Choose(6,p.Hit(6,720,105),false);
