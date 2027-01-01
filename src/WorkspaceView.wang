@@ -1,4 +1,5 @@
 import Canvas;
+import Checksum;
 import "DelayBoard.wang" as Delays;
 import "Latency.wang" as Latency;
 import "Atlas.wang" as Atlas;
@@ -120,6 +121,9 @@ pub fn Notice(message: string) -> string {
     if (message == "Stop the active proxy before removing it." || message == "Stop the proxy first.") { return "请先停止本地代理，再移除当前订阅。"; }
     if (message == "Cannot add this profile to the workspace.") { return "无法添加订阅，请检查文件路径及订阅数量。"; }
     if (message == "Workspace exceeds its size limit.") { return "工作区已满，请先移除不用的订阅。"; }
+    if (message == "Invalid DNS resolver list." || message == "expected an IPv4 DNS resolver list") {
+        return "请填写 1 到 3 个不同的 IPv4 地址，用英文逗号分隔。仅 127.0.0.1 可指定端口。";
+    }
     if (message == "Expected IPv4 or 127.0.0.1:port." || message == "expected an IPv4 DNS server") { return "请输入 IPv4 地址或 127.0.0.1:端口。"; }
     if (message == "Invalid port or initial page.") { return "请输入 1 到 65535 的端口号，留空则沿用订阅设置。"; }
     if (message == "Select a proxy node first." || message == "global mode requires a proxy") { return "请先添加可用节点，再切换至全局模式。"; }
@@ -266,7 +270,7 @@ pub class Panel {
         self.query.Focus(false);
         self.editor = Controls.NewEditor(256);
         if (page == DNS) {
-            self.editor = Controls.NewEditor(21);
+            self.editor = Controls.NewEditor(47);
             self.editor.Set(self.state.book.resolver);
         } else if (page == Settings) {
             self.editor = Controls.NewEditor(5);
@@ -501,7 +505,9 @@ pub class Panel {
         if (id == 250) {
             const book = self.state.book;
             if (page == DNS) {
-                self.state.Settings(self.editor.text, book.port, book.mode, book.page, running);
+                var servers = self.editor.text;
+                if (servers.Trim() == "") { servers = ""; }
+                self.state.Settings(servers, book.port, book.mode, book.page, running);
             } else if (self.currentMode != book.mode && self.currentMode != "rule") {
                 self.question = switchLabel(self.currentMode);
             } else {
@@ -811,23 +817,47 @@ pub class Panel {
         UI.Bounds(224,88,754,178).Card(c);
         UI.Section(c,240,103,"dns","DNS 服务器",UI.Accent,UI.BlueTint);
         c.Rect(240,143,722,1,UI.Border,0);
-        resolver().Edit(c,self.editor,"填写 IPv4 地址或 127.0.0.1:端口，留空则关闭");
+        resolver().Edit(c,self.editor,"填写 1 到 3 个 IPv4 地址，用英文逗号分隔，留空关闭");
         reset().Button(c,"清空地址",false);
-        UI.Text(c,240,224,"默认使用 UDP 53 端口；本地转发器可指定端口。",UI.Muted,13,false);
-        UI.Bounds(224,280,754,208).Card(c);
-        UI.Section(c,240,295,"globe","解析范围",UI.Muted,UI.Highlight);
-        c.Rect(240,335,722,1,UI.Border,0);
-        UI.Text(c,240,352,"直连目标与节点服务器",UI.Ink,14,false);
-        right(c,962,353,"由上方指定的 DNS 服务器解析",UI.Muted);
-        c.Rect(240,384,722,1,UI.Border,0);
-        UI.Text(c,240,401,"通过代理访问的域名",UI.Ink,14,false);
-        right(c,962,402,"交给代理节点解析",UI.Muted);
-        c.Rect(240,433,722,1,UI.Border,0);
-        UI.Text(c,240,451,"关闭 DNS 后",UI.Ink,14,false);
-        right(c,962,452,"直连和节点服务器仅可使用 IPv4 地址或 localhost",UI.Muted);
-        var current = self.state.book.resolver;
-        if (current == "") { current = "已关闭"; }
-        UI.Text(c,224,553,"当前设置："+current,UI.Muted,13,false);
+        UI.Text(c,240,224,"按主备顺序填写，默认使用 53 端口。本地转发器可写为 127.0.0.1:端口。",UI.Muted,13,false);
+
+        // Show only the acknowledged list, never an unsaved edit or pending change.
+        UI.Bounds(224,280,306,238).Card(c);
+        UI.Section(c,240,295,"server","当前生效顺序",UI.Muted,UI.Highlight);
+        c.Rect(240,335,274,1,UI.Border,0);
+        const current = self.state.book.resolver;
+        if (current == "") {
+            centerText(c,377,389,"本地 DNS 已关闭",UI.Ink,14,true);
+            centerText(c,377,419,"直连目标与节点服务器仅可使用",UI.Muted,12,false);
+            centerText(c,377,440,"IPv4 地址或 localhost",UI.Muted,12,false);
+        } else {
+            const servers = current.Split(",");
+            const names = ["主服务器","备用 1","备用 2"];
+            for i in 0..3 {
+                const y = 358+i*58;
+                UI.Text(c,240,y,names[i],UI.Ink,13,false);
+                if (i < servers.Len()) { right(c,514,y,servers[i],UI.Ink); }
+                else { right(c,514,y,"未设置",UI.Muted); }
+                if (i < 2) { c.Rect(240,y+35,274,1,UI.Border,0); }
+            }
+        }
+
+        UI.Bounds(542,280,436,238).Card(c);
+        UI.Section(c,558,295,"globe","解析规则",UI.Muted,UI.Highlight);
+        const labels = ["查询方式","切换备用","内存缓存","代理目标"];
+        const details = ["先用 UDP，响应截断后向同一服务器改用 TCP",
+        "仅超时、网络失败或 SERVFAIL 时按顺序切换",
+        "仅缓存成功结果，按 TTL 到期，最长 300 秒",
+        "由代理节点解析，不在本地查询"];
+        for i in 0..4 {
+            const y = 335+i*44;
+            c.Rect(558,y,404,1,UI.Border,0);
+            UI.Text(c,558,y+15,labels[i],UI.Ink,13,false);
+            right(c,962,y+16,details[i],UI.Muted);
+        }
+        var hint = "本地 DNS 仅用于直连目标和节点服务器。";
+        if (self.editor.text != current && !self.state.Busy()) { hint = "地址已编辑，保存后生效。"; }
+        UI.Text(c,224,553,hint,UI.Muted,13,false);
         save().Button(c,"保存并应用",true);
     }
 
@@ -924,6 +954,43 @@ pub fn New() -> Panel {
         state:Workspace.New(), samples:Delays.New(), atlas:Atlas.New(), byDelay:true, offset:0, editor:Controls.NewEditor(256), query:Controls.NewFilter(),
         table:RuleList.New(), index:List.New(), items:[""], group:0, groupName:"", pools:Set.New(), railOffset:0, requested:"", picked:"", currentMode:"rule", initial:0, question:"", removing:-1, revision:0
     };
+}
+
+@Test
+fn DnsDraftAndCommittedOrdering() {
+    const p = New();
+    const full = "127.0.0.1:12345,127.0.0.1:23456,127.0.0.1:34567";
+    AssertEq(full.Len(),47);
+    p.Enter(DNS);
+    AssertEq(p.Hit(DNS,295,184),205);
+    AssertEq(p.Hit(DNS,918,558),250);
+    AssertEq(p.Hit(DNS,917,178),251);
+    p.Choose(DNS,205,false);
+    Assert(p.Input(DNS,full));
+    Assert(!p.Input(DNS,"0"));
+    AssertEq(p.editor.text,full);
+    Assert(p.Key(DNS,27,false));
+    AssertEq(p.editor.text,"");
+    p.state.book.resolver = full;
+    p.Enter(DNS);
+    AssertEq(p.editor.text,full);
+    const c = UI.Themed(1000,660,true);
+    p.dns(c);
+    const live = Checksum.crc32(c.pixels.Slice(336000,518000));
+    p.Choose(DNS,251,false);
+    AssertEq(p.editor.text,"");
+    AssertEq(p.state.book.resolver,full);
+    p.dns(c);
+    AssertEq(Checksum.crc32(c.pixels.Slice(336000,518000)),live);
+    p.state.book.resolver = "127.0.0.1:34567,127.0.0.1:23456,127.0.0.1:12345";
+    p.dns(c);
+    Assert(Checksum.crc32(c.pixels.Slice(336000,518000)) != live);
+    p.state.book.resolver = "";
+    p.dns(c);
+    Assert(Checksum.crc32(c.pixels.Slice(336000,518000)) != live);
+    const error = Notice("Invalid DNS resolver list.");
+    Assert(error.Contains("英文逗号") && error == Notice("expected an IPv4 DNS resolver list"));
+    Assert(UI.Width(error,13,false) <= 754);
 }
 
 @Test
