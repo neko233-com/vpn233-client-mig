@@ -32,9 +32,26 @@ fn listenerLifecycle() {
     Assert(!other.Start());
     const client = Net.TcpConnect(addr);
     Net.SetTimeout(client, 1000);
-    Net.TcpSend(client, "CONNECT example.org:443 HTTP/1.1\r\n\r\n");
-    Assert(service.Step(500));
-    Assert(Net.TcpRecv(client, 64).StartsWith("HTTP/1.1 403"));
+    // Accept readiness and request readability can arrive in different polls.
+    // Force that path instead of assuming an entire CONNECT fits in one Step.
+    Net.TcpSend(client, "CONNE");
+    const until = Time.NowMs()+2000;
+    while (service.pending.Len() == 0 && Time.NowMs() < until) {
+        Assert(service.Step(50));
+    }
+    AssertEq(service.pending.Len(),1);
+    Net.TcpSend(client, "CT example.org:443 HTTP/1.1\r\n\r\n");
+    while (service.pending.Len() > 0 && Time.NowMs() < until) {
+        Assert(service.Step(50));
+    }
+    AssertEq(service.pending.Len(),0);
+    var response = "";
+    while (response.Len() < 12 && Time.NowMs() < until) {
+        const chunk = Net.TcpRecv(client,64);
+        if (chunk == "") { break; }
+        response += chunk;
+    }
+    Assert(response.StartsWith("HTTP/1.1 403"));
     AssertEq(service.streams.Len(), 0);
     Net.Close(client);
     service.Close();
