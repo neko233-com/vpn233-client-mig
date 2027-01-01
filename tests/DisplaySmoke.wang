@@ -1,0 +1,87 @@
+// Run only via the native harness in a fresh temporary working directory.
+import OperatingSystem;
+import FileSystem;
+import "../src/ViewPreferences.wang" as Display;
+
+const FILE = "vpn233.display.local.json";
+
+fn main() {
+    const args = OperatingSystem.args();
+    Assert(args.Len() == 1 && args.Get(0) == "--disposable");
+    Assert(!FileSystem.exists(FILE));
+    const preview = Display.New();
+    preview.Set(true,"debug");
+    Assert(preview.Pump());
+    Assert(!preview.Pump() && !FileSystem.exists(FILE));
+
+    const clean = Display.Load();
+    Assert(!clean.dark && clean.level == "info" && !clean.failed);
+    const idle = clean.Launch();
+    Assert(!clean.Pump());
+    Assert(clean.Finish(idle));
+    Assert(!FileSystem.exists(FILE));
+
+    const stale = Display.Load();
+    const first = Display.Load();
+    const job = first.Launch();
+    first.Set(true,"warning");
+    Assert(first.Pump());
+    first.Set(false,"debug");
+    first.Set(true,"silent");
+    Assert(first.Finish(job));
+    const saved = FileSystem.read_text(FILE);
+    const doc = Json.Parse(saved);
+    AssertEq(Json.Len(doc),2);
+    Assert(Json.AsBool(Json.Get(doc,"dark")));
+    AssertEq(Json.AsString(Json.Get(doc,"level")),"silent");
+
+    // Two clean starts must not overwrite one another's first save.
+    const late = stale.Launch();
+    stale.Set(false,"debug");
+    Assert(!stale.Finish(late) && stale.failed);
+    AssertEq(FileSystem.read_text(FILE),saved);
+
+    const restored = Display.Load();
+    Assert(restored.dark && restored.level == "silent" && !restored.failed);
+    const task = restored.Launch();
+    restored.Set(false,"error");
+    restored.Pump();
+    const until = Time.NowUs()+3000000;
+    while (FileSystem.read_text(FILE) == saved && Time.NowUs() < until) { Time.SleepMs(2); }
+    Assert(FileSystem.read_text(FILE) != saved);
+    restored.Set(true,"debug");
+    restored.Pump();
+    Assert(restored.Finish(task));
+    const fresh = Display.Load();
+    Assert(fresh.dark && fresh.level == "debug" && !fresh.failed);
+
+    // Simulate a different writer between load and the next explicit change.
+    const external = r#"{"level":"warning","dark":false}"#;
+    const conflict = fresh.Launch();
+    FileSystem.write_text_atomic(FILE,external);
+    fresh.Set(true,"info");
+    Assert(fresh.Pump());
+    const limit = Time.NowUs()+3000000;
+    var dirty = false;
+    while (!fresh.failed && Time.NowUs() < limit) {
+        dirty = fresh.Pump();
+        Time.SleepMs(2);
+    }
+    Assert(fresh.failed && dirty && fresh.dark && fresh.level == "info");
+    fresh.Set(false,"silent");
+    Assert(fresh.Pump() && !fresh.dark && fresh.level == "silent");
+    Assert(!fresh.Finish(conflict));
+    AssertEq(FileSystem.read_text(FILE),external);
+
+    const damaged = r#"{"dark":false,"level":"silent","dark":true}"#;
+    FileSystem.write_text_atomic(FILE,damaged);
+    const broken = Display.Load();
+    Assert(broken.failed && !broken.dark && broken.level == "info");
+    const blocked = broken.Launch();
+    broken.Set(true,"warning");
+    Assert(broken.Pump());
+    Assert(!broken.Finish(blocked));
+    AssertEq(FileSystem.read_text(FILE),damaged);
+    Assert(!FileSystem.exists("vpn233.local.json"));
+    Io.Println("Display preferences: clean launch, final flush, restart, external conflict and damaged file passed");
+}
