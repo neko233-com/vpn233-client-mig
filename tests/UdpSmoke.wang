@@ -1,0 +1,225 @@
+// Two independent desktop workers and an independent SOCKS5 client and origin.
+// Every address is loopback. No files, public DNS, or installed proxy involved.
+import Binary;
+import "../src/Worker.wang" as Worker;
+import "../src/Monitor.wang" as Monitor;
+
+fn port(socket: int64) -> int32 {
+    const addr = Net.LocalAddr(socket);
+    Assert(addr.StartsWith("127.0.0.1:"));
+    const n = addr.Split(":")[1].ToInt();
+    Assert(n > 0 && n <= 65535);
+    return n;
+}
+
+fn bind() -> int64 {
+    const fd = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(fd,true);
+    return fd;
+}
+
+fn send(fd: int64, data: bytes) {
+    var at = 0;
+    while (at < data.Len()) {
+        const n = Net.TryTcpSendWindow(fd,data,at,data.Len()-at);
+        Assert(n > 0);
+        at += n;
+    }
+}
+
+fn read(fd: int64, size: int32) -> bytes {
+    const data = Bytes.New(size);
+    var at = 0;
+    while (at < size) {
+        const n = Net.TryTcpRecvInto(fd,data,at,size-at);
+        Assert(n > 0);
+        at += n;
+    }
+    return data;
+}
+
+fn associate(proxy: string, source: int32, relay: bytes) -> int64 {
+    const fd = Net.TryTcpOpen(proxy,1000);
+    Assert(fd > 0);
+    Net.SetTimeout(fd,2500);
+    send(fd,Crypto.HexDecodeBytes("050100"));
+    AssertEq(Crypto.HexEncode(read(fd,2)),"0500");
+    const request = Crypto.HexDecodeBytes("05030001000000000000");
+    if (source > 0) {
+        request[4] = 127;
+        request[7] = 1;
+        request[8] = source/256;
+        request[9] = source%256;
+    }
+    send(fd,request);
+    const reply = read(fd,10);
+    AssertEq(Crypto.HexEncode(reply.Slice(0,8)),"050000017f000001");
+    Assert(reply[8] != 0 || reply[9] != 0);
+    Assert(Binary.copy(relay,0,reply,4,6));
+    return fd;
+}
+
+fn packet(target: int32, domain: bool, body: string) -> bytes {
+    var header = "000000017f000001";
+    if (domain) { header = "00000003096c6f63616c686f7374"; } // localhost
+    const data = Crypto.HexDecodeBytes(header+"0000"+body);
+    const at = header.Len()/2;
+    data[at] = target/256;
+    data[at+1] = target%256;
+    return data;
+}
+
+fn transmit(fd: int64, target: bytes, data: bytes) {
+    AssertEq(Net.TryUdpSendTo(fd,data,0,data.Len(),target),data.Len());
+}
+
+fn ready(fd: int64, timeout: int32) -> bool {
+    const watch = Bytes.New(16);
+    Binary.write_le(watch,0,8,fd);
+    watch[8] = 1;
+    const n = Net.UdpPoll(watch,0,1,timeout);
+    Assert(n == 0 || (n == 1 && watch[12] == 1));
+    return n == 1;
+}
+
+fn receive(fd: int64, expected: bytes) -> bytes {
+    const sender = Bytes.New(8);
+    Assert(ready(fd,3000));
+    const buf = Bytes.New(512);
+    const n = Net.TryUdpRecvFrom(fd,buf,0,buf.Len(),sender);
+    AssertEq(n,expected.Len());
+    AssertEq(Crypto.HexEncode(buf.Slice(0,n)),Crypto.HexEncode(expected));
+    return sender;
+}
+
+fn exchange(client: int64, relay: bytes, target: int64, stranger: int64, domain: bool) {
+    const body = "ff00800d0a33";
+    const answer = "c0fe0042";
+    transmit(client,relay,packet(port(target),domain,body));
+    const source = receive(target,Crypto.HexDecodeBytes(body));
+    // A reply from a different source port must not be delivered to the client.
+    transmit(stranger,source,Crypto.HexDecodeBytes("bad0"));
+    Assert(!ready(client,200));
+    transmit(target,source,Crypto.HexDecodeBytes(answer));
+    const sender = receive(client,packet(port(target),false,answer));
+    AssertEq(Crypto.HexEncode(sender),Crypto.HexEncode(relay));
+}
+
+fn snapshot(updates: Channel<string>, view: Monitor.Tracker) -> bool {
+    const until = Time.NowUs()+3000000;
+    while (updates.Len() == 0 && Time.NowUs() < until) { Time.SleepMs(2); }
+    Assert(updates.Len() > 0);
+    const message = updates.Receive();
+    Assert(!message.StartsWith("error:") && !message.StartsWith("refused:"));
+    if (message == "applied") { return false; }
+    view.Apply(message);
+    return true;
+}
+
+fn observe(updates: Channel<string>, view: Monitor.Tracker, live: int32, count: int64) {
+    for i in 0..12 {
+        Assert(snapshot(updates,view));
+        if (view.live.Len() == live && view.up == count*6 && view.down == count*4) { return; }
+    }
+    Panic("UDP monitor: incorrect live session or payload counters");
+}
+
+fn config(text: string, member: string) -> string {
+    return Worker.Pack(text,"disabled\tRegion\t"+member,"",0,"rule");
+}
+
+fn selectMember(changes: Channel<string>, updates: Channel<string>, view: Monitor.Tracker, text: string, name: string) {
+    Assert(changes.TrySend(config(text,name)));
+    for i in 0..12 {
+        if (!snapshot(updates,view)) { return; }
+    }
+    Panic("UDP policy change was not acknowledged");
+}
+
+fn main() {
+    const origin = bind();
+    const client = bind();
+    const stranger = bind();
+    const guard = Net.TcpListen("127.0.0.1:0");
+    const upstream = Net.TcpListen("127.0.0.1:0");
+    const address = Net.LocalAddr(guard);
+    const backPort = port(upstream);
+    const frontPort = port(guard);
+    const backCommands: Channel<int64> = Channel.Create(4);
+    const backUpdates = Worker.Updates();
+    const backView = Monitor.New();
+    Net.Close(upstream);
+    // If the first worker rewrites localhost to an IP before forwarding,
+    // this second worker will reject it rather than accidentally passing.
+    const back = Worker.Launch("mixed-port: {backPort}\nrules:\n  - DOMAIN,localhost,DIRECT\n  - MATCH,REJECT\n",
+    "","",backCommands,backUpdates);
+    observe(backUpdates,backView,0,0);
+    const text = "mixed-port: {frontPort}\nproxies:\n" +
+    "  - \{name: disabled, type: socks5, server: 127.0.0.1, port: {backPort}, udp: false\}\n" +
+    "  - \{name: enabled, type: socks5, server: 127.0.0.1, port: {backPort}, udp: true\}\n" +
+    "proxy-groups:\n  - \{name: Region, type: select, proxies: [REJECT, disabled, enabled]\}\n" +
+    "rules:\n  - IP-CIDR,127.0.0.1/32,DIRECT\n  - DOMAIN,localhost,Region\n  - MATCH,REJECT\n";
+    const commands: Channel<int64> = Channel.Create(4);
+    const changes: Channel<string> = Channel.Create(1);
+    const updates = Worker.Updates();
+    const view = Monitor.New();
+    Net.Close(guard);
+    const front = Worker.LaunchLive(config(text,"enabled"),commands,updates,changes);
+    observe(updates,view,0,0);
+
+    Io.Println("UDP: explicit client, fragment refusal, direct and chained routing");
+    const relay = Bytes.New(8);
+    const control = associate(address,port(client),relay);
+    transmit(stranger,relay,packet(port(origin),false,"baad"));
+    const fragment = packet(port(origin),false,"ffff");
+    fragment[2] = 1;
+    transmit(client,relay,fragment);
+    Assert(!ready(origin,250));
+    exchange(client,relay,origin,stranger,false);
+    observe(updates,view,1,1);
+    observe(backUpdates,backView,0,0);
+    exchange(client,relay,origin,stranger,true);
+    observe(updates,view,1,2);
+    observe(backUpdates,backView,1,1);
+
+    Io.Println("UDP: live policy change, no fallback, control teardown");
+    const name = packet(port(origin),true,"1234");
+    selectMember(changes,updates,view,text,"REJECT");
+    transmit(client,relay,name);
+    Assert(!ready(origin,250));
+    selectMember(changes,updates,view,text,"disabled");
+    transmit(client,relay,name);
+    Assert(!ready(origin,250));
+    selectMember(changes,updates,view,text,"enabled");
+    exchange(client,relay,origin,stranger,true);
+    observe(updates,view,1,3);
+    observe(backUpdates,backView,1,2);
+    Net.Close(control);
+    observe(updates,view,0,3);
+    observe(backUpdates,backView,0,2);
+    transmit(client,relay,packet(port(origin),false,"55"));
+    Assert(!ready(origin,250));
+
+    // A new wildcard association pins its first client's endpoint and can
+    // also be closed by the same stable record ID used by the desktop.
+    const fresh = Bytes.New(8);
+    const another = bind();
+    const second = associate(address,0,fresh);
+    exchange(another,fresh,origin,stranger,false);
+    transmit(stranger,fresh,packet(port(origin),false,"7788"));
+    Assert(!ready(origin,250));
+    observe(updates,view,1,4);
+    commands.Send(view.live.Get(0).id);
+    observe(updates,view,0,4);
+    AssertEq(Net.TryTcpRecvInto(second,Bytes.New(1),0,1),0);
+    Net.Close(second);
+    commands.Send(Worker.Stop);
+    backCommands.Send(Worker.Stop);
+    Assert(front.Join());
+    Assert(back.Join());
+    Net.Close(another);
+    Net.Close(stranger);
+    Net.Close(client);
+    Net.Close(origin);
+    Io.Println("UDP: worker isolation, binary payloads, peer and policy checks, counters and shutdown passed");
+}
