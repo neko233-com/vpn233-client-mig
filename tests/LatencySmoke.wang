@@ -1,5 +1,6 @@
 // Synthetic peers only. They check the tunnel destination and never forward.
 import "../src/Latency.wang" as Latency;
+import "LoopbackPair.wang" as Pair;
 
 fn listener() -> int64 {
     const fd = Net.TcpListen("127.0.0.1:0");
@@ -20,8 +21,8 @@ fn profile(nodes: string) -> string {
 }
 
 fn accept(fd: int64) -> int64 {
-    const until = Time.NowMs() + 3000;
-    while (Time.NowMs() < until) {
+    const until = Time.NowUs() + 3000000;
+    while (Time.NowUs() < until) {
         const peer = Net.TcpAccept(fd);
         if (peer > 0) {
             Net.TcpSetNonblocking(peer, false);
@@ -61,8 +62,8 @@ fn socksPeer(fd: int64) -> int64 {
 }
 
 fn receive(results: Channel<string>) -> string {
-    const until = Time.NowMs() + 8000;
-    while (Time.NowMs() < until) {
+    const until = Time.NowUs() + 8000000;
+    while (Time.NowUs() < until) {
         if (results.Len() > 0) { return results.Receive(); }
         Time.SleepMs(2);
     }
@@ -111,6 +112,58 @@ fn protocols(requests: Channel<string>, results: Channel<string>, http: int64, s
     AssertEq(receive(results), "2\tdone");
 }
 
+fn scoped(requests: Channel<string>, results: Channel<string>, http: int64, socks: int64, guard: int64) {
+    // The unselected peer is reachable and is NOT the self-loop port.
+    const outside = listener();
+    const dns = Net.UdpBind("127.0.0.1:0");
+    Net.UdpSetNonblocking(dns,true);
+    const resolver = Net.LocalAddr(dns);
+    const skip = node("skip","http",outside).Replace("localhost","unused.test");
+    const text = profile(skip + node("东岸","http",outside) + node("东","http",http) + node("西","socks5",socks));
+    const listen = port(guard);
+    AssertEq(Latency.PackOnly(6,text,resolver,listen,""),"");
+    AssertEq(Latency.PackOnly(6,text,resolver,listen,"东\n东"),"");
+    const unknown = Latency.PackOnly(7,text,resolver,listen,"东\nmissing");
+    Assert(unknown != "");
+    requests.Send(unknown);
+    AssertEq(receive(results),"7\tdone");
+    AssertEq(Net.TcpAccept(http),-1);
+    AssertEq(Net.TcpAccept(socks),-1);
+    AssertEq(Net.TcpAccept(outside),-1);
+
+    requests.Send(Latency.PackOnly(8,text,resolver,listen,"东"));
+    const single = httpPeer(http);
+    Net.TcpSend(single,"HTTP/1.1 200 OK\r\n\r\n");
+    const timed = receive(results).Split("\t");
+    Assert(timed.Len() == 3 && timed[0] == "8" && timed[1] == "东" && ParseI64(timed[2]) > 0);
+    AssertEq(receive(results),"8\tdone");
+    AssertEq(Net.TcpAccept(socks),-1);
+    AssertEq(Net.TcpAccept(outside),-1);
+    Net.Close(single);
+
+    requests.Send(Latency.PackOnly(9,text,resolver,listen,"西\n东"));
+    const a = httpPeer(http);
+    const b = socksPeer(socks);
+    Net.TcpSendHex(b,"050000017f0000010000");
+    const first = receive(results).Split("\t");
+    Assert(first.Len() == 3 && first[0] == "9" && first[1] == "西" && ParseI64(first[2]) > 0);
+    Net.TcpSend(a,"HTTP/1.1 403 Forbidden\r\n\r\n");
+    AssertEq(receive(results),"9\t东\t-1");
+    AssertEq(receive(results),"9\tdone");
+    AssertEq(Net.TcpAccept(outside),-1);
+    // No speculative lookup of unused.test or the fixed tunnel target.
+    AssertEq(Net.TryUdpRecvFrom(dns,Bytes.New(512),0,512,Bytes.New(8)),-1);
+    Net.Close(dns);
+    Net.Close(a);
+    Net.Close(b);
+    Net.Close(outside);
+}
+
+fn ended(peer: int64) {
+    AssertEq(Net.TryTcpRecvInto(peer,Bytes.New(1),0,1),0);
+    Net.Close(peer);
+}
+
 fn cancel(requests: Channel<string>, results: Channel<string>, http: int64, guard: int64) {
     var nodes = "";
     for i in 0..8 { nodes += node("n" + ToString(i), "http", http); }
@@ -119,16 +172,56 @@ fn cancel(requests: Channel<string>, results: Channel<string>, http: int64, guar
     for i in 0..4 { pending.Push(httpPeer(http)); }
     Time.SleepMs(40);
     AssertEq(Net.TcpAccept(http), -1);
+    // Do not unblock the peers ourselves: the worker must release every
+    // pending tunnel before the normal five-second handshake timeout.
+    const until = Time.NowUs()+2000000;
     requests.Send("cancel");
     requests.Send(Latency.Pack(4, profile(node("next", "http", guard)), "", port(guard)));
-    for i in 0..pending.Len() {
-        const peer = pending.Get(i);
-        Net.TcpSend(peer, "HTTP/1.1 200 OK\r\n\r\n");
-        Net.Close(peer);
-    }
     AssertEq(receive(results), "4\tnext\t-1");
     AssertEq(receive(results), "4\tdone");
+    for i in 0..pending.Len() { ended(pending.Get(i)); }
+    Assert(Time.NowUs() < until);
     AssertEq(Net.TcpAccept(http), -1);
+}
+
+// A truncated UDP answer makes the resolver wait on a same-port TCP
+// stream. EOF on that stream proves shutdown released the actual lookup.
+fn stopPending(http: int64,socks: int64,guard: int64) {
+    const pair = Pair.Bind();
+    const requests: Channel<string> = Channel.Create(4);
+    const results: Channel<string> = Channel.Create(4);
+    const worker = Latency.Launch(requests,results);
+    const named = node("waiting","http",http).Replace("localhost","slow.test");
+    const text = profile(named+node("held","socks5",socks));
+    requests.Send(Latency.PackOnly(11,text,Net.LocalAddr(pair.udp),port(guard),"waiting\nheld"));
+    const proxy = socksPeer(socks);
+    const sender = Bytes.New(8);
+    const packet = Bytes.New(512);
+    const timeout = Time.NowUs()+2000000;
+    var n = Net.TryUdpRecvFrom(pair.udp,packet,0,512,sender);
+    while (n == -1 && Time.NowUs() < timeout) {
+        Time.SleepMs(1);
+        n = Net.TryUdpRecvFrom(pair.udp,packet,0,512,sender);
+    }
+    AssertEq(n,27);
+    AssertEq(Crypto.HexEncode(packet.Slice(12,n)),"04736c6f7704746573740000010001");
+    const question = Crypto.HexEncode(packet.Slice(0,n));
+    packet[2] = 131;
+    packet[3] = 128;
+    AssertEq(Net.TryUdpSendTo(pair.udp,packet,0,n,sender),n);
+    const resolver = accept(pair.tcp);
+    AssertEq(Crypto.HexEncode(read(resolver,2)),"001b");
+    AssertEq(Crypto.HexEncode(read(resolver,27)),question);
+    const until = Time.NowUs()+800000;
+    requests.Send("stop");
+    Assert(worker.Join());
+    ended(resolver);
+    ended(proxy);
+    Assert(Time.NowUs() < until);
+    AssertEq(results.Len(),0);
+    AssertEq(Net.TcpAccept(http),-1);
+    Net.Close(pair.tcp);
+    Net.Close(pair.udp);
 }
 
 fn main() {
@@ -145,19 +238,22 @@ fn main() {
     AssertEq(receive(results), "5\tslow\t-1");
     AssertEq(receive(results), "5\tdone");
     Net.Close(stalled);
+    scoped(requests,results,http,socks,guard);
 
     // An unresponsive UI must never prevent shutdown.
     var many = "";
     for i in 0..136 { many += node("local" + ToString(i), "http", guard); }
-    requests.Send(Latency.Pack(6, profile(many), "", port(guard)));
-    const until = Time.NowMs() + 5000;
-    while (results.Len() < 128 && Time.NowMs() < until) { Time.SleepMs(2); }
+    requests.Send(Latency.Pack(10, profile(many), "", port(guard)));
+    const until = Time.NowUs() + 5000000;
+    while (results.Len() < 128 && Time.NowUs() < until) { Time.SleepMs(2); }
     AssertEq(results.Len(), 128);
     AssertEq(Net.TcpAccept(guard), -1);
     requests.Send("stop");
     Assert(worker.Join());
+    stopPending(http,socks,guard);
     Net.Close(guard);
     Net.Close(http);
     Net.Close(socks);
     Io.Println("Latency: HTTP/SOCKS5 CONNECT, refusal, self-loop, timeout, 4-way cap, cancellation and shutdown passed");
+    Io.Println("Latency: exact single and group scopes, unknown rejection, active DNS and SOCKS5 shutdown passed");
 }
