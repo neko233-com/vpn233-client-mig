@@ -26,6 +26,15 @@ fn send(client: int64, data: bytes) -> bool {
     return true;
 }
 
+// UDP ASSOCIATE advertises the bound relay, not the client's requested port.
+pub fn ReplyUdp(client: int64, port: int64) -> bool {
+    if (port < 1 || port > 65535) { return false; }
+    const response = Crypto.HexDecodeBytes("050000017f0000010000");
+    response[8] = (port / 256) as int32;
+    response[9] = (port % 256) as int32;
+    return send(client, response);
+}
+
 pub fn Reply(client: int64, kind: string, code: int64) {
     if (kind == "socks") {
         const response = Bytes.New(10);
@@ -222,7 +231,13 @@ fn httpHeaders(data: bytes, length: int32) -> Request {
     return request;
 }
 
-fn ipv6(data: bytes) -> string {
+pub fn ipv4(data: bytes) -> string {
+    if (data.Len() < 4) { return ""; }
+    return ToString(data[0]) + "." + ToString(data[1]) + "." + ToString(data[2]) + "." + ToString(data[3]);
+}
+
+pub fn ipv6(data: bytes) -> string {
+    if (data.Len() < 16) { return ""; }
     const digits = b"0123456789abcdef";
     const text = Bytes.New(39);
     var i: int32 = 0;
@@ -295,11 +310,24 @@ pub class Handshake {
             self.frame("request", 4);
         } else if (self.stage == "request") {
             if (data[0] != 5 || data[2] != 0) { return self.fail("socks", 1); }
+            if (data[1] == 3) {
+                if (data[3] != 1) { return self.fail("socks", 8); }
+                self.frame("associate", 6);
+                return false;
+            }
             if (data[1] != 1) { return self.fail("socks", 7); }
             if (data[3] == 1) { self.frame("ipv4", 4); }
             else if (data[3] == 4) { self.frame("ipv6", 16); }
             else if (data[3] == 3) { self.frame("length", 1); }
             else { return self.fail("socks", 8); }
+        } else if (self.stage == "associate") {
+            // This is a source hint; zero address and port are legal here.
+            const host = ipv4(data);
+            if (host != "0.0.0.0" && host != "127.0.0.1") { return self.fail("socks", 2); }
+            self.request.host = host;
+            self.request.port = (data[4] as int64) * 256 + (data[5] as int64);
+            self.request.kind = "udp";
+            return true;
         } else if (self.stage == "length") {
             if (data[0] == 0) { return self.fail("socks", 8); }
             self.frame("domain", data[0] as int32);
@@ -311,7 +339,7 @@ pub class Handshake {
             return true;
         } else {
             if (self.stage == "ipv4") {
-                self.request.host = ToString(data[0]) + "." + ToString(data[1]) + "." + ToString(data[2]) + "." + ToString(data[3]);
+                self.request.host = ipv4(data);
             } else if (self.stage == "ipv6") {
                 self.request.host = ipv6(data);
             } else {
@@ -423,6 +451,12 @@ fn httpRejectsAmbiguity() {
 }
 
 fn checkSocks(hex: string, host: string, port: int64, response: string) {
+    var kind = "";
+    if (port > 0) { kind = "socks"; }
+    checkCommand(hex, host, port, kind, response);
+}
+
+fn checkCommand(hex: string, host: string, port: int64, kind: string, response: string) {
     const listener = Net.TcpListen("127.0.0.1:0");
     const client = Net.TcpConnect(Net.LocalAddr(listener));
     const server = Net.TcpAccept(listener);
@@ -432,13 +466,16 @@ fn checkSocks(hex: string, host: string, port: int64, response: string) {
     const request = Read(server);
     AssertEq(request.host, host);
     AssertEq(request.port, port);
-    if (port > 0) {
-        AssertEq(request.kind, "socks");
+    AssertEq(request.kind, kind);
+    if (kind != "") {
         Net.SetTimeout(server, 1000);
         AssertEq(Net.TcpRecvHex(server, 1), "ff");
-        Reply(server, request.kind, 0);
-    } else {
-        AssertEq(request.kind, "");
+        if (kind == "udp") {
+            Net.TcpSetNonblocking(server, true);
+            Assert(!ReplyUdp(server, 0));
+            Assert(!ReplyUdp(server, 65536));
+            Assert(ReplyUdp(server, 4660));
+        } else { Reply(server, request.kind, 0); }
     }
     var reply = "";
     while (reply.Len() < response.Len()) {
@@ -461,9 +498,45 @@ fn socksAddresses() {
 }
 
 @Test
+fn socksUdpAssociate() {
+    const success = "0500050000017f0000011234";
+    checkCommand("010005030001000000000000", "0.0.0.0", 0, "udp", success);
+    checkCommand("0100050300017f0000010000", "127.0.0.1", 0, "udp", success);
+    checkCommand("0100050300017f000001abcd", "127.0.0.1", 43981, "udp", success);
+    checkCommand("01000503000100000000ffff", "0.0.0.0", 65535, "udp", success);
+    checkSocks("0100050300017f0000020001", "", 0, "050005020001000000000000");
+    checkSocks("010005030001c00002010000", "", 0, "050005020001000000000000");
+    checkSocks("010005030003", "", 0, "050005080001000000000000");
+    checkSocks("010005030004", "", 0, "050005080001000000000000");
+    checkSocks("010005030101", "", 0, "050005010001000000000000");
+}
+
+@Test
+fn socksUdpPartialRequestIsNotLive() {
+    const listener = Net.TcpListen("127.0.0.1:0");
+    const client = Net.TcpConnect(Net.LocalAddr(listener));
+    const server = Net.TcpAccept(listener);
+    const hs = Begin(server);
+    Net.TcpSendHex(client, "050100050300017f000001ff");
+    var attempts = 1000;
+    while (hs.stage != "associate" || hs.used != 5) {
+        Assert(attempts > 0 && !hs.Advance());
+        attempts -= 1;
+        Time.SleepMs(1);
+    }
+    AssertEq(hs.request.kind, "");
+    hs.deadline = 0;
+    Assert(hs.Advance());
+    AssertEq(hs.request.kind, "");
+    Net.Close(server);
+    Net.Close(client);
+    Net.Close(listener);
+}
+
+@Test
 fn socksRefusals() {
     checkSocks("0102", "", 0, "05ff");
-    checkSocks("010005030001", "", 0, "050005070001000000000000");
+    checkSocks("010005020001", "", 0, "050005070001000000000000");
     checkSocks("01000501000300", "", 0, "050005080001000000000000");
     checkSocks("0100050100017f0000010000", "", 0, "050005010001000000000000");
 }
